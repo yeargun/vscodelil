@@ -9,6 +9,7 @@ import { jsonStringify, jsonParse, newObject, setProp, newUrl } from "vscode-bas
 import { registerSearch } from "./search";
 import { registerGit } from "./git";
 import { registerTerminal } from "./pty";
+import { registerExtensionsHost } from "./extensions";
 
 export extern string __dirname;
 
@@ -274,6 +275,7 @@ app.whenReady().then((JsValue r) => {
   registerSearch();
   registerGit();
   registerTerminal();
+  registerExtensionsHost();
   buildMenu((string command) => {
     Window? w = focusedWindow();
     if (w != null) {

@@ -1,5 +1,346 @@
-// Run and Debug view and Debug Console (vs/workbench/contrib/debug).
-// Placeholder until its owner implements it.
+// Run and Debug view container (vs/workbench/contrib/debug/browser: debugViewlet.ts, welcomeView.ts,
+// variablesView.ts, watchExpressionsView.ts, callStackView.ts, breakpointsView.ts).
+//
+// Two layouts, as upstream's CONTEXT_DEBUG_UX: "simple" (no launch configurations) shows the merged
+// Run welcome view; "default" (a .vscode/launch.json with configurations) shows Variables, Watch,
+// Call Stack and Breakpoints. There are no debug adapters, so every tree is empty.
+
+import { HTMLElement, Event, el, append, div, span, clearNode } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
+import { SplitItem } from "vscode-base/src/browser/ui/splitview";
+import { ViewDescriptor, ViewPane, PaneView, ViewContainer, viewContainers, ScrollbarDecor, PANE_HEADER_SIZE } from "../../views";
+import { registerCommand, executeCommand } from "../../../platform/commands";
+import { invoke } from "../../../base/host";
+import { workspace, onDidChangeWorkspace } from "../../services/workspace";
+import { renderWelcome } from "../../welcomeView";
+import { notifyInfo } from "../../services/notification";
+
+extern JsValue globalThis;
+
+string CONTAINER_ID = "workbench.view.debug";
+string WELCOME_VIEW_ID = "workbench.debug.welcome";
+string CONFIGURE_HREF = "command:workbench.action.debug.configure?%5B%7B%22addNew%22%3Atrue%7D%5D";
+
+enum DebugUx { Unknown, Simple, Default }
+
+// One empty debug tree (variables, watch, call stack, breakpoints).
+enum TreeKind { Variables, Watch, CallStack, Breakpoints }
+
+void noop() {
+}
+
+// Upstream's links carry role/aria-disabled/pointer style and no title; paragraph text is plain
+// text nodes; the launch.json link's href is the command URI encoded once more (Link widget).
+void fixWelcomeDom(HTMLElement view) {
+  for (JsValue a of (view as JsValue).querySelectorAll("a.monaco-link")) {
+    a.removeAttribute("title");
+    a.setAttribute("role", "button");
+    a.setAttribute("aria-disabled", "false");
+    a.setAttribute("style", "pointer-events: auto; opacity: 1; cursor: pointer;");
+    string href = a.getAttribute("href") as string;
+    if (href.indexOf("?") >= 0) {
+      a.setAttribute("href", href.split("%").join("%25"));
+    }
+  }
+  for (JsValue b of (view as JsValue).querySelectorAll(".monaco-button")) {
+    b.setAttribute("aria-disabled", "false");
+  }
+  for (JsValue p of (view as JsValue).querySelectorAll(".welcome-view-content > p")) {
+    for (JsValue s of globalThis.Array.from(p.querySelectorAll(":scope > span:not([class])"))) {
+      s.replaceWith(globalThis.document.createTextNode(s.textContent));
+    }
+    p.normalize();
+  }
+}
+
+void styleHeader(ViewPane p) {
+  p.iconEl.setAttribute("custom-hover", "true");
+  p.iconEl.setAttribute("aria-label", p.descriptor.name);
+  p.iconEl.setAttribute("style", "color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));");
+  p.titleEl.setAttribute("custom-hover", "true");
+  p.titleEl.removeAttribute("title");
+}
+
+// An empty WorkbenchAsyncDataTree / WorkbenchList body (listWidget.ts DOM, no rows).
+void renderEmptyTree(HTMLElement body, string cls, string ariaLabel) {
+  HTMLElement list = div(body, "monaco-list list_id_debug " + cls);
+  list.tabIndex = 0;
+  list.setAttribute("role", "tree");
+  list.setAttribute("aria-label", ariaLabel);
+  list.setAttribute("aria-multiselectable", "true");
+  HTMLElement rows = div(list, "monaco-scrollable-element  mac");
+  rows.setAttribute("role", "presentation");
+  rows.setAttribute("style", "position: relative; overflow: hidden;");
+  HTMLElement inner = div(rows, "monaco-list-rows");
+  inner.setAttribute("style", "transform: translate3d(0px, 0px, 0px); overflow: hidden; contain: strict; height: 0px; top: 0px;");
+  new ScrollbarDecor(rows);
+}
+
+class DebugViewlet {
+  HTMLElement root;
+  ViewContainer container;
+  DebugUx ux = DebugUx.Unknown;
+  PaneView? paneView = null;
+  ViewPane[] panes = [];
+  int[] weights = [];     // view weights, parallel to panes
+  ViewPane? welcome = null;
+  HTMLElement? welcomeContent = null;
+  ScrollbarDecor? welcomeDecor = null;
+  bool breakpointsActivated = true;
+  bool sized = false;
+  int width = 0;
+  int height = 0;
+  init(HTMLElement root, ViewContainer container) {
+    this.root = root;
+    this.container = container;
+    root.classList.add("debug-viewlet");
+  }
+
+  ViewPane addPane(PaneView pv, string id, string name, string icon, int order, int weight) {
+    ViewDescriptor d = new ViewDescriptor(id, name, CONTAINER_ID, icon, order, (ViewPane p) => {});
+    ViewPane p = new ViewPane(d);
+    styleHeader(p);
+    pv.addPane(p);
+    this.panes.push(p);
+    this.weights.push(weight);
+    return p;
+  }
+
+  void build(DebugUx ux) {
+    if (this.ux == ux) {
+      return;
+    }
+    this.ux = ux;
+    clearNode(this.root);
+    this.panes = [];
+    this.weights = [];
+    this.welcome = null;
+    this.welcomeContent = null;
+    this.welcomeDecor = null;
+    this.sized = false;
+    PaneView pv = new PaneView(this.root);
+    pv.setOrientation(false);
+    this.paneView = pv;
+    if (ux == DebugUx.Default) {
+      this.buildDefault(pv);
+    } else {
+      this.buildSimple(pv);
+    }
+    this.updateTitleActions();
+    if (this.width > 0) {
+      this.layout(this.width, this.height);
+    }
+  }
+
+  void buildSimple(PaneView pv) {
+    ViewPane p = this.addPane(pv, WELCOME_VIEW_ID, "Run", "run-view-icon", 1, 40);
+    p.setHeaderVisible(false);
+    p.updateHeader();
+    pv.updateItems();
+    p.toolbar.bar.container.setAttribute("aria-label", "Run actions");
+    this.welcome = p;
+    string folderLine = if (workspace.folder.length > 0) {
+      "To customize Run and Debug [create a launch.json file](" + CONFIGURE_HREF + ")."
+    } else {
+      "To customize Run and Debug, [open a folder](command:workbench.action.files.openFolder) and create a launch.json file."
+    };
+    HTMLElement view = renderWelcome(p.body,
+      "[Open a file](command:workbench.action.files.openFile) which can be debugged or run.\n" +
+      "[Run and Debug](command:workbench.action.debug.start)\n" + folderLine);
+    fixWelcomeDom(view);
+    HTMLElement? content = view.querySelector(".welcome-view-content");
+    this.welcomeContent = content;
+    HTMLElement? scroll = view.querySelector(".monaco-scrollable-element");
+    if (scroll != null) {
+      this.welcomeDecor = new ScrollbarDecor(scroll);
+    }
+    DebugViewlet self = this;
+    p.onLayout((int w, int h) => { self.layoutWelcome(w, h); });
+    p.rendered = true;
+  }
+
+  void layoutWelcome(int w, int h) {
+    HTMLElement? c = this.welcomeContent;
+    if (c != null) {
+      c.style.height = `${h}px`;
+      c.style.width = `${w}px`;
+    }
+    ScrollbarDecor? d = this.welcomeDecor;
+    if (d != null) {
+      d.layout(w - 8, 0, 8, h);
+    }
+  }
+
+  void buildDefault(PaneView pv) {
+    ViewPane vars = this.addPane(pv, "workbench.debug.variablesView", "Variables", "variables-view-icon", 10, 40);
+    ViewPane watch = this.addPane(pv, "workbench.debug.watchExpressionsView", "Watch", "watch-view-icon", 20, 10);
+    ViewPane stack = this.addPane(pv, "workbench.debug.callStackView", "Call Stack", "callstack-view-icon", 30, 30);
+    ViewPane bps = this.addPane(pv, "workbench.debug.breakPointsView", "Breakpoints", "breakpoints-view-icon", 40, 20);
+    this.renderTree(vars, TreeKind.Variables);
+    this.renderTree(watch, TreeKind.Watch);
+    this.renderTree(stack, TreeKind.CallStack);
+    this.renderTree(bps, TreeKind.Breakpoints);
+    DebugViewlet self = this;
+    Action collapse = new Action("workbench.debug.viewlet.action.collapseVariables", "Collapse All", "collapse-all", noop);
+    collapse.setEnabled(false);
+    vars.setActions([collapse], []);
+    Action addWatch = new Action("workbench.debug.viewlet.action.addWatchExpression", "Add Expression", "watch-expressions-add", noop);
+    Action collapseWatch = new Action("watch.collapse", "Collapse All", "collapse-all", noop);
+    collapseWatch.setEnabled(false);
+    Action removeWatch = new Action("workbench.debug.viewlet.action.removeAllWatchExpressions", "Remove All Expressions", "watch-expressions-remove-all", noop);
+    removeWatch.setEnabled(false);
+    watch.setActions([addWatch, collapseWatch, removeWatch], []);
+    Action collapseStack = new Action("callStack.collapse", "Collapse All", "collapse-all", noop);
+    collapseStack.setEnabled(false);
+    stack.setActions([collapseStack], []);
+    Action addFn = new Action("workbench.debug.viewlet.action.addFunctionBreakpointAction", "Add Function Breakpoint", "watch-expressions-add-function-breakpoint", () => {
+      notifyInfo("Function breakpoints need a debug adapter, and none is available.");
+    });
+    Action toggle = new Action("workbench.debug.viewlet.action.toggleBreakpointsActivatedAction", "Toggle Activate Breakpoints", "breakpoints-activate", noop);
+    toggle.run = () => {
+      self.breakpointsActivated = !self.breakpointsActivated;
+      toggle.setChecked(!self.breakpointsActivated);
+    };
+    Action removeAll = new Action("workbench.debug.viewlet.action.removeAllBreakpoints", "Remove All Breakpoints", "breakpoints-remove-all", noop);
+    removeAll.setEnabled(false);
+    bps.setActions([addFn, toggle, removeAll], []);
+  }
+
+  void renderTree(ViewPane p, TreeKind kind) {
+    p.rendered = true;
+    if (kind == TreeKind.Variables) {
+      p.body.classList.add("debug-variables");
+      renderEmptyTree(p.body, "", "Debug Variables");
+    } else if (kind == TreeKind.Watch) {
+      p.body.classList.add("debug-watch");
+      renderEmptyTree(p.body, "", "Debug Watch Expressions");
+    } else if (kind == TreeKind.CallStack) {
+      p.body.classList.add("debug-call-stack");
+      renderEmptyTree(p.body, "", "Debug Call Stack");
+    } else {
+      p.body.classList.add("debug-breakpoints");
+      renderEmptyTree(p.body, "", "Breakpoints");
+    }
+  }
+
+  void updateTitleActions() {
+    MenuEntry[] menu = [];
+    Action[] actions = [];
+    if (this.ux == DebugUx.Default) {
+      actions.push(new Action("workbench.action.debug.start", "Start Debugging", "debug-start", () => { executeCommand("workbench.action.debug.start", null as JsValue); }));
+      actions.push(new Action("workbench.action.debug.configure", "Open 'launch.json'", "debug-configure", () => { executeCommand("workbench.action.debug.configure", null as JsValue); }));
+    }
+    for (ViewPane p of this.panes) {
+      ViewPane pane = p;
+      MenuEntry item = menuItem(p.descriptor.name, () => { pane.setExpanded(!pane.expanded); });
+      item.checkbox = true;
+      item.checked = true;
+      menu.push(item);
+    }
+    menu.push(menuSeparator());
+    menu.push(menuItem("Open View...", () => { executeCommand("workbench.action.openView", null as JsValue); }));
+    this.container.setTitleActions(actions, menu);
+  }
+
+  // Initial pane sizes follow the view weights (viewPaneContainer.ts).
+  void applyWeights(int height) {
+    if (this.sized || this.ux != DebugUx.Default || height <= 0) {
+      return;
+    }
+    this.sized = true;
+    int total = 0;
+    for (int w of this.weights) {
+      total = total + w;
+    }
+    int n = this.panes.length;
+    for (int i = 0; i < n - 1; i++) {
+      ViewPane p = this.panes[i];
+      SplitItem? it = p.item;
+      if (it != null && p.expanded) {
+        SplitItem item = it;
+        item.flex = false;
+        item.size = (height * this.weights[i]) / total;
+        item.minimum = PANE_HEADER_SIZE;
+        item.maximum = 100000;
+      }
+    }
+  }
+
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    PaneView? pv = this.paneView;
+    if (pv != null) {
+      // 5px short of the viewlet, as master lays out side bar pane views (799px viewlet, 794px panes)
+      int h = if (height > 5) { height - 5 } else { 0 };
+      this.applyWeights(h);
+      pv.layout(width, h);
+    }
+  }
+
+  async void refresh() {
+    DebugUx ux = DebugUx.Simple;
+    if (workspace.folder.length > 0) {
+      string path = workspace.folder + "/.vscode/launch.json";
+      try {
+        JsValue st = await invoke("fs.stat", path as JsValue);
+        if (st.truthy()) {
+          string text = (await invoke("fs.readFile", path as JsValue)) as string;
+          Regex comments = new Regex("^\\s*//.*$", "gm");
+          Regex trailing = new Regex(",(\\s*[\\]}])", "g");
+          JsValue json = globalThis.JSON.parse(text.replace(comments, "").replace(trailing, "$1"));
+          JsValue configs = json.configurations;
+          if (configs.truthy() && (configs.length as JsValue as int) > 0) {
+            ux = DebugUx.Default;
+          }
+        }
+      } catch (auto e) {
+      }
+    }
+    this.build(ux);
+  }
+}
 
 export void registerDebug() {
+  ViewContainer? found = viewContainers.get(CONTAINER_ID);
+  if (found == null) {
+    return;
+  }
+  ViewContainer container = found;
+  DebugViewlet? viewlet = null;
+  container.renderBody = (HTMLElement root) => {
+    DebugViewlet v = new DebugViewlet(root, container);
+    viewlet = v;
+    v.build(DebugUx.Simple);
+    v.refresh();
+  };
+  container.layoutBody = (int w, int h) => {
+    DebugViewlet? v = viewlet;
+    if (v != null) {
+      v.layout(w, h);
+    }
+  };
+  container.onShow = () => {
+    DebugViewlet? v = viewlet;
+    if (v != null) {
+      v.refresh();
+    }
+  };
+  onDidChangeWorkspace.on(() => {
+    DebugViewlet? v = viewlet;
+    if (v != null) {
+      v.ux = DebugUx.Unknown;
+      v.refresh();
+    }
+  });
+  registerCommand("workbench.action.debug.run", "Run Without Debugging", "Debug", (JsValue a) => {
+    notifyInfo("No debug adapters are available, so nothing can be run or debugged yet.");
+  });
+  registerCommand("workbench.action.debug.start", "Start Debugging", "Debug", (JsValue a) => {
+    notifyInfo("No debug adapters are available, so nothing can be run or debugged yet.");
+  });
+  registerCommand("workbench.action.debug.configure", "Open 'launch.json'", "Debug", (JsValue a) => {
+    notifyInfo("Creating a launch.json needs a debug adapter, and none is available.");
+  });
 }

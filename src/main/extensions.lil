@@ -1,0 +1,300 @@
+// Extensions (vs/platform/extensionManagement): the gallery client, the installed-extensions
+// scanner and the extension tips. The renderer's CSP allows no https fetches or images, so the
+// gallery queries and icon downloads run here. Query results and icons are cached under the
+// app's user data (CachedExtensionQueries, CachedExtensionIcons); a fresh cache or a failed
+// network falls back to the cache. Installed extensions live in <userData>/extensions.
+
+import { app, ipcMain, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, readdirSync, join, homedir } from "./node";
+import { jsonStringify, jsonParse, toStr, objectKeys } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+
+string PRODUCT_JSON = "/Applications/Visual Studio Code.app/Contents/Resources/app/product.json";
+string DEFAULT_SERVICE_URL = "https://marketplace.visualstudio.com/_apis/public/gallery";
+float QUERY_TTL_MS = 3600000.0;
+JsValue product = null as JsValue;
+bool productLoaded = false;
+
+JsValue productJson() {
+  if (!productLoaded) {
+    productLoaded = true;
+    try {
+      product = jsonParse(readFileSync(PRODUCT_JSON, "utf8"));
+    } catch (auto e) {
+      product = object {};
+    }
+  }
+  return product;
+}
+
+string serviceUrl() {
+  JsValue g = productJson().extensionsGallery;
+  if (g.truthy() && g.serviceUrl.truthy()) {
+    return g.serviceUrl as string;
+  }
+  return DEFAULT_SERVICE_URL;
+}
+
+string userDir(string name) {
+  string d = join(app.getPath("userData"), name);
+  if (!existsSync(d)) {
+    mkdirSync(d, object { recursive: true });
+  }
+  return d;
+}
+
+string safeName(string key) {
+  Regex re = new Regex("[^A-Za-z0-9._-]", "g");
+  string s = key.replace(re, "_");
+  if (s.length > 180) {
+    s = s.slice(s.length - 180);
+  }
+  return s;
+}
+
+JsValue readCache(string file) {
+  try {
+    if (existsSync(file)) {
+      return jsonParse(readFileSync(file, "utf8"));
+    }
+  } catch (auto e) {
+  }
+  return null as JsValue;
+}
+
+bool isFresh(string file) {
+  try {
+    JsValue st = statSync(file) as JsValue;
+    float age = (globalThis.Date.now() as JsValue as float) - (st.mtimeMs as JsValue as float);
+    return age < QUERY_TTL_MS;
+  } catch (auto e) {
+  }
+  return false;
+}
+
+// POST <serviceUrl>/extensionquery with the gallery request shape (extensionGalleryService.ts).
+JsValue query(JsValue arg) {
+  string file = join(userDir("CachedExtensionQueries"), safeName(arg.key as string) + ".json");
+  JsValue cached = readCache(file);
+  JsValue P = globalThis.Promise;
+  if (cached != null && isFresh(file)) {
+    return P.resolve(cached);
+  }
+  JsValue headers = object {
+    "Content-Type": "application/json",
+    "Accept": "application/json;api-version=3.0-preview.1",
+    "Accept-Encoding": "gzip",
+    "X-Market-Client-Id": "VSCode " + toStr(productJson().version),
+    "User-Agent": "VSCode " + toStr(productJson().version)
+  };
+  JsValue req = globalThis.fetch(serviceUrl() + "/extensionquery", object { method: "POST", headers: headers, body: jsonStringify(arg.body) });
+  return req.then((JsValue r) => {
+    if (!(r.ok as JsValue as bool)) {
+      return P.reject("HTTP " + toStr(r.status));
+    }
+    return r.json();
+  }).then((JsValue json) => {
+    try {
+      writeFileSync(file, jsonStringify(json), "utf8");
+    } catch (auto e) {
+    }
+    return json;
+  }, (JsValue err) => {
+    if (cached != null) {
+      return cached;
+    }
+    return object { error: toStr(err) };
+  });
+}
+
+// An icon url to a cached data: URL ("" when it can't be fetched).
+JsValue icon(string url) {
+  JsValue P = globalThis.Promise;
+  string file = join(userDir("CachedExtensionIcons"), safeName(url.split("://").join("_")));
+  if (existsSync(file)) {
+    return P.resolve(readFileSync(file, "utf8"));
+  }
+  JsValue Buffer = globalThis.Buffer;
+  return globalThis.fetch(url).then((JsValue r) => {
+    if (!(r.ok as JsValue as bool)) {
+      return P.reject("HTTP " + toStr(r.status));
+    }
+    string type = toStr(r.headers.get("content-type"));
+    return r.arrayBuffer().then((JsValue buf) => {
+      string mime = if (type.length > 0 && type != "null") { type.split(";")[0] } else { "image/png" };
+      string data = "data:" + mime + ";base64," + (Buffer.from(buf).toString("base64") as string);
+      try {
+        writeFileSync(file, data, "utf8");
+      } catch (auto e) {
+      }
+      return data;
+    });
+  }).catch((JsValue err) => { return ""; });
+}
+
+// <userData>/extensions/<publisher.name-version>/package.json
+JsValue installed() {
+  JsValue[] out = [];
+  string dir = userDir("extensions");
+  try {
+    JsValue entries = readdirSync(dir, object { withFileTypes: true });
+    int n = entries.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue d = entries[i];
+      if (!(d.isDirectory() as JsValue as bool)) {
+        continue;
+      }
+      string pj = join(join(dir, d.name as string), "package.json");
+      if (!existsSync(pj)) {
+        continue;
+      }
+      try {
+        JsValue m = jsonParse(readFileSync(pj, "utf8"));
+        out.push(object {
+          id: toStr(m.publisher) + "." + toStr(m.name),
+          name: toStr(m.name),
+          displayName: if (m.displayName.truthy()) { toStr(m.displayName) } else { toStr(m.name) },
+          version: toStr(m.version),
+          description: toStr(m.description),
+          publisher: toStr(m.publisher)
+        });
+      } catch (auto e) {
+      }
+    }
+  } catch (auto e) {
+  }
+  return out as JsValue;
+}
+
+void addTip(string[] ids, Map<string, bool> seen, string id) {
+  string k = id.toLowerCase();
+  if (seen.has(k)) {
+    return;
+  }
+  seen.set(k, true);
+  ids.push(id);
+}
+
+// Matches the simple "**/<name>" globs of onFileOpen tips against the workspace root.
+bool rootMatches(string folder, string glob) {
+  string g = glob.trim();
+  if (g.startsWith("{") && g.endsWith("}")) {
+    g = g.slice(1, g.length - 1);
+  }
+  for (string part of g.split(",")) {
+    string p = part.trim();
+    if (p.startsWith("**/")) {
+      p = p.slice(3);
+    }
+    if (p.indexOf("*") >= 0 || p.indexOf("/") >= 0 || p.length == 0) {
+      continue;
+    }
+    if (existsSync(join(folder, p))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The "other" recommendations (exe-, config- and file-based) plus product extension data.
+JsValue tips(JsValue arg) {
+  JsValue p = productJson();
+  string folder = toStr(arg.folder);
+  string[] important = [];
+  string[] others = [];
+  Map<string, bool> seen = new Map();
+  // config based (extensionTipsService.getConfigBasedTips)
+  JsValue config = p.configBasedExtensionTips;
+  if (config.truthy() && folder.length > 0) {
+    for (string key of objectKeys(config)) {
+      JsValue tip = config[key];
+      if (tip.configScheme.truthy()) {
+        continue;
+      }
+      string path = join(folder, tip.configPath as string);
+      if (!existsSync(path)) {
+        continue;
+      }
+      string content = "";
+      try {
+        content = readFileSync(path, "utf8");
+      } catch (auto e) {
+      }
+      JsValue recs = tip.recommendations;
+      for (string id of objectKeys(recs)) {
+        JsValue r = recs[id];
+        if (r.contentPattern.truthy()) {
+          Regex re = new Regex(r.contentPattern as string, "m");
+          if (!re.test(content)) {
+            continue;
+          }
+        }
+        if (r.important.truthy()) {
+          addTip(important, seen, id);
+        } else {
+          addTip(others, seen, id);
+        }
+      }
+    }
+  }
+  // file based (fileBasedRecommendations: files present at the root)
+  JsValue fileRecs = p.extensionRecommendations;
+  if (fileRecs.truthy() && folder.length > 0) {
+    for (string id of objectKeys(fileRecs)) {
+      JsValue onOpen = fileRecs[id].onFileOpen;
+      if (!onOpen.truthy()) {
+        continue;
+      }
+      int n = onOpen.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        JsValue c = onOpen[i];
+        if (c.pathGlob.truthy() && rootMatches(folder, c.pathGlob as string)) {
+          if (c.important.truthy()) {
+            addTip(important, seen, id);
+          } else {
+            addTip(others, seen, id);
+          }
+          break;
+        }
+      }
+    }
+  }
+  // executable based (getValidExecutableBasedExtensionTips)
+  JsValue exes = p.exeBasedExtensionTips;
+  if (exes.truthy()) {
+    string home = homedir();
+    for (string exe of objectKeys(exes)) {
+      JsValue tip = exes[exe];
+      if (!(existsSync(join("/usr/local/bin", exe)) || existsSync(join("/usr/bin", exe)) || existsSync(join(home, exe)))) {
+        continue;
+      }
+      JsValue recs = tip.recommendations;
+      for (string id of objectKeys(recs)) {
+        if (recs[id].important.truthy()) {
+          addTip(important, seen, id);
+        } else {
+          addTip(others, seen, id);
+        }
+      }
+    }
+  }
+  JsValue[] noLangs = [];
+  JsValue langs = if (p.languageExtensionTips.truthy()) { p.languageExtensionTips } else { noLangs as JsValue };
+  JsValue props = if (p.extensionProperties.truthy()) { p.extensionProperties } else { object {} };
+  return object { important: important as JsValue, others: others as JsValue, languageTips: langs, extensionProperties: props };
+}
+
+export void registerExtensionsHost() {
+  ipcMain.handle("extensions.query", (JsValue event, JsValue arg) => {
+    return query(arg);
+  });
+  ipcMain.handle("extensions.icon", (JsValue event, JsValue arg) => {
+    return icon(arg as string);
+  });
+  ipcMain.handle("extensions.installed", (JsValue event, JsValue arg) => {
+    return installed();
+  });
+  ipcMain.handle("extensions.tips", (JsValue event, JsValue arg) => {
+    return tips(arg);
+  });
+}

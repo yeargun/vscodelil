@@ -1,5 +1,1561 @@
-// Extensions view (vs/workbench/contrib/extensions).
-// Placeholder until its owner implements it.
+// Extensions view (vs/workbench/contrib/extensions/browser: extensionsViewlet.ts, extensionsViews.ts,
+// extensionsList.ts, extensionsWidgets.ts, extensionsActions.ts). The container renders its own
+// body: the search header (suggest input with clear and filter actions) above a pane view with
+// the default views (Installed, Popular, Recommended) or, while searching, the Marketplace view.
+// Gallery data comes from the main process (src/main/extensions.lil), which queries the same
+// gallery service as VS Code and caches the results and icons.
+
+import { HTMLElement, HTMLInputElement, Event, KeyboardEvent, MouseEvent, WheelEvent, el, append, div, span, toggleClass, asKey, asMouse, asWheel, asInput, clearNode, setTimeout, clearTimeout } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, menuItem, menuSeparator, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { ViewDescriptor, ViewPane, PaneView, ViewContainer, viewContainers, PANE_HEADER_SIZE } from "../../views";
+import { SplitItem } from "vscode-base/src/browser/ui/splitview";
+import { registerCommand, executeCommand } from "../../../platform/commands";
+import { invoke } from "../../../base/host";
+import { workspace } from "../../services/workspace";
+import { openCustomEditor, CustomEditorInput, pinnedOptions } from "../../services/editorService";
+import { notifyInfo } from "../../services/notification";
+import { toStr, toArray } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+
+int ROW_HEIGHT = 72;
+int PAGE_SIZE = 50;
+int SEARCH_HEADER = 41;
+string TARGET = "Microsoft.VisualStudio.Code";
+string ICON_ASSET = "Microsoft.VisualStudio.Services.Icons.Default";
+// Flag.IncludeFiles | IncludeCategoryAndTags | IncludeVersionProperties | IncludeAssetUri |
+// IncludeStatistics | IncludeLatestVersionOnly (queryGalleryExtensions)
+int LATEST_FLAGS = 918;
+// The same with IncludeVersions instead of IncludeLatestVersionOnly
+int ALL_VERSIONS_FLAGS = 407;
+
+// ---- the model -------------------------------------------------------------------------------
+
+class Ext {
+  string id = "";
+  string uuid = "";
+  string name = "";
+  string displayName = "";
+  string publisher = "";
+  string publisherDisplayName = "";
+  bool verified = false;
+  string version = "";
+  string description = "";
+  string iconUrl = "";
+  float installs = 0.0;
+  float rating = 0.0;
+  int ratingCount = 0;
+  bool hasPreRelease = false;
+  bool isPreRelease = false;
+  bool installed = false;
+  bool recommended = false;
+  string iconData = "";      // data: URL once loaded (the renderer can't load https images)
+}
+
+// Icon cache by url (the host crossing); extensions waiting for an icon get iconData set in place.
+Map<string, string> icons = new Map();
+Map<string, Ext[]> iconWaiters = new Map();
+Map<string, bool> recommendedIds = new Map();
+JsValue extensionProperties = null as JsValue;
+Ext[] installedExtensions = [];
+Map<string, bool> installedIds = new Map();
+(func()->void)[] iconListeners = [];
+
+bool isPreReleaseVersion(JsValue v) {
+  JsValue props = v.properties;
+  if (!props.truthy()) {
+    return false;
+  }
+  for (JsValue p of toArray(props)) {
+    if (toStr(p.key) == "Microsoft.VisualStudio.Code.PreRelease" && toStr(p.value) == "true") {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool compatibleTarget(JsValue v) {
+  string tp = toStr(v.targetPlatform);
+  return tp == "undefined" || tp == "null" || tp == "universal" || tp == "darwin-arm64" || tp == "darwin-x64";
+}
+
+// The first compatible version (gallery versions come newest first).
+JsValue pickVersion(JsValue versions, bool stableOnly) {
+  JsValue[] list = toArray(versions);
+  for (JsValue v of list) {
+    if (!compatibleTarget(v)) {
+      continue;
+    }
+    if (stableOnly && isPreReleaseVersion(v)) {
+      continue;
+    }
+    return v;
+  }
+  return null as JsValue;
+}
+
+float statistic(JsValue raw, string name) {
+  JsValue stats = raw.statistics;
+  if (!stats.truthy()) {
+    return 0.0;
+  }
+  for (JsValue s of toArray(stats)) {
+    if (toStr(s.statisticName) == name) {
+      return s.value as JsValue as float;
+    }
+  }
+  return 0.0;
+}
+
+string iconUrlOf(JsValue v) {
+  JsValue files = v.files;
+  if (files.truthy()) {
+    for (JsValue f of toArray(files)) {
+      if (toStr(f.assetType) == ICON_ASSET) {
+        return toStr(f.source);
+      }
+    }
+  }
+  if (v.assetUri.truthy()) {
+    return toStr(v.assetUri) + "/" + ICON_ASSET;
+  }
+  return "";
+}
+
+void applyVersion(Ext e, JsValue v) {
+  e.version = toStr(v.version);
+  e.isPreRelease = isPreReleaseVersion(v);
+  e.iconUrl = iconUrlOf(v);
+}
+
+Ext toExt(JsValue raw) {
+  Ext e = new Ext();
+  JsValue pub = raw.publisher;
+  e.uuid = toStr(raw.extensionId);
+  e.name = toStr(raw.extensionName);
+  e.publisher = toStr(pub.publisherName);
+  e.id = e.publisher + "." + e.name;
+  e.displayName = if (raw.displayName.truthy()) { toStr(raw.displayName) } else { e.name };
+  e.publisherDisplayName = toStr(pub.displayName);
+  e.verified = pub.domain.truthy() && pub.isDomainVerified.truthy();
+  e.description = if (raw.shortDescription.truthy()) { toStr(raw.shortDescription) } else { "" };
+  e.installs = statistic(raw, "install");
+  e.rating = statistic(raw, "averagerating");
+  e.ratingCount = statistic(raw, "ratingcount") as JsValue as int;
+  JsValue latest = pickVersion(raw.versions, false);
+  if (latest != null) {
+    applyVersion(e, latest);
+    e.hasPreRelease = isPreReleaseVersion(latest);
+  }
+  // hasPreReleaseForExtension(id, productService)
+  if (extensionProperties != null) {
+    JsValue p = extensionProperties[e.id.toLowerCase()];
+    if (p.truthy() && p.hasPrereleaseVersion != null && !(p.hasPrereleaseVersion is string)) {
+      if (toStr(p.hasPrereleaseVersion) == "true" || toStr(p.hasPrereleaseVersion) == "false") {
+        e.hasPreRelease = toStr(p.hasPrereleaseVersion) == "true";
+      }
+    }
+  }
+  e.installed = installedIds.has(e.id.toLowerCase());
+  e.recommended = recommendedIds.has(e.id.toLowerCase());
+  requestIcon(e);
+  return e;
+}
+
+JsValue criterion(int filterType, string value) {
+  return object { filterType: filterType, value: value };
+}
+
+JsValue galleryBody(JsValue[] criteria, int page, int size, int sortBy, int flags) {
+  JsValue[] all = [criterion(8, TARGET), criterion(12, "4096")];
+  for (JsValue c of criteria) {
+    all.push(c);
+  }
+  JsValue[] filters = [object { criteria: all as JsValue, pageNumber: page, pageSize: size, sortBy: sortBy, sortOrder: 0 }];
+  JsValue[] noAssets = [];
+  return object { filters: filters as JsValue, assetTypes: noAssets as JsValue, flags: flags };
+}
+
+class QueryResult {
+  Ext[] items = [];
+  int total = 0;
+  string error = "";
+}
+
+// Releases picked from pre-release-only answers: query all versions and take the newest stable
+// one (queryGalleryExtensions' needAllVersions).
+async void resolveStableVersions(Ext[] items, string key) {
+  JsValue[] ids = [];
+  for (Ext e of items) {
+    if (e.isPreRelease) {
+      ids.push(criterion(4, e.uuid));
+    }
+  }
+  if (ids.length == 0) {
+    return;
+  }
+  JsValue res = await invoke("extensions.query", object { key: key + "-versions", body: galleryBody(ids, 1, ids.length, 0, ALL_VERSIONS_FLAGS) });
+  if (!res.truthy() || !res.results.truthy()) {
+    return;
+  }
+  for (JsValue raw of toArray(res.results[0].extensions)) {
+    string uuid = toStr(raw.extensionId);
+    JsValue stable = pickVersion(raw.versions, true);
+    if (stable == null) {
+      continue;
+    }
+    for (Ext e of items) {
+      if (e.uuid == uuid) {
+        applyVersion(e, stable);
+      }
+    }
+  }
+}
+
+async QueryResult query(string key, JsValue[] criteria, int page, int size, int sortBy) {
+  QueryResult r = new QueryResult();
+  JsValue res = await invoke("extensions.query", object { key: key, body: galleryBody(criteria, page, size, sortBy, LATEST_FLAGS) });
+  if (!res.truthy() || res.error.truthy() || !res.results.truthy()) {
+    r.error = if (res.truthy() && res.error.truthy()) { toStr(res.error) } else { "no results" };
+    return r;
+  }
+  JsValue first = res.results[0];
+  for (JsValue raw of toArray(first.extensions)) {
+    r.items.push(toExt(raw));
+  }
+  for (JsValue m of toArray(first.resultMetadata)) {
+    if (toStr(m.metadataType) == "ResultCount") {
+      for (JsValue item of toArray(m.metadataItems)) {
+        if (toStr(item.name) == "TotalCount") {
+          r.total = item.count as JsValue as int;
+        }
+      }
+    }
+  }
+  if (r.total < r.items.length) {
+    r.total = r.items.length;
+  }
+  await resolveStableVersions(r.items, key);
+  return r;
+}
+
+// Fills e.iconData now when cached, else once the host returns it.
+void requestIcon(Ext e) {
+  string url = e.iconUrl;
+  if (url.length == 0 || e.iconData.length > 0) {
+    return;
+  }
+  string? cached = icons.get(url);
+  if (cached != null) {
+    e.iconData = cached;
+    return;
+  }
+  Ext[]? waiting = iconWaiters.get(url);
+  if (waiting != null) {
+    Ext[] w = waiting;
+    w.push(e);
+    return;
+  }
+  Ext[] first = [e];
+  iconWaiters.set(url, first);
+  loadIcon(url);
+}
+
+async void loadIcon(string url) {
+  JsValue data = await invoke("extensions.icon", url as JsValue);
+  string s = toStr(data);
+  Ext[]? waiting = iconWaiters.get(url);
+  iconWaiters.delete(url);
+  if (!s.startsWith("data:") || waiting == null) {
+    return;
+  }
+  icons.set(url, s);
+  Ext[] w = waiting;
+  for (Ext e of w) {
+    e.iconData = s;
+  }
+  for (func()->void fn of iconListeners) {
+    fn();
+  }
+}
+
+// ---- formatting (extensionsWidgets.ts) -----------------------------------------------------------
+
+string installLabel(float n) {
+  if (n > 1000000.0) {
+    float m = (globalThis.Math.floor(n / 100000.0) as JsValue as float) / 10.0;
+    return toStr(m as JsValue) + "M";
+  }
+  if (n > 1000.0) {
+    return toStr(globalThis.Math.floor(n / 1000.0)) + "K";
+  }
+  return toStr(globalThis.Math.floor(n));
+}
+
+string ratingLabel(float r) {
+  float v = (globalThis.Math.round(r * 2.0) as JsValue as float) / 2.0;
+  return toStr(v as JsValue);
+}
+
+string ariaLabel(Ext e) {
+  string publisher = if (e.verified) { "Verified Publisher " + e.publisherDisplayName } else { "Publisher " + e.publisherDisplayName };
+  string rated = "";
+  if (e.rating > 0.0 && e.ratingCount > 0) {
+    rated = ", Rated " + (globalThis.Number(e.rating).toFixed(2) as string) + " out of 5 stars by " + e.ratingCount + " users";
+  }
+  return e.displayName + ", " + e.version + ", " + publisher + ", " + e.description + " " + rated;
+}
+
+// ---- the list widget (listWidget.ts with extensionsList.ts' renderer) ---------------------------------
+
+int listCounter = 0;
+
+string listStyle(string id) {
+  string l = ".monaco-list." + id;
+  return l + " .monaco-list-rows { background: var(--vscode-sideBar-background); }\n"
+    + l + ":focus .monaco-list-row.focused { background-color: var(--vscode-list-focusBackground); }\n"
+    + l + ":focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-list-focusBackground); }\n"
+    + l + ":focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }\n"
+    + l + ":focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); }\n"
+    + l + ":focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-list-activeSelectionBackground); }\n"
+    + l + ":focus .monaco-list-row.selected { color: var(--vscode-list-activeSelectionForeground); }\n"
+    + l + ":focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }\n"
+    + l + " .monaco-list-row.focused .codicon { color: var(--vscode-list-inactiveSelectionIconForeground); }\n"
+    + l + " .monaco-list-row.focused { background-color: var(--vscode-list-inactiveFocusBackground); }\n"
+    + l + " .monaco-list-row.selected { background-color: var(--vscode-list-inactiveSelectionBackground); }\n"
+    + l + " .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-list-inactiveSelectionBackground); }\n"
+    + l + " .monaco-list-row.selected { color: var(--vscode-list-inactiveSelectionForeground); }\n"
+    + l + ":not(.drop-target):not(.dragging) .monaco-list-row:hover:not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); }\n"
+    + l + ":not(.drop-target):not(.dragging) .monaco-list-row:hover:not(.selected):not(.focused) { color: var(--vscode-list-hoverForeground); }\n"
+    + l + ":focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px; }\n"
+    + l + ":focus .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n"
+    + l + " .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-list-inactiveFocusOutline)); outline-offset: -1px; }\n";
+}
+
+HTMLElement scrollbar(HTMLElement parent, string cls, string sliderStyle) {
+  HTMLElement bar = div(parent, cls);
+  bar.setAttribute("role", "presentation");
+  bar.setAttribute("aria-hidden", "true");
+  bar.setAttribute("style", "position: absolute;");
+  HTMLElement slider = div(bar, "slider");
+  slider.setAttribute("style", sliderStyle);
+  return bar;
+}
+
+// A row's DOM (extensionsList.ts renderTemplate), built once and rebound as the list scrolls
+// (renderElement). Rows share the list's delegated mouse handlers: no listener per row.
+class RowTemplate {
+  HTMLElement row;
+  HTMLElement recContainer;
+  HTMLElement recBookmark;
+  HTMLElement preContainer;
+  HTMLElement preBookmark;
+  HTMLElement img;
+  HTMLElement fallback;
+  HTMLElement name;
+  HTMLElement installCount;
+  HTMLElement installIcon;
+  HTMLElement installText;
+  HTMLElement ratings;
+  HTMLElement ratingIcon;
+  HTMLElement ratingText;
+  HTMLElement description;
+  HTMLElement verified;
+  HTMLElement verifiedLink;
+  HTMLElement verifiedIcon;
+  HTMLElement publisherName;
+  HTMLElement installLi;
+  HTMLElement installA;
+  HTMLElement installMore;
+  HTMLElement manageLi;
+  HTMLElement manageA;
+  int index = -1;
+  Ext? ext = null;
+  bool selected = false;
+  string icon = "";
+  init(HTMLElement rows) {
+    HTMLElement row = div(rows, "monaco-list-row");
+    // attribute order as upstream's row cache and renderer set them
+    for (string a of ["role", "data-index", "data-last-element", "data-parity", "aria-setsize", "aria-posinset", "id", "aria-selected", "aria-label", "data-extension-id", "custom-hover", "draggable"]) {
+      row.setAttribute(a, "");
+    }
+    row.setAttribute("role", "listitem");
+    row.setAttribute("custom-hover", "true");
+    row.setAttribute("draggable", "false");
+    row.style.height = `${ROW_HEIGHT}px`;
+    this.row = row;
+    this.recContainer = div(row, "extension-bookmark-container");
+    this.recBookmark = el("div", "extension-bookmark");
+    append(div(this.recBookmark, "recommendation"), el("span", "codicon codicon-extensions-rating"));
+    this.preContainer = div(row, "extension-bookmark-container");
+    this.preBookmark = el("div", "extension-bookmark");
+    append(div(this.preBookmark, "pre-release"), el("span", "codicon codicon-extensions-pre-release"));
+    HTMLElement item = div(row, "extension-list-item");
+    HTMLElement iconContainer = div(item, "icon-container");
+    HTMLElement iconEl = div(iconContainer, "extension-icon");
+    this.img = append(iconEl, el("img", "icon"));
+    this.img.setAttribute("alt", "");
+    this.fallback = div(iconEl, "codicon codicon-extension-default-icon");
+    div(iconContainer, "");
+    HTMLElement details = div(item, "details");
+    HTMLElement headerContainer = div(details, "header-container");
+    HTMLElement header = div(headerContainer, "header");
+    this.name = span(header, "name", "");
+    span(header, "restart-required", "");
+    this.installCount = span(header, "install-count", "");
+    this.installIcon = el("span", "codicon codicon-extensions-install-count");
+    this.installText = el("span", "count");
+    this.ratings = span(header, "ratings extension-ratings small", "");
+    this.ratingIcon = el("span", "codicon codicon-extensions-star-full");
+    this.ratingText = el("span", "count");
+    span(header, "sync-ignored", "");
+    span(header, "", "");
+    span(header, "activation-status", "");
+    this.description = div(details, "description ellipsis");
+    HTMLElement footer = div(details, "footer");
+    HTMLElement publisherContainer = div(footer, "publisher-container");
+    HTMLElement publisher = div(publisherContainer, "publisher");
+    this.verified = div(publisher, "verified-publisher");
+    this.verifiedLink = el("span", "extension-verified-publisher clickable");
+    this.verifiedIcon = el("span", "codicon codicon-extensions-verified-publisher");
+    this.publisherName = div(publisher, "publisher-name ellipsis");
+    HTMLElement bar = div(footer, "monaco-action-bar");
+    HTMLElement ul = append(bar, el("ul", "actions-container"));
+    ul.setAttribute("role", "toolbar");
+    actionItem(ul, "extension-action text extension-status-label hide disabled", "", false, false);
+    actionItem(ul, "extension-action label filled-label migrate disabled", "Migrate", false, true);
+    actionItem(ul, "extension-action label filled-label update disabled", "Update", false, true);
+    // InstallDropdownAction: Install with a dropdown for the other install options
+    this.installLi = append(ul, el("li", "action-item action-dropdown-item"));
+    this.installLi.setAttribute("role", "presentation");
+    this.installLi.setAttribute("custom-hover", "true");
+    this.installA = append(this.installLi, el("a", "action-label codicon extension-action label filled-label prominent install action-dropdown"));
+    this.installA.setAttribute("role", "button");
+    this.installA.tabIndex = 0;
+    this.installA.setAttribute("aria-label", "Install");
+    this.installA.textContent = "Install";
+    div(div(this.installLi, "action-dropdown-item-separator prominent"), "");
+    HTMLElement ddl = div(div(this.installLi, "monaco-dropdown"), "dropdown-label");
+    this.installMore = append(ddl, el("a", "action-label dropdown codicon codicon-drop-down-button extension-action label filled-label prominent install action-dropdown"));
+    this.installMore.setAttribute("role", "button");
+    this.installMore.tabIndex = 0;
+    this.installMore.setAttribute("aria-haspopup", "true");
+    this.installMore.setAttribute("aria-expanded", "false");
+    this.installMore.setAttribute("aria-label", "More Actions...");
+    this.installMore.setAttribute("custom-hover", "true");
+    this.installMore.setAttribute("aria-disabled", "false");
+    actionItem(ul, "disabled extension-action label filled-label install installing hide", "Installing", false, true);
+    actionItem(ul, "extension-action label filled-label language disabled", "Set Display Language", false, true);
+    actionItem(ul, "extension-action label filled-label language disabled", "Clear Display Language", false, true);
+    actionItem(ul, "extension-action label filled-label prominent install-other-server disabled", "Install", false, true);
+    actionItem(ul, "extension-action label filled-label prominent install-other-server disabled", "Install", false, true);
+    actionItem(ul, "extension-action label filled-label prominent install-other-server disabled", "Install", false, true);
+    actionItem(ul, "extension-action icon extension-status hide disabled", "", false, false);
+    this.manageLi = actionItem(ul, "extension-action icon manage codicon-extensions-manage hide disabled", "Manage", false, true);
+    this.manageA = this.manageLi.firstChild as JsValue as HTMLElement;
+  }
+
+  void bind(ExtList list, int index, Ext? ext, bool selected) {
+    string icon = if (ext != null) { ext.iconData } else { "" };
+    if (this.index == index && this.ext == ext && this.selected == selected && this.icon == icon) {
+      return;
+    }
+    HTMLElement row = this.row;
+    if (this.index != index) {
+      row.setAttribute("data-index", "" + index);
+      row.setAttribute("data-last-element", if (index == list.total - 1) { "true" } else { "false" });
+      row.setAttribute("data-parity", if (index % 2 == 0) { "even" } else { "odd" });
+      row.setAttribute("aria-setsize", "" + list.total);
+      row.setAttribute("aria-posinset", "" + (index + 1));
+      row.id = list.id + "_" + index;
+      row.style.top = `${index * ROW_HEIGHT}px`;
+    }
+    this.index = index;
+    this.selected = selected;
+    this.icon = icon;
+    toggleClass(row, "focused", selected);
+    toggleClass(row, "selected", selected);
+    row.setAttribute("aria-selected", if (selected) { "true" } else { "false" });
+    if (this.ext == ext) {
+      this.bindIcon(ext);
+      return;
+    }
+    this.ext = ext;
+    if (ext == null) {
+      toggleClass(row, "loading", true);
+      row.setAttribute("aria-label", "");
+      row.setAttribute("data-extension-id", "");
+      setChild(this.recContainer, this.recBookmark, false);
+      setChild(this.preContainer, this.preBookmark, false);
+      this.name.textContent = "";
+      setChild(this.installCount, this.installIcon, false);
+      setChild(this.installCount, this.installText, false);
+      setChild(this.ratings, this.ratingIcon, false);
+      setChild(this.ratings, this.ratingText, false);
+      this.description.textContent = "";
+      setChild(this.verified, this.verifiedLink, false);
+      setChild(this.verified, this.verifiedIcon, false);
+      this.publisherName.textContent = "";
+      this.bindIcon(ext);
+      return;
+    }
+    Ext x = ext;
+    toggleClass(row, "loading", false);
+    row.setAttribute("aria-label", ariaLabel(x));
+    row.setAttribute("data-extension-id", x.id);
+    setChild(this.recContainer, this.recBookmark, x.recommended);
+    setChild(this.preContainer, this.preBookmark, !x.installed && x.hasPreRelease);
+    this.name.textContent = x.displayName;
+    bool showInstalls = !x.installed && x.installs > 0.0;
+    if (showInstalls) {
+      this.installText.textContent = installLabel(x.installs);
+    }
+    setChild(this.installCount, this.installIcon, showInstalls);
+    setChild(this.installCount, this.installText, showInstalls);
+    bool showRating = !x.installed && x.rating > 0.0 && x.ratingCount > 0;
+    if (showRating) {
+      this.ratingText.textContent = ratingLabel(x.rating);
+    }
+    setChild(this.ratings, this.ratingIcon, showRating);
+    setChild(this.ratings, this.ratingText, showRating);
+    this.description.textContent = x.description;
+    setChild(this.verified, this.verifiedLink, x.verified);
+    setChild(this.verified, this.verifiedIcon, x.verified);
+    this.publisherName.textContent = x.publisherDisplayName;
+    toggleClass(this.installA, "hide", x.installed);
+    toggleClass(this.installMore, "hide", x.installed);
+    toggleClass(this.installLi, "empty", x.installed);
+    toggleClass(this.manageLi, "disabled", !x.installed);
+    toggleClass(this.manageA, "hide", !x.installed);
+    toggleClass(this.manageA, "disabled", !x.installed);
+    if (x.installed) {
+      this.manageA.removeAttribute("aria-disabled");
+    } else {
+      this.manageA.setAttribute("aria-disabled", "true");
+    }
+    this.bindIcon(ext);
+  }
+
+  void bindIcon(Ext? ext) {
+    string data = if (ext != null) { ext.iconData } else { "" };
+    bool hasUrl = ext != null && ext.iconUrl.length > 0;
+    if (data.length > 0) {
+      if (this.img.getAttribute("src") != data) {
+        this.img.setAttribute("src", data);
+      }
+      this.img.setAttribute("style", "display: inherit; visibility: inherit;");
+      this.fallback.style.display = "none";
+    } else if (hasUrl) {
+      this.img.removeAttribute("src");
+      this.img.setAttribute("style", "visibility: hidden;");
+      this.fallback.style.display = "none";
+    } else {
+      this.img.removeAttribute("src");
+      this.img.setAttribute("style", "display: none;");
+      this.fallback.style.display = "";
+    }
+  }
+}
+
+void setChild(HTMLElement parent, HTMLElement child, bool on) {
+  bool attached = (child as JsValue).parentNode == (parent as JsValue);
+  if (on && !attached) {
+    append(parent, child);
+  } else if (!on && attached) {
+    child.remove();
+  }
+}
+
+HTMLElement actionItem(HTMLElement ul, string labelCls, string label, bool enabled, bool hover) {
+  HTMLElement li = append(ul, el("li", if (enabled) { "action-item" } else { "action-item disabled" }));
+  li.setAttribute("role", "presentation");
+  if (hover) {
+    li.setAttribute("custom-hover", "true");
+  }
+  HTMLElement a = append(li, el("a", "action-label codicon " + labelCls));
+  a.setAttribute("role", "button");
+  if (!enabled) {
+    a.setAttribute("aria-disabled", "true");
+  } else {
+    a.tabIndex = 0;
+  }
+  a.setAttribute("aria-label", label);
+  if (labelCls.indexOf(" label ") >= 0) {
+    a.textContent = label;
+  }
+  return li;
+}
+
+enum RowHit { Row, Install, InstallMore, Manage, Inert }
+
+// What a click inside a row hit: an action of its action bar or the row itself.
+RowHit rowHit(JsValue target) {
+  JsValue a = target.closest(".monaco-action-bar .action-label");
+  if (!a.truthy()) {
+    return if (target.closest(".monaco-action-bar").truthy()) { RowHit.Inert } else { RowHit.Row };
+  }
+  JsValue cl = a.classList;
+  if (cl.contains("hide").truthy() || cl.contains("disabled").truthy()) {
+    return RowHit.Inert;
+  }
+  if (cl.contains("manage").truthy()) {
+    return RowHit.Manage;
+  }
+  if (cl.contains("install").truthy() && !cl.contains("install-other-server").truthy()) {
+    return if (cl.contains("dropdown").truthy()) { RowHit.InstallMore } else { RowHit.Install };
+  }
+  return RowHit.Inert;
+}
+
+class ExtList {
+  string id;
+  HTMLElement element;     // .monaco-list
+  HTMLElement scroll;      // .monaco-scrollable-element
+  HTMLElement rows;        // .monaco-list-rows
+  HTMLElement hbar;
+  HTMLElement vbar;
+  HTMLElement vslider;
+  HTMLElement topShadow;
+  int width = 0;
+  int height = 0;
+  int scrollTop = 0;
+  int total = 0;
+  int focused = -1;
+  Ext[] items = [];        // by index; a page not yet loaded leaves holes (null)
+  bool[] pagesRequested = [];
+  RowTemplate[] pool = [];
+  (func(int)->void)? loadPage = null;
+  int fadeTimer = 0;
+  bool vbarVisible = false;
+  func()->void fadeFn = () => {};
+  init(HTMLElement parent) {
+    listCounter = listCounter + 1;
+    this.id = "list_id_" + listCounter;
+    this.element = div(parent, "monaco-list " + this.id + " mouse-support");
+    this.element.tabIndex = 0;
+    this.element.setAttribute("role", "list");
+    this.element.setAttribute("aria-label", "Extensions");
+    this.scroll = div(this.element, "monaco-scrollable-element mac");
+    this.scroll.setAttribute("role", "presentation");
+    this.scroll.setAttribute("style", "position: relative; overflow: hidden;");
+    this.rows = div(this.scroll, "monaco-list-rows");
+    this.rows.setAttribute("style", "transform: translate3d(0px, 0px, 0px); overflow: hidden; contain: strict;");
+    this.hbar = scrollbar(this.scroll, "invisible scrollbar horizontal", "position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict;");
+    this.vbar = scrollbar(this.scroll, "invisible scrollbar vertical", "position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict;");
+    this.vslider = this.vbar.firstChild as JsValue as HTMLElement;
+    this.topShadow = div(this.scroll, "shadow");
+    div(this.scroll, "shadow");
+    div(this.scroll, "shadow");
+    HTMLElement style = append(this.element, el("style", ""));
+    style.setAttribute("type", "text/css");
+    style.setAttribute("media", "screen");
+    style.textContent = listStyle(this.id);
+    this.hbar.style.width = "0px";
+    this.hbar.style.height = "8px";
+    this.hbar.style.left = "0px";
+    this.hbar.style.bottom = "0px";
+    (this.hbar.firstChild as JsValue as HTMLElement).style.width = "0px";
+    this.vbar.style.width = "8px";
+    this.vbar.style.right = "0px";
+    this.vbar.style.top = "0px";
+    ExtList self = this;
+    this.fadeFn = () => { self.fadeOut(); };
+    this.scroll.addEventListener("wheel", (Event e) => {
+      if (self.maxScroll() <= 0) {
+        return;
+      }
+      e.preventDefault();
+      self.setScrollTop(self.scrollTop + (asWheel(e).deltaY as JsValue as int));
+    });
+    this.rows.addEventListener("mousedown", (Event e) => {
+      JsValue t = (e as JsValue).target;
+      int index = self.indexAt(t);
+      if (index < 0 || rowHit(t) != RowHit.Row) {
+        return;
+      }
+      self.focused = index;
+      self.renderRows();
+      self.element.focus();
+    });
+    this.rows.addEventListener("click", (Event e) => {
+      JsValue t = (e as JsValue).target;
+      int index = self.indexAt(t);
+      Ext? x = self.itemAt(index);
+      if (x == null) {
+        return;
+      }
+      Ext ext = x;
+      RowHit hit = rowHit(t);
+      if (hit == RowHit.Row) {
+        openExtension(ext);
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      MouseEvent m = asMouse(e);
+      int cx = m.clientX as JsValue as int;
+      int cy = m.clientY as JsValue as int;
+      if (hit == RowHit.Install) {
+        installExtension(ext);
+      } else if (hit == RowHit.InstallMore) {
+        showInstallMenu(ext, cx, cy);
+      } else if (hit == RowHit.Manage) {
+        manageExtension(ext, cx, cy);
+      }
+    });
+    this.element.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "ArrowDown") {
+        e.preventDefault();
+        self.setFocus(self.focused + 1);
+      } else if (k.key == "ArrowUp") {
+        e.preventDefault();
+        self.setFocus(if (self.focused <= 0) { 0 } else { self.focused - 1 });
+      } else if (k.key == "Enter") {
+        Ext? x = self.itemAt(self.focused);
+        if (x != null) {
+          openExtension(x);
+        }
+      }
+    });
+    iconListeners.push(() => { self.renderRows(); });
+  }
+  int indexAt(JsValue target) {
+    JsValue row = target.closest(".monaco-list-row");
+    if (!row.truthy()) {
+      return -1;
+    }
+    return globalThis.Number(row.getAttribute("data-index")) as JsValue as int;
+  }
+  Ext? itemAt(int index) {
+    if (index < 0 || index >= this.items.length) {
+      return null;
+    }
+    return this.items[index] as JsValue as Ext?;
+  }
+  int maxScroll() {
+    int m = this.total * ROW_HEIGHT - this.height;
+    return if (m < 0) { 0 } else { m };
+  }
+  void setScrollTop(int top) {
+    int max = this.maxScroll();
+    int t = if (top > max) { max } else { top };
+    if (t < 0) {
+      t = 0;
+    }
+    this.scrollTop = t;
+    if (!this.vbarVisible) {
+      this.vbarVisible = true;
+      this.vbar.className = "visible scrollbar vertical";
+    }
+    clearTimeout(this.fadeTimer);
+    this.fadeTimer = setTimeout(this.fadeFn, 800);
+    this.renderRows();
+  }
+  void fadeOut() {
+    this.vbarVisible = false;
+    this.vbar.className = "invisible scrollbar vertical fade";
+  }
+  void setFocus(int index) {
+    if (index < 0 || index >= this.total) {
+      return;
+    }
+    this.focused = index;
+    int top = index * ROW_HEIGHT;
+    if (top < this.scrollTop) {
+      this.setScrollTop(top);
+    } else if (top + ROW_HEIGHT > this.scrollTop + this.height) {
+      this.setScrollTop(top + ROW_HEIGHT - this.height);
+    } else {
+      this.renderRows();
+    }
+  }
+  void setItems(Ext[] items, int total) {
+    this.items = [];
+    for (Ext x of items) {
+      this.items.push(x);
+    }
+    this.pagesRequested = [true];
+    this.total = total;
+    this.scrollTop = 0;
+    this.focused = -1;
+    for (RowTemplate t of this.pool) {
+      t.index = -1;
+      t.ext = null;
+    }
+    this.renderRows();
+  }
+  void addPage(int page, Ext[] items) {
+    int base = page * PAGE_SIZE;
+    while (this.items.length < base + items.length) {
+      this.items.push(null as JsValue as Ext);
+    }
+    for (int i = 0; i < items.length; i++) {
+      this.items[base + i] = items[i];
+    }
+    this.renderRows();
+  }
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    this.vbar.style.height = `${height}px`;
+    this.renderRows();
+  }
+  void updateScrollbars() {
+    int content = this.total * ROW_HEIGHT;
+    if (content > this.height && this.height > 0) {
+      int size = globalThis.Math.floor((this.height * this.height) / content) as JsValue as int;
+      if (size < 20) {
+        size = 20;
+      }
+      int pos = globalThis.Math.floor((this.scrollTop * (this.height - size)) / (content - this.height)) as JsValue as int;
+      this.vslider.style.height = `${size}px`;
+      this.vslider.style.transform = `translate3d(0px, ${pos}px, 0px)`;
+      if (!this.vbarVisible) {
+        this.vbar.className = "invisible scrollbar vertical fade";
+      }
+    } else {
+      this.vslider.style.height = "0px";
+    }
+    this.topShadow.className = if (this.scrollTop > 0) { "shadow top" } else { "shadow" };
+  }
+  // Binds the visible range to pooled templates (row i uses slot i % pool size, so a row that stays
+  // visible keeps its DOM); templates outside the range are detached.
+  void renderRows() {
+    this.rows.style.top = `${-this.scrollTop}px`;
+    this.rows.style.left = "0px";
+    this.rows.style.height = `${this.total * ROW_HEIGHT}px`;
+    this.updateScrollbars();
+    int first = 0;
+    int last = -1;
+    if (this.height > 0 && this.total > 0) {
+      first = globalThis.Math.floor(this.scrollTop / ROW_HEIGHT) as JsValue as int;
+      last = globalThis.Math.floor((this.scrollTop + this.height - 1) / ROW_HEIGHT) as JsValue as int;
+      if (last >= this.total) {
+        last = this.total - 1;
+      }
+    }
+    int need = last - first + 1;
+    int slots = (globalThis.Math.ceil(this.height / ROW_HEIGHT) as JsValue as int) + 1;
+    if (slots < need) {
+      slots = need;
+    }
+    if (slots != this.pool.length && need > 0) {
+      for (RowTemplate t of this.pool) {
+        t.row.remove();
+      }
+      this.pool = [];
+      for (int i = 0; i < slots; i++) {
+        RowTemplate t = new RowTemplate(this.rows);
+        t.row.remove();
+        this.pool.push(t);
+      }
+    }
+    int n = this.pool.length;
+    for (int k = 0; k < n; k++) {
+      RowTemplate t = this.pool[k];
+      // the visible row that maps to this slot, if any
+      int i = first + ((k - first % n) + n) % n;
+      if (need <= 0 || i > last) {
+        if (t.index >= 0) {
+          t.row.remove();
+          t.index = -1;
+          t.ext = null;
+        }
+        continue;
+      }
+      Ext? x = this.itemAt(i);
+      if (x == null) {
+        this.requestPage(i);
+      }
+      t.bind(this, i, x, i == this.focused);
+      if ((t.row as JsValue).parentNode != (this.rows as JsValue)) {
+        append(this.rows, t.row);
+      }
+    }
+  }
+  void requestPage(int index) {
+    int page = globalThis.Math.floor(index / PAGE_SIZE) as JsValue as int;
+    while (this.pagesRequested.length <= page) {
+      this.pagesRequested.push(false);
+    }
+    if (this.pagesRequested[page] || this.loadPage == null) {
+      return;
+    }
+    this.pagesRequested[page] = true;
+    func(int)->void lp = this.loadPage as JsValue as func(int)->void;
+    lp(page);
+  }
+}
+
+// ---- row actions (extensionsActions.ts) -----------------------------------------------------------
+
+void installExtension(Ext x) {
+  notifyInfo("Installing extensions is not available yet: " + x.displayName + " (" + x.id + ").");
+}
+
+void showInstallMenu(Ext x, int cx, int cy) {
+  MenuEntry[] items = [];
+  if (x.hasPreRelease) {
+    items.push(menuItem("Install Pre-Release", () => { installExtension(x); }));
+  }
+  items.push(menuItem("Install Specific Version...", () => { installExtension(x); }));
+  showContextMenu(items, cx, cy);
+}
+
+void manageExtension(Ext x, int cx, int cy) {
+  MenuEntry[] items = [
+    menuItem("Disable", () => {}),
+    menuItem("Uninstall", () => {}),
+    menuSeparator(),
+    menuItem("Copy", () => { globalThis.navigator.clipboard.writeText(x.displayName + "\n" + x.id); }),
+    menuItem("Copy Extension ID", () => { globalThis.navigator.clipboard.writeText(x.id); })
+  ];
+  showContextMenu(items, cx, cy);
+}
+
+// ---- the extension editor (extensionEditor.ts, header only) -----------------------------------------
+
+void openExtension(Ext x) {
+  CustomEditorInput input = new CustomEditorInput("workbench.editor.extension", x.id, "Extension: " + x.displayName, (HTMLElement parent) => {
+    HTMLElement root = div(parent, "extension-editor");
+    root.tabIndex = 0;
+    HTMLElement header = div(root, "header");
+    HTMLElement iconContainer = div(header, "icon-container");
+    HTMLElement img = append(iconContainer, el("img", "icon"));
+    img.setAttribute("draggable", "false");
+    if (x.iconData.length > 0) {
+      img.setAttribute("src", x.iconData);
+    }
+    HTMLElement details = div(header, "details");
+    HTMLElement title = div(details, "title");
+    span(title, "name clickable", x.displayName).setAttribute("role", "heading");
+    span(title, "version", "v" + x.version);
+    HTMLElement subtitle = div(details, "subtitle");
+    HTMLElement pub = div(subtitle, "subtitle-entry");
+    HTMLElement pubName = div(pub, "publisher clickable");
+    if (x.verified) {
+      append(pubName, el("span", "codicon codicon-extensions-verified-publisher"));
+    }
+    span(pubName, "publisher-name", x.publisherDisplayName);
+    if (x.installs > 0.0) {
+      HTMLElement ic = div(subtitle, "subtitle-entry install");
+      append(ic, el("span", "codicon codicon-extensions-install-count"));
+      span(ic, "count", (globalThis.Number(x.installs).toLocaleString("en-US") as string));
+    }
+    if (x.rating > 0.0) {
+      HTMLElement rt = div(subtitle, "subtitle-entry rating");
+      HTMLElement stars = span(rt, "ratings extension-ratings", "");
+      float r = (globalThis.Math.round(x.rating * 2.0) as JsValue as float) / 2.0;
+      for (int i = 1; i <= 5; i++) {
+        float fi = i as JsValue as float;
+        string star = if (r >= fi) { "extensions-star-full" } else { if (r >= fi - 0.5) { "extensions-star-half" } else { "extensions-star-empty" } };
+        append(stars, el("span", "codicon codicon-" + star));
+      }
+      span(stars, "count", "(" + x.ratingCount + ")");
+    }
+    div(details, "description").textContent = x.description;
+    HTMLElement actions = div(details, "actions-status-container");
+    HTMLElement bar = div(actions, "monaco-action-bar");
+    HTMLElement ul = append(bar, el("ul", "actions-container"));
+    ul.setAttribute("role", "toolbar");
+    if (!x.installed) {
+      HTMLElement li = actionItem(ul, "extension-action label filled-label prominent install", "Install", true, true);
+      li.addEventListener("click", (Event e) => { installExtension(x); });
+    }
+  });
+  input.icon = "extensions";
+  openCustomEditor(input, pinnedOptions());
+}
+
+// ---- sections (ExtensionsListView) ---------------------------------------------------------------
+
+class Section {
+  string id;
+  ViewPane pane;
+  HTMLElement message;
+  HTMLElement messageText;
+  HTMLElement listWrap;
+  ExtList list;
+  HTMLElement? badge = null;
+  bool flexible = false;     // Installed: as tall as its items (flexibleHeight)
+  bool fixed = false;        // Recommended: header + minimum body
+  init(string id, string name, bool withBadge) {
+    this.id = id;
+    ViewDescriptor d = new ViewDescriptor(id, name, "workbench.view.extensions", "default-view-icon", 0, (ViewPane p) => {});
+    d.headerClass = "extension-view-header";
+    this.pane = new ViewPane(d);
+    this.pane.rendered = true;
+    JsValue h = this.pane.header as JsValue;
+    HTMLElement icon = h.querySelector(".icon") as HTMLElement;
+    icon.setAttribute("custom-hover", "true");
+    icon.setAttribute("aria-label", name);
+    icon.setAttribute("style", "color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));");
+    this.pane.titleEl.setAttribute("custom-hover", "true");
+    this.pane.titleEl.removeAttribute("title");
+    HTMLElement actions = h.querySelector(".actions") as HTMLElement;
+    actions.classList.add("show-always");
+    JsValue ul = h.querySelector(".actions-container");
+    if (ul.truthy()) {
+      ul.setAttribute("aria-label", name + " actions");
+    }
+    if (withBadge) {
+      HTMLElement wrapper = div(this.pane.header, "count-badge-wrapper");
+      HTMLElement b = div(wrapper, "monaco-count-badge");
+      b.setAttribute("style", "background-color: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border: 1px solid var(--vscode-contrastBorder);");
+      b.textContent = "0";
+      this.badge = b;
+    }
+    this.message = div(this.pane.body, "message-container hidden");
+    div(this.message, "");
+    this.messageText = div(this.message, "message");
+    this.listWrap = div(this.pane.body, "extensions-list");
+    this.list = new ExtList(this.listWrap);
+    Section self = this;
+    this.pane.onLayout((int w, int bodyH) => {
+      self.listWrap.style.height = `${if (self.listWrap.classList.contains("hidden")) { 0 } else { bodyH }}px`;
+      self.list.layout(w, bodyH);
+    });
+  }
+  void setCount(int n) {
+    if (this.badge != null) {
+      HTMLElement b = this.badge as JsValue as HTMLElement;
+      b.textContent = "" + n;
+    }
+  }
+  void showMessage(string text) {
+    this.message.classList.remove("hidden");
+    this.messageText.textContent = text;
+    HTMLElement icon = this.message.firstChild as JsValue as HTMLElement;
+    icon.className = "";
+    this.listWrap.classList.add("hidden");
+    this.listWrap.style.height = "0px";
+  }
+  void showList(Ext[] items, int total) {
+    this.message.classList.add("hidden");
+    this.messageText.textContent = "";
+    this.listWrap.classList.remove("hidden");
+    this.listWrap.style.height = `${this.pane.height}px`;
+    toggleClass(this.list.element, "selection-none", total > 0);
+    this.list.setItems(items, total);
+    this.setCount(total);
+  }
+}
+
+// ---- the viewlet (ExtensionsViewPaneContainer) -------------------------------------------------------
+
+class ExtensionsViewlet {
+  HTMLElement root;
+  HTMLElement header;
+  HTMLInputElement input;
+  HTMLElement placeholder;
+  HTMLElement inputContainer;
+  HTMLElement editorEl;
+  HTMLElement clearLi;
+  HTMLElement clearA;
+  HTMLElement extensionsEl;
+  PaneView defaultView;
+  PaneView searchView;
+  Section installed;
+  Section popular;
+  Section recommended;
+  Section marketplace;
+  string searchText = "";
+  int searchTimer = 0;
+  int searchSeq = 0;
+  int width = 0;
+  int height = 0;
+  bool loaded = false;
+  init(HTMLElement root) {
+    this.root = root;
+    HTMLElement overlay = div(root, "overlay");
+    overlay.setAttribute("aria-hidden", "true");
+    overlay.setAttribute("style", "background-color: rgba(83, 89, 93, 0.5); display: none;");
+    this.header = div(root, "header");
+    this.header.style.height = `${SEARCH_HEADER}px`;
+    HTMLElement search = div(this.header, "extensions-search-container");
+    this.inputContainer = div(search, "suggest-input-container");
+    this.inputContainer.setAttribute("style", "--editor-font-size: 13px; background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border-width: 1px; border-style: solid; border-color: var(--vscode-input-border, transparent);");
+    this.placeholder = div(this.inputContainer, "suggest-input-placeholder");
+    this.placeholder.setAttribute("style", "color: var(--vscode-input-placeholderForeground);");
+    this.placeholder.textContent = "Search Extensions in Marketplace";
+    this.editorEl = div(this.inputContainer, "monaco-editor no-user-select mac showUnused showDeprecated vs-dark");
+    this.editorEl.setAttribute("role", "code");
+    this.editorEl.setAttribute("data-uri", "extensions:searchinput");
+    HTMLElement guard = div(this.editorEl, "overflow-guard");
+    this.input = asInput(append(guard, el("input", "extensions-search-input")));
+    this.input.setAttribute("type", "text");
+    this.input.setAttribute("spellcheck", "false");
+    this.input.setAttribute("aria-label", "Search Extensions in Marketplace");
+    HTMLElement actionsContainer = div(search, "extensions-search-actions-container");
+    HTMLElement tb = div(actionsContainer, "monaco-toolbar");
+    HTMLElement bar = div(tb, "monaco-action-bar");
+    HTMLElement ul = append(bar, el("ul", "actions-container"));
+    ul.setAttribute("role", "toolbar");
+    this.clearLi = append(ul, el("li", "action-item menu-entry disabled"));
+    this.clearLi.setAttribute("role", "presentation");
+    this.clearLi.setAttribute("custom-hover", "true");
+    this.clearA = append(this.clearLi, el("a", "action-label disabled codicon codicon-extensions-clear-search-results"));
+    this.clearA.setAttribute("role", "button");
+    this.clearA.setAttribute("aria-label", "Clear Extensions Search Results");
+    this.clearA.setAttribute("aria-disabled", "true");
+    HTMLElement filterLi = append(ul, el("li", "action-item menu-entry"));
+    filterLi.setAttribute("role", "presentation");
+    HTMLElement dd = div(filterLi, "monaco-dropdown");
+    HTMLElement ddl = div(dd, "dropdown-label");
+    HTMLElement filterA = append(ddl, el("a", "action-label codicon codicon-extensions-filter"));
+    filterA.setAttribute("role", "button");
+    filterA.tabIndex = 0;
+    filterA.setAttribute("aria-haspopup", "true");
+    filterA.setAttribute("aria-expanded", "false");
+    filterA.setAttribute("aria-label", "Filter Extensions...");
+    filterA.setAttribute("custom-hover", "true");
+    HTMLElement notification = div(this.header, "notification-container hidden");
+    notification.tabIndex = 0;
+    this.extensionsEl = div(root, "extensions");
+    this.defaultView = new PaneView(this.extensionsEl);
+    this.defaultView.setOrientation(false);
+    this.searchView = new PaneView(this.extensionsEl);
+    this.searchView.setOrientation(false);
+    this.searchView.element.style.display = "none";
+    this.installed = new Section("workbench.views.extensions.installed", "Installed", true);
+    this.popular = new Section("workbench.views.extensions.popular", "Popular", false);
+    this.recommended = new Section("extensions.recommendedList", "Recommended", true);
+    this.marketplace = new Section("workbench.views.extensions.marketplace", "Marketplace", false);
+    this.installed.flexible = true;
+    this.recommended.fixed = true;
+    ExtensionsViewlet self = this;
+    for (Section s of [this.installed, this.popular, this.recommended]) {
+      this.defaultView.addPane(s.pane);
+      s.pane.onDidChangeExpansion.on(() => {
+        self.applySizes();
+        self.layout(self.width, self.height);
+      });
+    }
+    this.searchView.addPane(this.marketplace.pane);
+    this.marketplace.pane.setHeaderVisible(false);
+    this.searchView.updateItems();
+    this.applySizes();
+    this.input.addEventListener("input", (Event e) => { self.onInput(false); });
+    this.input.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter") {
+        self.onInput(true);
+      } else if (k.key == "Escape" && self.input.value.length > 0) {
+        self.setSearch("");
+      } else if (k.key == "ArrowDown") {
+        e.preventDefault();
+        Section s = self.activeSection();
+        s.list.element.focus();
+        s.list.setFocus(0);
+      }
+    });
+    this.input.addEventListener("focus", (Event e) => {
+      self.inputContainer.classList.add("synthetic-focus");
+      self.editorEl.classList.add("focused");
+    });
+    this.input.addEventListener("blur", (Event e) => {
+      self.inputContainer.classList.remove("synthetic-focus");
+      self.editorEl.classList.remove("focused");
+    });
+    this.clearLi.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      if (self.input.value.length > 0) {
+        self.setSearch("");
+        self.input.focus();
+      }
+    });
+    filterA.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      JsValue r = (filterA as JsValue).getBoundingClientRect();
+      showContextMenu(self.filterMenu(), r.left as JsValue as int, r.bottom as JsValue as int);
+    });
+    this.popular.list.loadPage = (int page) => { self.loadPopularPage(page); };
+  }
+
+  Section activeSection() {
+    if (this.searchText.length > 0) {
+      return this.marketplace;
+    }
+    return this.popular;
+  }
+
+  MenuEntry[] filterMenu() {
+    ExtensionsViewlet self = this;
+    MenuEntry category = menuItem("Category", () => {});
+    for (string c of ["AI", "Azure", "Chat", "Data Science", "Debuggers", "Extension Packs", "Education", "Formatters", "Keymaps", "Language Packs", "Linters", "Machine Learning", "Notebooks", "Programming Languages", "SCM Providers", "Snippets", "Testing", "Themes", "Visualization", "Other"]) {
+      string q = if (c.indexOf(" ") >= 0) { "@category:\"" + c.toLowerCase() + "\"" } else { "@category:" + c.toLowerCase() };
+      category.submenu.push(menuItem(c, () => { self.setSearch(q); }));
+    }
+    MenuEntry sortBy = menuItem("Sort By", () => {});
+    sortBy.submenu = [
+      menuItem("Install Count", () => { self.setSearch(self.withSort("installs")); }),
+      menuItem("Rating", () => { self.setSearch(self.withSort("rating")); }),
+      menuItem("Name", () => { self.setSearch(self.withSort("name")); }),
+      menuItem("Published Date", () => { self.setSearch(self.withSort("publishedDate")); }),
+      menuItem("Updated Date", () => { self.setSearch(self.withSort("updateDate")); })
+    ];
+    return [
+      menuItem("Featured", () => { self.setSearch("@featured "); }),
+      menuItem("Most Popular", () => { self.setSearch("@popular "); }),
+      menuItem("Recommended", () => { self.setSearch("@recommended "); }),
+      menuItem("Recently Published", () => { self.setSearch("@recentlyPublished "); }),
+      menuSeparator(),
+      category,
+      menuSeparator(),
+      menuItem("Installed", () => { self.setSearch("@installed "); }),
+      menuItem("Updates", () => { self.setSearch("@updates"); }),
+      menuItem("Built-in", () => { self.setSearch("@builtin "); }),
+      menuItem("Enabled", () => { self.setSearch("@enabled "); }),
+      menuItem("Disabled", () => { self.setSearch("@disabled "); }),
+      menuItem("Workspace Unsupported", () => { self.setSearch("@workspaceUnsupported"); }),
+      menuSeparator(),
+      sortBy
+    ];
+  }
+
+  string withSort(string by) {
+    Regex re = new Regex("@sort:\\S*\\s*", "g");
+    string base = this.input.value.replace(re, "").trim();
+    return (if (base.length > 0) { base + " " } else { "" }) + "@sort:" + by + " ";
+  }
+
+  void setSearch(string text) {
+    this.input.value = text;
+    this.onInput(true);
+  }
+
+  void updateInputState() {
+    bool empty = this.input.value.length == 0;
+    this.placeholder.style.visibility = if (empty) { "" } else { "hidden" };
+    toggleClass(this.clearLi, "disabled", empty);
+    toggleClass(this.clearA, "disabled", empty);
+    if (empty) {
+      this.clearA.setAttribute("aria-disabled", "true");
+      this.clearA.removeAttribute("tabindex");
+    } else {
+      this.clearA.removeAttribute("aria-disabled");
+      this.clearA.tabIndex = 0;
+    }
+  }
+
+  void onInput(bool now) {
+    this.updateInputState();
+    clearTimeout(this.searchTimer);
+    ExtensionsViewlet self = this;
+    if (now) {
+      this.runSearch(this.input.value.trim());
+    } else {
+      this.searchTimer = setTimeout(() => { self.runSearch(self.input.value.trim()); }, 500);
+    }
+  }
+
+  void runSearch(string text) {
+    if (text == this.searchText) {
+      return;
+    }
+    this.searchText = text;
+    bool searching = text.length > 0;
+    this.defaultView.element.style.display = if (searching) { "none" } else { "" };
+    this.searchView.element.style.display = if (searching) { "" } else { "none" };
+    this.layout(this.width, this.height);
+    if (searching) {
+      this.searchSeq = this.searchSeq + 1;
+      this.search(text, this.searchSeq);
+    }
+  }
+
+  async void search(string text, int seq) {
+    Section s = this.marketplace;
+    ExtensionsViewlet self = this;
+    s.list.loadPage = null;
+    if (text.startsWith("@installed") || text.startsWith("@enabled")) {
+      s.showList(installedExtensions, installedExtensions.length);
+      if (installedExtensions.length == 0) {
+        s.showMessage("No extensions found.");
+      }
+      return;
+    }
+    if (text.startsWith("@builtin") || text.startsWith("@disabled") || text.startsWith("@updates") || text.startsWith("@workspaceUnsupported")) {
+      s.showMessage("No extensions found.");
+      return;
+    }
+    if (text.startsWith("@recommended")) {
+      Ext[] recs = [];
+      for (int i = 0; i < this.recommended.list.total; i++) {
+        Ext? r = this.recommended.list.itemAt(i);
+        if (r != null) {
+          Ext rr = r;
+          recs.push(rr);
+        }
+      }
+      if (recs.length == 0) {
+        s.showMessage("No extensions found.");
+      } else {
+        s.showList(recs, recs.length);
+      }
+      return;
+    }
+    JsValue[] criteria = [];
+    int sortBy = 0;
+    string key = "search-" + text;
+    string rest = text;
+    if (text.startsWith("@popular") || text.startsWith("@most")) {
+      sortBy = 4;
+      rest = "";
+    } else if (text.startsWith("@featured")) {
+      criteria.push(criterion(9, ""));
+      rest = "";
+    } else if (text.startsWith("@recentlyPublished")) {
+      sortBy = 10;
+      rest = "";
+    }
+    Regex sortRe = new Regex("@sort:(\\S+)");
+    JsValue m = sortRe.exec(rest) as JsValue;
+    if (m.truthy()) {
+      string by = toStr(m[1]);
+      sortBy = if (by == "installs") { 4 } else { if (by == "rating") { 12 } else { if (by == "name") { 2 } else { if (by == "publishedDate") { 10 } else { if (by == "updateDate") { 1 } else { 0 } } } } };
+      rest = rest.replace(new Regex("@sort:\\S+", "g"), "").trim();
+    }
+    Regex catRe = new Regex("@category:(\"[^\"]+\"|\\S+)");
+    JsValue cm = catRe.exec(rest) as JsValue;
+    if (cm.truthy()) {
+      string cat = toStr(cm[1]).split("\"").join("");
+      criteria.push(criterion(5, cat));
+      rest = rest.replace(new Regex("@category:(\"[^\"]+\"|\\S+)", "g"), "").trim();
+    }
+    if (rest.length > 0) {
+      criteria.push(criterion(10, rest));
+    }
+    QueryResult r = await query(key + "-1", criteria, 1, PAGE_SIZE, sortBy);
+    if (seq != this.searchSeq) {
+      return;
+    }
+    if (r.error.length > 0) {
+      s.showMessage("Error while fetching extensions. " + r.error);
+      return;
+    }
+    if (r.total == 0) {
+      s.showMessage("No extensions found.");
+      return;
+    }
+    s.showList(r.items, r.total);
+    s.list.loadPage = (int page) => { self.loadSearchPage(key, criteria, sortBy, page, seq); };
+  }
+
+  async void loadSearchPage(string key, JsValue[] criteria, int sortBy, int page, int seq) {
+    QueryResult r = await query(key + "-" + (page + 1), criteria, page + 1, PAGE_SIZE, sortBy);
+    if (seq == this.searchSeq) {
+      this.marketplace.list.addPage(page, r.items);
+    }
+  }
+
+  async void loadPopularPage(int page) {
+    QueryResult r = await query("popular-" + (page + 1), [], page + 1, PAGE_SIZE, 4);
+    this.popular.list.addPage(page, r.items);
+  }
+
+  // Installed and Popular first, then Recommended (ExtensionsListView.show for each default view).
+  async void load() {
+    if (this.loaded) {
+      return;
+    }
+    this.loaded = true;
+    JsValue inst = await invoke("extensions.installed", null as JsValue);
+    installedExtensions = [];
+    installedIds = new Map();
+    for (JsValue m of toArray(inst)) {
+      Ext e = new Ext();
+      e.id = toStr(m.id);
+      e.name = toStr(m.name);
+      e.displayName = toStr(m.displayName);
+      e.version = toStr(m.version);
+      e.description = toStr(m.description);
+      e.publisher = toStr(m.publisher);
+      e.publisherDisplayName = toStr(m.publisher);
+      e.installed = true;
+      installedExtensions.push(e);
+      installedIds.set(e.id.toLowerCase(), true);
+    }
+    if (installedExtensions.length == 0) {
+      this.installed.showMessage("No extensions found.");
+      this.installed.setCount(0);
+    } else {
+      this.installed.showList(installedExtensions, installedExtensions.length);
+    }
+    this.applySizes();
+    this.layout(this.width, this.height);
+    JsValue tips = await invoke("extensions.tips", object { folder: workspace.folder });
+    extensionProperties = tips.extensionProperties;
+    string[] ids = [];
+    for (JsValue id of toArray(tips.important)) {
+      ids.push(toStr(id));
+    }
+    for (JsValue id of toArray(tips.others)) {
+      ids.push(toStr(id));
+    }
+    recommendedIds = new Map();
+    for (string id of ids) {
+      recommendedIds.set(id.toLowerCase(), true);
+    }
+    for (JsValue id of toArray(tips.languageTips)) {
+      recommendedIds.set(toStr(id).toLowerCase(), true);
+    }
+    QueryResult pop = await query("popular-1", [], 1, PAGE_SIZE, 4);
+    if (pop.error.length > 0) {
+      this.popular.showMessage("Error while fetching extensions. " + pop.error);
+    } else {
+      this.popular.showList(pop.items, pop.total);
+    }
+    string[] wanted = [];
+    for (string id of ids) {
+      if (!installedIds.has(id.toLowerCase())) {
+        wanted.push(id);
+      }
+    }
+    if (wanted.length == 0) {
+      this.recommended.showMessage("No extensions found.");
+      this.recommended.setCount(0);
+      this.applySizes();
+      this.layout(this.width, this.height);
+      return;
+    }
+    JsValue[] criteria = [];
+    for (string id of wanted) {
+      criteria.push(criterion(7, id.toLowerCase()));
+    }
+    QueryResult rec = await query("recommended-" + wanted.join(","), criteria, 1, wanted.length, 0);
+    Ext[] ordered = [];
+    for (string id of wanted) {
+      for (Ext e of rec.items) {
+        if (e.id.toLowerCase() == id.toLowerCase()) {
+          ordered.push(e);
+        }
+      }
+    }
+    if (ordered.length == 0) {
+      this.recommended.showMessage(if (rec.error.length > 0) { "Error while fetching extensions. " + rec.error } else { "No extensions found." });
+      this.recommended.setCount(0);
+    } else {
+      this.recommended.showList(ordered, ordered.length);
+    }
+    this.applySizes();
+    this.layout(this.width, this.height);
+  }
+
+  // Pane sizes: Installed is as tall as its rows (0 rows: header only), Popular takes the rest,
+  // Recommended keeps its minimum body (ViewPaneContainer's initial distribution).
+  void applySizes() {
+    this.defaultView.updateItems();
+    Section inst = this.installed;
+    SplitItem? ii = inst.pane.item;
+    if (ii != null && inst.pane.expanded) {
+      SplitItem it = ii;
+      int rows = installedExtensions.length * ROW_HEIGHT;
+      int size = PANE_HEADER_SIZE + rows;
+      it.flex = false;
+      it.size = size;
+      it.minimum = PANE_HEADER_SIZE + if (rows < 120) { rows } else { 120 };
+      it.maximum = size;
+    }
+    Section rec = this.recommended;
+    SplitItem? ri = rec.pane.item;
+    if (ri != null && rec.pane.expanded) {
+      SplitItem it = ri;
+      int size = PANE_HEADER_SIZE + rec.pane.descriptor.minimumBodySize;
+      it.flex = false;
+      it.size = size;
+      it.minimum = PANE_HEADER_SIZE;
+      it.maximum = 100000;
+    }
+  }
+
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    int h = height - SEARCH_HEADER;
+    if (h < 0) {
+      h = 0;
+    }
+    this.extensionsEl.style.height = `${h}px`;
+    int inputWidth = width - 32 - 58;
+    this.placeholder.style.width = `${inputWidth - 2}px`;
+    this.editorEl.style.width = `${inputWidth}px`;
+    this.editorEl.style.height = "20px";
+    // Side bar pane views are laid out 5px shorter than their content area (measured on master:
+    // .extensions 758px, its panes 753px; Run and Debug 799px, 794px).
+    int ph = if (h > 5) { h - 5 } else { 0 };
+    if (this.searchText.length > 0) {
+      this.searchView.layout(width, ph);
+    } else {
+      this.defaultView.layout(width, ph);
+    }
+  }
+}
+
+ExtensionsViewlet? viewlet = null;
 
 export void registerExtensions() {
+  ViewContainer? c = viewContainers.get("workbench.view.extensions");
+  if (c == null) {
+    return;
+  }
+  ViewContainer container = c;
+  container.renderBody = (HTMLElement root) => {
+    ExtensionsViewlet v = new ExtensionsViewlet(root);
+    viewlet = v;
+  };
+  container.layoutBody = (int w, int h) => {
+    ExtensionsViewlet? v = viewlet;
+    if (v != null) {
+      v.layout(w, h);
+    }
+  };
+  container.onShow = () => {
+    ExtensionsViewlet? v = viewlet;
+    if (v != null) {
+      v.load();
+      ExtensionsViewlet vv = v;
+      setTimeout(() => { vv.input.focus(); }, 0);
+    }
+  };
+  Action refresh = new Action("workbench.extensions.action.refreshExtension", "Refresh", "extensions-refresh", () => {
+    ExtensionsViewlet? v = viewlet;
+    if (v != null) {
+      v.loaded = false;
+      v.load();
+    }
+  });
+  refresh.cls = "menu-entry";
+  container.setTitleActions([refresh], [
+    menuItem("Check for Extension Updates", () => {}),
+    menuItem("Auto Update Extensions", () => {}),
+    menuSeparator(),
+    menuItem("Enable All Extensions", () => {}),
+    menuItem("Disable All Installed Extensions", () => {}),
+    menuSeparator(),
+    menuItem("Install from VSIX...", () => {})
+  ]);
+  registerCommand("workbench.extensions.search", "Search Extensions", "Extensions", (JsValue arg) => {
+    executeCommand("workbench.view.extensions", null as JsValue);
+    ExtensionsViewlet? v = viewlet;
+    if (v != null) {
+      v.setSearch(toStr(arg));
+    }
+  });
+  registerCommand("workbench.extensions.action.showRecommendedExtensions", "Show Recommended Extensions", "Extensions", (JsValue arg) => {
+    executeCommand("workbench.view.extensions", null as JsValue);
+    ExtensionsViewlet? v = viewlet;
+    if (v != null) {
+      v.setSearch("@recommended ");
+    }
+  });
+  registerCommand("workbench.extensions.action.showPopularExtensions", "Show Popular Extensions", "Extensions", (JsValue arg) => {
+    executeCommand("workbench.view.extensions", null as JsValue);
+    ExtensionsViewlet? v = viewlet;
+    if (v != null) {
+      v.setSearch("@popular ");
+    }
+  });
 }
