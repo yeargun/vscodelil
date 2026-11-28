@@ -53,6 +53,14 @@ drops the flag so the configured search runs. Keep `[execution] jobs = 1`: the M
 - A test that needs a browser uses Electron from `~/vscodelil/node_modules/electron` or a
   headless page; Node-only libraries test under `node --test`.
 
+## Performance first
+
+The public API is the upstream one; everything behind it is LilScript-native and as low-overhead as
+possible: plain `enum`s (int tags, `match`) and `flags enum`s instead of strings for closed sets,
+`struct`s (values, updated in place) for small data, flat arrays for per-item data, `JsValue` only
+at the API boundary, no per-item closures or allocations that can be hoisted. Strings exist only
+where the upstream API exposes them. Same results, same behaviour: tests prove it.
+
 ## Rules for agents doing this work
 
 - Only touch your own package directory (and, when your brief says so, the listed files in

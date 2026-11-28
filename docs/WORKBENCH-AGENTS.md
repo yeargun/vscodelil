@@ -45,6 +45,21 @@ included as-is, so reproducing upstream's DOM exactly is what makes it look righ
 - A complete example of a list/tree view with exact upstream DOM: `contrib/scm/scmView.lil`
   (`ListShell`, `listRow`, `treeRow`, `countBadge`, `inlineActions`).
 
+## Performance first: upstream's behaviour, not its data shapes
+The UI and UX must be identical (DOM, classes, geometry, behaviour). Internals are written for the
+compiler, as flat and low-overhead as possible; deviating from upstream's TypeScript shapes is expected.
+- No string-typed state. Closed sets (alignment, kind, mode, state, severity) are plain enums
+  (`enum Alignment { Left, Right }`, int tags) dispatched with `match`; option sets are
+  `flags enum`. Strings appear only at the edge: a class name, an id, a label, a host message.
+  String-ABI enums (`enum K: string`) store the string: only where a value really crosses to JS.
+- Small data is a `struct` (a value, updated in place, no allocation per copy): positions, ranges,
+  rects, colours, tokens, layout entries. Classes only for identity and long-lived owners.
+- Flat storage for anything per row, line, token or item: parallel arrays or arrays of structs, ints
+  over strings for ids and keys, no maps of strings in hot paths, no closures per item.
+- Avoid `JsValue` in hot paths; type it at the crossing once. No per-frame or per-event allocation
+  you could hoist; reuse DOM nodes (upstream's list/tree views virtualize: so do we).
+- Upstream algorithms stay (they define behaviour), re-expressed with the above.
+
 ## LilScript rules that bite
 - JsValue to number: `x as JsValue as int` / `as float`; never `(x as JsValue as float) as int`.
 - A func kept in a `JsValue?` field: `h as JsValue as func()->T`.
