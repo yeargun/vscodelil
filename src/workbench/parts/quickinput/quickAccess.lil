@@ -12,7 +12,7 @@ import { invoke } from "../../../base/host";
 import { workspace, onDidChangeWorkspace } from "../../services/workspace";
 import { iconClasses, FILE } from "../../services/fileIcons";
 import { openFile, OpenOptions, activeFile, activeCodeEditor, onDidActiveEditorChange } from "../../services/editorService";
-import { ViewContainer, ViewDescriptor, containersAt } from "../../views";
+import { ViewContainer, ViewDescriptor, ViewLocation, containersAt } from "../../views";
 import { openContainer } from "../../actions";
 import { QuickPickItem, QuickPickButton, QuickAccessProvider, quickAccessProviders, registerQuickAccessProvider, showQuickAccess, refreshQuickAccess, setQuickInputBusy, acceptMods, acceptInBackground, TRIGGER_NO_ACTION, TRIGGER_CLOSE, TRIGGER_REMOVE_ITEM } from "../../services/quickInput";
 import { ScorerItem, ScorerCache, ItemScore, PreparedQuery, prepareQuery, scoreItemFuzzy, compareItemsByFuzzyScore } from "./fuzzyScorer";
@@ -608,7 +608,7 @@ void acceptHelp(QuickPickItem it, string filter) {
 
 QuickPickItem[] provideViews(string filter) {
   QuickPickItem[] out = [];
-  for (string location of ["sidebar", "panel", "auxiliarybar"]) {
+  for (ViewLocation location of [ViewLocation.Sidebar, ViewLocation.Panel, ViewLocation.AuxiliaryBar]) {
     for (ViewContainer c of containersAt(location)) {
       bool first = true;
       ViewDescriptor[] views = c.views;
@@ -660,6 +660,7 @@ QuickPickItem[] provideTasks(string filter) {
 }
 
 void acceptTask(QuickPickItem it, string filter) {
+  executeCommand("workbench.action.tasks.runTask", null as JsValue);
 }
 
 // ---- registration ---------------------------------------------------------------------
@@ -700,7 +701,6 @@ export bool registerQuickAccessProviders() {
   registerCommand("workbench.action.gotoLine", "Go to Line/Column...", "", (JsValue a) => { showQuickAccess(":"); });
   registerCommand("workbench.action.gotoSymbol", "Go to Symbol in Editor...", "", (JsValue a) => { showQuickAccess("@"); });
   registerCommand("workbench.action.quickOpenView", "Open View", "View", (JsValue a) => { showQuickAccess("view "); });
-  registerCommand("workbench.action.tasks.runTask", "Run Task", "Tasks", (JsValue a) => { showQuickAccess("task "); });
   registerCommand("workbench.action.quickOpenHelp", "Quick Open Help", "Help", (JsValue a) => { showQuickAccess("?"); });
   registerKeybinding("cmd+p", "workbench.action.quickOpen", "");
   registerKeybinding("cmd+e", "workbench.action.quickOpen", "");

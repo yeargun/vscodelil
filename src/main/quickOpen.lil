@@ -2,27 +2,10 @@
 // `rg --files` in the workspace folder, the way VS Code's file search does, and resolves with
 // the relative paths. `quickOpen.files` takes { folder } and resolves with { files: string[] }.
 
-import { ipcMain, execFile, existsSync } from "./node";
+import { ipcMain, execFile } from "./node";
+import { rgPath } from "./search";
 
 extern JsValue globalThis;
-
-string QO_RG_BUNDLED = "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules.asar.unpacked/@vscode/ripgrep-universal/bin/darwin-arm64/rg";
-
-string quickOpenRgPath() {
-  JsValue env = globalThis.process.env.VSCODELIL_RG;
-  if (env is string) {
-    string e = env;
-    if (e.length > 0) {
-      return e;
-    }
-  }
-  for (string p of [QO_RG_BUNDLED, "/opt/homebrew/bin/rg", "/usr/local/bin/rg"]) {
-    if (existsSync(p)) {
-      return p;
-    }
-  }
-  return "rg";
-}
 
 JsValue listFiles(string folder) {
   JsValue P = globalThis.Promise;
@@ -33,7 +16,7 @@ JsValue listFiles(string folder) {
       "-g", "!**/.git", "-g", "!**/.svn", "-g", "!**/.hg", "-g", "!**/.DS_Store", "-g", "!**/Thumbs.db",
       "-g", "!**/node_modules", "-g", "!**/bower_components", "-g", "!**/*.code-search",
       "--no-ignore-parent", "--follow", "--no-config", "--no-ignore-global");
-    execFile(quickOpenRgPath(), args, object { cwd: folder, maxBuffer: 268435456, encoding: "utf8" }, (JsValue err, string stdout, string stderr) => {
+    execFile(rgPath(), args, object { cwd: folder, maxBuffer: 268435456, encoding: "utf8" }, (JsValue err, string stdout, string stderr) => {
       JsValue files = globalThis.Array.of();
       if (stdout is string) {
         string out = stdout;

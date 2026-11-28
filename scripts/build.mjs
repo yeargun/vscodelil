@@ -5,9 +5,9 @@
 //   out/renderer/themes/*.css          one generated stylesheet per colour theme
 //   out/renderer/monaco/               the LilScript editor runtime (monacolil) and its workers
 //
-//   node scripts/build.mjs [--profile dev|fast|balanced|max] [--only main|renderer|css]
+//   node scripts/build.mjs [--profile dev|fast|balanced|max] [--only main|renderer|css] [--no-lock]
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -19,8 +19,12 @@ const flag = (name, fallback) => {
 };
 const profile = flag("profile", process.env.LIL_PROFILE ?? "dev");
 const only = flag("only", null);
+const writeLock = !args.includes("--no-lock");
 const lilscript = process.env.LILSCRIPT ?? join(process.env.HOME, "lilscript/target/release/lilscript");
 const monacolil = process.env.MONACOLIL ?? join(process.env.HOME, "monacolil/dist");
+const xtermlil = process.env.XTERMLIL ?? join(process.env.HOME, "xtermlil/dist");
+const ripgrepBin = process.env.RIPGREPLIL_BIN ?? join(process.env.HOME, "ripgreplil/bin/darwin-arm64/rg");
+const ptyHelperBin = process.env.NODE_PTY_HELPER ?? join(process.env.HOME, "node-ptylil/prebuilds/darwin-arm64/pty-helper");
 const vendor = join(root, "vendor/vscode");
 // VSCODELIL_OUT: a separate output directory (parallel sessions each build into their own).
 const out = process.env.VSCODELIL_OUT ? resolve(process.env.VSCODELIL_OUT) : join(root, "out");
@@ -35,7 +39,8 @@ const step = (label, fn) => {
 };
 
 function compile(entry, output, extra) {
-  execFileSync(lilscript, [entry, ...extra, "--write-lock", "--profile", profile, "-o", output], { cwd: root, stdio: "inherit" });
+  const lockArgs = writeLock ? ["--write-lock"] : [];
+  execFileSync(lilscript, [entry, ...extra, ...lockArgs, "--profile", profile, "-o", output], { cwd: root, stdio: "inherit" });
 }
 
 // Runtime files that LilScript modules import with `import extern` must exist next to the
@@ -45,8 +50,32 @@ function syncRuntimeLibs() {
   mkdirSync(join(libSrc, "monaco"), { recursive: true });
   cpSync(join(monacolil, "monaco.esm.js"), join(libSrc, "monaco/monaco.esm.js"));
   cpSync(join(monacolil, "workers"), join(libSrc, "monaco/workers"), { recursive: true });
+  const xtermJs = join(xtermlil, "xterm.js");
+  if (existsSync(xtermJs)) {
+    mkdirSync(join(libSrc, "xterm"), { recursive: true });
+    cpSync(xtermJs, join(libSrc, "xterm/xterm.js"));
+  }
   writeFileSync(join(libSrc, "themes.js"), themeModule());
   cpSync(libSrc, join(rendererOut, "lib"), { recursive: true });
+}
+
+function copyMainAssets() {
+  const productSrc = join(root, "resources/product.json");
+  if (existsSync(productSrc)) {
+    cpSync(productSrc, join(out, "product.json"));
+  }
+  const binOut = join(out, "bin");
+  mkdirSync(binOut, { recursive: true });
+  if (existsSync(ripgrepBin)) {
+    const dest = join(binOut, "rg");
+    cpSync(ripgrepBin, dest);
+    chmodSync(dest, 0o755);
+  }
+  if (existsSync(ptyHelperBin)) {
+    const dest = join(binOut, "pty-helper");
+    cpSync(ptyHelperBin, dest);
+    chmodSync(dest, 0o755);
+  }
 }
 
 function themeModule() {
@@ -230,6 +259,7 @@ if (!only || only === "renderer") {
 if (!only || only === "main") {
   step("main", () => compile("src/main/main.lil", join(out, "main.js"), ["--format", "cjs"]));
   step("preload", () => compile("src/main/preload.lil", join(out, "preload.js"), ["--format", "cjs"]));
+  step("main assets", copyMainAssets);
 }
 console.log(`built in ${Date.now() - t0} ms`);
 

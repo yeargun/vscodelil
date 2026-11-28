@@ -1,5 +1,995 @@
-// Chat view in the secondary side bar (vs/workbench/contrib/chat).
-// Placeholder until its owner implements it.
+// Secondary Side Bar Chat view (vs/workbench/contrib/chat).
+// Keeps workbench.panel.chat visually identical to 01-initial.png on startup and mounts the
+// full interactive Chat assistant inside #workbench.panel.chat when explicitly opened.
+
+import { languageForPath, languageName, CodeEditor, TextModel } from "../../../lib/monaco";
+import { HTMLElement, HTMLTextAreaElement, Event, KeyboardEvent, el, append, div, span, codicon, clearNode, toggleClass, asKey, document, navigator, setTimeout } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { basename, relativePath, containsIgnoreCase, joinPath } from "vscode-base/src/common/strings";
+import { toStr, toInt } from "vscode-base/src/common/js";
+import { invoke, sendHost, onHost, readFile } from "../../../base/host";
+import { registerCommand, registerHiddenCommand, registerKeybinding, executeCommand, commands, commandList, Command } from "../../../platform/commands";
+import { ColorTheme, colorThemes, currentTheme, applyTheme } from "../../../platform/theme";
+import { updateValue } from "../../../platform/configuration";
+import { setAuxiliaryBarVisible } from "../../layout";
+import { auxiliarybar } from "../../parts/parts";
+import { viewContainers, ViewContainer } from "../../views";
+import { activeFile, activeCodeEditor, openFile, openFiles, pinnedOptions, OpenOptions, onDidActiveEditorChange } from "../../services/editorService";
+import { workspace, hasFolder, onDidChangeWorkspace } from "../../services/workspace";
+import { DocSymbol, scanSymbols } from "../../parts/editor/symbols";
+
+export enum ChatRole { User, Assistant, System }
+
+enum ChatSlashCmd {
+  None,
+  Help,
+  Clear,
+  Files,
+  Symbols,
+  Search,
+  Open,
+  Theme,
+  Settings,
+  Terminal
+}
+
+struct SlashSpec {
+  ChatSlashCmd cmd;
+  string name;
+  string usage;
+  string description;
+  string icon;
+}
+
+struct ChatLink {
+  string label;
+  string path;
+  int line;
+  string detail;
+  string icon;
+}
+
+struct ChatAction {
+  string label;
+  string command;
+  string arg;
+}
+
+struct ChatMessage {
+  ChatRole role;
+  string text;
+  string code;
+  ChatLink[] links;
+  ChatAction[] actions;
+}
+
+SlashSpec[] SLASH_SPECS = [
+  SlashSpec{ChatSlashCmd.Help, "/help", "/help", "Show all available Chat slash commands", "question"},
+  SlashSpec{ChatSlashCmd.Clear, "/clear", "/clear", "Clear the current chat conversation", "clear-all"},
+  SlashSpec{ChatSlashCmd.Files, "/files", "/files [filter]", "List workspace files (click to open)", "files"},
+  SlashSpec{ChatSlashCmd.Symbols, "/symbols", "/symbols", "Inspect symbols in the active editor file", "symbol-class"},
+  SlashSpec{ChatSlashCmd.Search, "/search", "/search <query>", "Search workspace text via ripgrep", "search"},
+  SlashSpec{ChatSlashCmd.Open, "/open", "/open <file>", "Find and open a workspace file", "go-to-file"},
+  SlashSpec{ChatSlashCmd.Theme, "/theme", "/theme [name]", "Switch color theme or open picker", "symbol-color"},
+  SlashSpec{ChatSlashCmd.Settings, "/settings", "/settings [query]", "Open Workbench Settings", "settings-gear"},
+  SlashSpec{ChatSlashCmd.Terminal, "/terminal", "/terminal", "Open or toggle the integrated Terminal", "terminal"}
+];
+
+bool registered = false;
+bool mounted = false;
+int searchSeq = 0;
+ChatMessage[] messages = [];
+bool searchActive = false;
+string searchId = "";
+string searchQuery = "";
+ChatLink[] searchHits = [];
+int searchTotalMatches = 0;
+
+HTMLElement? chatRoot = null;
+HTMLElement? threadEl = null;
+HTMLElement? emptyEl = null;
+HTMLElement? contextEl = null;
+HTMLElement? slashMenuEl = null;
+HTMLTextAreaElement? inputEl = null;
+int slashActiveIdx = 0;
+SlashSpec[] visibleSlashes = [];
+
+HTMLTextAreaElement asTextArea(HTMLElement e) {
+  return e as JsValue as HTMLTextAreaElement;
+}
+
+ChatSlashCmd parseSlash(string token) {
+  string t = token.toLowerCase();
+  if (t == "/help") { return ChatSlashCmd.Help; }
+  if (t == "/clear") { return ChatSlashCmd.Clear; }
+  if (t == "/files") { return ChatSlashCmd.Files; }
+  if (t == "/symbols") { return ChatSlashCmd.Symbols; }
+  if (t == "/search") { return ChatSlashCmd.Search; }
+  if (t == "/open") { return ChatSlashCmd.Open; }
+  if (t == "/theme") { return ChatSlashCmd.Theme; }
+  if (t == "/settings") { return ChatSlashCmd.Settings; }
+  if (t == "/terminal") { return ChatSlashCmd.Terminal; }
+  return ChatSlashCmd.None;
+}
+
+string roleLabel(ChatRole role) {
+  return match (role) {
+    ChatRole.User => "You",
+    ChatRole.Assistant => "Code Assistant",
+    ChatRole.System => "System"
+  };
+}
+
+string roleClass(ChatRole role) {
+  return match (role) {
+    ChatRole.User => "role-user",
+    ChatRole.Assistant => "role-assistant",
+    ChatRole.System => "role-system"
+  };
+}
+
+string roleIcon(ChatRole role) {
+  return match (role) {
+    ChatRole.User => "account",
+    ChatRole.Assistant => "chat-sparkle",
+    ChatRole.System => "info"
+  };
+}
+
+void pushMessage(ChatRole role, string text, string code, ChatLink[] links, ChatAction[] actions) {
+  messages.push(ChatMessage{role, text, code, links, actions});
+  renderThread();
+}
+
+void renderContextPill() {
+  HTMLElement? ctx = contextEl;
+  if (ctx == null) {
+    return;
+  }
+  clearNode(ctx);
+  string file = activeFile();
+  if (file.length > 0) {
+    HTMLElement pill = div(ctx, "vscodelil-chat-pill active-file");
+    codicon(pill, "file-code");
+    string name = basename(file);
+    int lines = 0;
+    CodeEditor? ce = activeCodeEditor();
+    if (ce != null) {
+      TextModel? m = (ce as JsValue as CodeEditor).getModel();
+      if (m != null) {
+        lines = (m as JsValue as TextModel).getLineCount();
+      }
+    }
+    string label = if (lines > 0) { `${name} (${lines} lines)` } else { name };
+    span(pill, "vscodelil-chat-pill-label", label);
+    pill.title = file;
+    pill.addEventListener("click", (Event e) => {
+      submitPrompt("/symbols");
+    });
+  } else if (hasFolder()) {
+    HTMLElement pill = div(ctx, "vscodelil-chat-pill");
+    codicon(pill, "folder-opened");
+    span(pill, "vscodelil-chat-pill-label", workspace.name);
+    pill.title = workspace.folder;
+    pill.addEventListener("click", (Event e) => {
+      submitPrompt("/files");
+    });
+  } else {
+    HTMLElement pill = div(ctx, "vscodelil-chat-pill muted");
+    codicon(pill, "info");
+    span(pill, "vscodelil-chat-pill-label", "No active file");
+  }
+}
+
+void renderThread() {
+  HTMLElement? t = threadEl;
+  HTMLElement? empty = emptyEl;
+  if (t == null || empty == null) {
+    return;
+  }
+  bool hasMessages = messages.length > 0;
+  empty.style.display = if (hasMessages) { "none" } else { "flex" };
+  t.style.display = if (hasMessages) { "flex" } else { "none" };
+  clearNode(t);
+
+  for (ChatMessage msg of messages) {
+    HTMLElement row = div(t, "vscodelil-chat-msg " + roleClass(msg.role));
+    HTMLElement head = div(row, "vscodelil-chat-msg-header");
+    codicon(head, roleIcon(msg.role));
+    span(head, "vscodelil-chat-msg-author", roleLabel(msg.role));
+
+    if (msg.text.length > 0) {
+      HTMLElement body = div(row, "vscodelil-chat-msg-body");
+      body.textContent = msg.text;
+    }
+
+    if (msg.code.length > 0) {
+      HTMLElement preWrap = div(row, "vscodelil-chat-code-wrap");
+      HTMLElement pre = append(preWrap, el("pre", "vscodelil-chat-code"));
+      pre.textContent = msg.code;
+      HTMLElement copy = append(preWrap, el("button", "vscodelil-chat-copy-btn codicon codicon-copy"));
+      copy.setAttribute("type", "button");
+      copy.title = "Copy";
+      string copyText = msg.code;
+      copy.addEventListener("click", (Event e) => {
+        navigator.clipboard.writeText(copyText);
+      });
+    }
+
+    if (msg.links.length > 0) {
+      HTMLElement linksBox = div(row, "vscodelil-chat-links");
+      for (ChatLink lnk of msg.links) {
+        HTMLElement item = append(linksBox, el("button", "vscodelil-chat-link"));
+        item.setAttribute("type", "button");
+        codicon(item, lnk.icon);
+        span(item, "vscodelil-chat-link-label", lnk.label);
+        if (lnk.detail.length > 0) {
+          span(item, "vscodelil-chat-link-detail", lnk.detail);
+        }
+        item.title = if (lnk.line > 0) { `${lnk.path}:${lnk.line}` } else { lnk.path };
+        string p = lnk.path;
+        int ln = lnk.line;
+        item.addEventListener("click", (Event e) => {
+          OpenOptions o = pinnedOptions();
+          if (ln > 0) {
+            o.line = ln;
+            o.column = 1;
+          }
+          openFile(p, o);
+        });
+      }
+    }
+
+    if (msg.actions.length > 0) {
+      HTMLElement actBox = div(row, "vscodelil-chat-actions");
+      for (ChatAction act of msg.actions) {
+        HTMLElement b = append(actBox, el("button", "vscodelil-chat-action-btn"));
+        b.setAttribute("type", "button");
+        b.textContent = act.label;
+        string cmd = act.command;
+        string arg = act.arg;
+        b.addEventListener("click", (Event e) => {
+          if (arg.length > 0) {
+            executeCommand(cmd, arg as JsValue);
+          } else {
+            executeCommand(cmd, null as JsValue);
+          }
+        });
+      }
+    }
+  }
+
+  t.scrollTop = t.scrollHeight as JsValue as float;
+}
+
+// ---- Slash command autocomplete popup --------------------------------------------------
+
+void hideSlashMenu() {
+  HTMLElement? m = slashMenuEl;
+  if (m != null) {
+    m.style.display = "none";
+  }
+  visibleSlashes = [];
+  slashActiveIdx = 0;
+}
+
+void updateSlashMenu() {
+  HTMLTextAreaElement? ta = inputEl;
+  HTMLElement? menu = slashMenuEl;
+  if (ta == null || menu == null) {
+    return;
+  }
+  string val = ta.value;
+  if (!val.startsWith("/") || val.indexOf(" ") >= 0 || val.indexOf("\n") >= 0) {
+    hideSlashMenu();
+    return;
+  }
+  string q = val.toLowerCase();
+  SlashSpec[] matches = [];
+  for (SlashSpec sp of SLASH_SPECS) {
+    if (sp.name.startsWith(q) || sp.name.indexOf(q) >= 0) {
+      matches.push(sp);
+    }
+  }
+  if (matches.length == 0) {
+    hideSlashMenu();
+    return;
+  }
+  visibleSlashes = matches;
+  if (slashActiveIdx >= matches.length) {
+    slashActiveIdx = 0;
+  }
+  clearNode(menu);
+  for (int i = 0; i < matches.length; i++) {
+    SlashSpec sp = matches[i];
+    HTMLElement row = div(menu, if (i == slashActiveIdx) { "vscodelil-chat-slash-item active" } else { "vscodelil-chat-slash-item" });
+    codicon(row, sp.icon);
+    span(row, "vscodelil-chat-slash-name", sp.usage);
+    span(row, "vscodelil-chat-slash-desc", sp.description);
+    string cmdName = sp.name;
+    bool needsArg = sp.cmd == ChatSlashCmd.Search || sp.cmd == ChatSlashCmd.Open;
+    row.addEventListener("mousedown", (Event e) => {
+      e.preventDefault();
+      if (needsArg) {
+        ta.value = cmdName + " ";
+        hideSlashMenu();
+        ta.focus();
+      } else {
+        ta.value = "";
+        hideSlashMenu();
+        submitPrompt(cmdName);
+      }
+    });
+  }
+  menu.style.display = "block";
+}
+
+// ---- Slash command handlers ------------------------------------------------------------
+
+void handleHelp() {
+  string[] lines = [];
+  for (SlashSpec sp of SLASH_SPECS) {
+    lines.push(sp.usage + " — " + sp.description);
+  }
+  pushMessage(
+    ChatRole.Assistant,
+    "Available workspace slash commands:",
+    lines.join("\n"),
+    [],
+    [
+      ChatAction{"List Files", "workbench.action.chat.open", "/files"},
+      ChatAction{"Active Symbols", "workbench.action.chat.open", "/symbols"},
+      ChatAction{"Color Themes", "workbench.action.selectTheme", ""}
+    ]
+  );
+}
+
+async void handleFiles(string filter) {
+  if (!hasFolder()) {
+    pushMessage(
+      ChatRole.Assistant,
+      "No workspace folder is currently open.",
+      "",
+      [],
+      [ChatAction{"Open Folder...", "workbench.action.files.openFolder", ""}]
+    );
+    return;
+  }
+  try {
+    JsValue res = await invoke("quickOpen.files", object { folder: workspace.folder });
+    JsValue arr = if (res.truthy() && res.files.truthy()) { res.files } else { res };
+    int n = if (arr.truthy()) { arr.length as JsValue as int } else { 0 };
+    ChatLink[] links = [];
+    int matched = 0;
+    for (int i = 0; i < n; i++) {
+      string rel = toStr(arr[i]);
+      if (filter.length > 0 && !containsIgnoreCase(rel, filter)) {
+        continue;
+      }
+      matched = matched + 1;
+      if (links.length < 25) {
+        string full = joinPath(workspace.folder, rel);
+        links.push(ChatLink{basename(rel), full, 0, rel, "file-code"});
+      }
+    }
+    string header = if (filter.length > 0) {
+      `Found ${matched} workspace file${if (matched == 1) { "" } else { "s" }} matching "${filter}"${if (matched > 25) { " (showing first 25)" } else { "" }}:`
+    } else {
+      `Workspace "${workspace.name}" contains ${matched} file${if (matched == 1) { "" } else { "s" }}${if (matched > 25) { " (showing first 25)" } else { "" }}:`
+    };
+    pushMessage(ChatRole.Assistant, header, "", links, []);
+  } catch (auto e) {
+    pushMessage(ChatRole.Assistant, "Could not list workspace files.", "", [], []);
+  }
+}
+
+void collectFlatSymbols(DocSymbol[] roots, string filePath, string prefix, ChatLink[] out) {
+  for (DocSymbol s of roots) {
+    string full = if (prefix.length > 0) { prefix + "." + s.name } else { s.name };
+    out.push(ChatLink{full, filePath, s.startLine, `${s.label()} · L${s.startLine}`, s.icon()});
+    if (s.children.length > 0) {
+      collectFlatSymbols(s.children, filePath, full, out);
+    }
+  }
+}
+
+async void handleSymbols() {
+  string file = activeFile();
+  if (file.length == 0) {
+    pushMessage(
+      ChatRole.Assistant,
+      "No active file editor to inspect. Open a file first or use /open <name>.",
+      "",
+      [],
+      [ChatAction{"Go to File...", "workbench.action.quickOpen", ""}]
+    );
+    return;
+  }
+  string text = "";
+  CodeEditor? ce = activeCodeEditor();
+  if (ce != null) {
+    TextModel? m = (ce as JsValue as CodeEditor).getModel();
+    if (m != null) {
+      text = (m as JsValue as TextModel).getValue();
+    }
+  }
+  if (text.length == 0) {
+    text = await readFile(file);
+  }
+  string lang = languageForPath(file);
+  DocSymbol[] syms = scanSymbols(text, lang);
+  ChatLink[] links = [];
+  collectFlatSymbols(syms, file, "", links);
+
+  string name = basename(file);
+  if (links.length == 0) {
+    int lineCount = text.split("\n").length;
+    pushMessage(
+      ChatRole.Assistant,
+      `No structural symbols detected in ${name} (${languageName(lang)}, ${lineCount} lines).`,
+      "",
+      [ChatLink{name, file, 1, languageName(lang), "file-code"}],
+      []
+    );
+    return;
+  }
+  pushMessage(
+    ChatRole.Assistant,
+    `Symbols in ${name} (${links.length} found, click to jump):`,
+    "",
+    links,
+    []
+  );
+}
+
+void handleSearch(string query) {
+  string q = query.trim();
+  if (q.length == 0) {
+    pushMessage(ChatRole.Assistant, "Usage: /search <query> — searches across the open workspace with ripgrep.", "", [], []);
+    return;
+  }
+  if (!hasFolder()) {
+    pushMessage(ChatRole.Assistant, "Open a workspace folder before running /search.", "", [], [ChatAction{"Open Folder...", "workbench.action.files.openFolder", ""}]);
+    return;
+  }
+  searchSeq = searchSeq + 1;
+  string sid = `chat-search-${searchSeq}`;
+  searchActive = true;
+  searchId = sid;
+  searchQuery = q;
+  searchHits = [];
+  searchTotalMatches = 0;
+  sendHost("search.start", object {
+    id: sid,
+    folder: workspace.folder,
+    pattern: q,
+    isRegex: false,
+    isCaseSensitive: false,
+    isWordMatch: false,
+    includes: [],
+    excludes: [],
+    useIgnores: true,
+    maxResults: 50
+  });
+}
+
+async void handleOpen(string query) {
+  string q = query.trim();
+  if (q.length == 0) {
+    executeCommand("workbench.action.quickOpen", null as JsValue);
+    pushMessage(ChatRole.Assistant, "Opened Quick Open file picker.", "", [], []);
+    return;
+  }
+  if (!hasFolder()) {
+    openFile(q, pinnedOptions());
+    pushMessage(ChatRole.Assistant, `Opening ${q}...`, "", [], []);
+    return;
+  }
+  try {
+    JsValue res = await invoke("quickOpen.files", object { folder: workspace.folder });
+    JsValue arr = if (res.truthy() && res.files.truthy()) { res.files } else { res };
+    int n = if (arr.truthy()) { arr.length as JsValue as int } else { 0 };
+    string[] exact = [];
+    string[] partial = [];
+    for (int i = 0; i < n; i++) {
+      string rel = toStr(arr[i]);
+      if (rel.toLowerCase() == q.toLowerCase() || basename(rel).toLowerCase() == q.toLowerCase()) {
+        exact.push(rel);
+      } else if (containsIgnoreCase(rel, q)) {
+        partial.push(rel);
+      }
+    }
+    string[] hits = if (exact.length > 0) { exact } else { partial };
+    if (hits.length == 0) {
+      pushMessage(ChatRole.Assistant, `No workspace file matched "${q}".`, "", [], [ChatAction{"List All Files", "workbench.action.chat.open", "/files"}]);
+      return;
+    }
+    string bestFull = joinPath(workspace.folder, hits[0]);
+    openFile(bestFull, pinnedOptions());
+    ChatLink[] links = [];
+    for (int i = 0; i < hits.length && i < 8; i++) {
+      string rel = hits[i];
+      links.push(ChatLink{basename(rel), joinPath(workspace.folder, rel), 0, rel, "file-code"});
+    }
+    pushMessage(ChatRole.Assistant, `Opened ${hits[0]}:`, "", links, []);
+  } catch (auto e) {
+    pushMessage(ChatRole.Assistant, `Unable to search for "${q}".`, "", [], []);
+  }
+}
+
+void handleTheme(string query) {
+  string q = query.trim();
+  if (q.length == 0) {
+    string[] names = [];
+    for (ColorTheme t of colorThemes) {
+      string mark = if (t == currentTheme()) { " (active)" } else { "" };
+      names.push("• " + t.label + mark);
+    }
+    executeCommand("workbench.action.selectTheme", null as JsValue);
+    pushMessage(
+      ChatRole.Assistant,
+      `Opened Color Theme picker. Current theme: ${currentTheme().label}.`,
+      names.join("\n"),
+      [],
+      [ChatAction{"File Icon Theme", "workbench.action.selectIconTheme", ""}]
+    );
+    return;
+  }
+  ColorTheme? matched = null;
+  for (ColorTheme t of colorThemes) {
+    if (t.label.toLowerCase() == q.toLowerCase()) {
+      matched = t;
+      break;
+    }
+  }
+  if (matched == null) {
+    for (ColorTheme t of colorThemes) {
+      if (containsIgnoreCase(t.label, q)) {
+        matched = t;
+        break;
+      }
+    }
+  }
+  if (matched != null) {
+    ColorTheme target = matched as JsValue as ColorTheme;
+    applyTheme(target);
+    updateValue("workbench.colorTheme", target.label as JsValue);
+    pushMessage(ChatRole.Assistant, `Switched Color Theme to "${target.label}".`, "", [], []);
+  } else {
+    pushMessage(
+      ChatRole.Assistant,
+      `No built-in theme matched "${q}".`,
+      "",
+      [],
+      [ChatAction{"Browse All Themes", "workbench.action.selectTheme", ""}]
+    );
+  }
+}
+
+void handleSettings(string query) {
+  string q = query.trim();
+  executeCommand("workbench.action.openSettings", q as JsValue);
+  string msg = if (q.length > 0) { `Opened Settings filtered for "${q}".` } else { "Opened Workbench Settings." };
+  pushMessage(ChatRole.Assistant, msg, "", [], [ChatAction{"Open User Settings (JSON)", "workbench.action.openSettingsJson", ""}]);
+}
+
+void handleTerminal() {
+  if (commands.get("workbench.action.terminal.toggleTerminal") != null) {
+    executeCommand("workbench.action.terminal.toggleTerminal", null as JsValue);
+  } else if (commands.get("terminal") != null) {
+    executeCommand("terminal", null as JsValue);
+  } else {
+    executeCommand("workbench.action.togglePanel", null as JsValue);
+  }
+  pushMessage(ChatRole.Assistant, "Toggled the integrated Terminal panel.", "", [], []);
+}
+
+async void handleNaturalPrompt(string prompt) {
+  string lower = prompt.toLowerCase();
+  if (lower.startsWith("search ") || lower.startsWith("find ")) {
+    int sp = prompt.indexOf(" ");
+    handleSearch(prompt.slice(sp + 1));
+    return;
+  }
+  if (lower.indexOf("symbol") >= 0 || lower.indexOf("outline") >= 0) {
+    handleSymbols();
+    return;
+  }
+  if (lower.indexOf("theme") >= 0) {
+    handleTheme("");
+    return;
+  }
+  if (lower.indexOf("setting") >= 0) {
+    handleSettings("");
+    return;
+  }
+  if (lower.indexOf("terminal") >= 0) {
+    handleTerminal();
+    return;
+  }
+  if (lower.indexOf("files") >= 0 || lower.indexOf("workspace") >= 0) {
+    handleFiles("");
+    return;
+  }
+
+  string file = activeFile();
+  string[] infoLines = [];
+  if (hasFolder()) {
+    infoLines.push("Workspace: " + workspace.name + " (" + workspace.folder + ")");
+  } else {
+    infoLines.push("Workspace: (none open)");
+  }
+  infoLines.push("Theme: " + currentTheme().label);
+  string[] openList = openFiles();
+  infoLines.push(`Open editors: ${openList.length}`);
+
+  ChatLink[] links = [];
+  if (file.length > 0) {
+    string text = "";
+    CodeEditor? ce = activeCodeEditor();
+    if (ce != null) {
+      TextModel? m = (ce as JsValue as CodeEditor).getModel();
+      if (m != null) {
+        text = (m as JsValue as TextModel).getValue();
+      }
+    }
+    if (text.length == 0) {
+      text = await readFile(file);
+    }
+    string lang = languageForPath(file);
+    int lineCount = text.split("\n").length;
+    DocSymbol[] syms = scanSymbols(text, lang);
+    infoLines.push(`Active file: ${basename(file)} (${languageName(lang)}, ${lineCount} lines, ${syms.length} top-level symbols)`);
+    links.push(ChatLink{basename(file), file, 1, `${lineCount} lines · ${languageName(lang)}`, "file-code"});
+  }
+
+  pushMessage(
+    ChatRole.Assistant,
+    "Here is your live workbench context. Type /help for interactive commands like /files, /symbols, /search, /open, /theme, /settings, and /terminal.",
+    infoLines.join("\n"),
+    links,
+    [
+      ChatAction{"List Files", "workbench.action.chat.open", "/files"},
+      ChatAction{"Inspect Symbols", "workbench.action.chat.open", "/symbols"},
+      ChatAction{"Switch Theme", "workbench.action.selectTheme", ""}
+    ]
+  );
+}
+
+void runFilesCmd(string arg) {
+  handleFiles(arg);
+}
+
+void runSymbolsCmd() {
+  handleSymbols();
+}
+
+void runOpenCmd(string arg) {
+  handleOpen(arg);
+}
+
+void handleUnknownSlash(string cmdToken) {
+  pushMessage(ChatRole.Assistant, `Unknown slash command "${cmdToken}". Type /help to see all commands.`, "", [], []);
+}
+
+void submitPrompt(string raw) {
+  string text = raw.trim();
+  if (text.length == 0) {
+    return;
+  }
+  hideSlashMenu();
+
+  if (text.startsWith("/")) {
+    int sp = text.indexOf(" ");
+    string cmdToken = if (sp >= 0) { text.slice(0, sp) } else { text };
+    string arg = if (sp >= 0) { text.slice(sp + 1).trim() } else { "" };
+    ChatSlashCmd slash = parseSlash(cmdToken);
+    if (slash == ChatSlashCmd.Clear) {
+      clearChat();
+      return;
+    }
+    pushMessage(ChatRole.User, text, "", [], []);
+    match (slash) {
+      ChatSlashCmd.Help => handleHelp(),
+      ChatSlashCmd.Clear => clearChat(),
+      ChatSlashCmd.Files => runFilesCmd(arg),
+      ChatSlashCmd.Symbols => runSymbolsCmd(),
+      ChatSlashCmd.Search => handleSearch(arg),
+      ChatSlashCmd.Open => runOpenCmd(arg),
+      ChatSlashCmd.Theme => handleTheme(arg),
+      ChatSlashCmd.Settings => handleSettings(arg),
+      ChatSlashCmd.Terminal => handleTerminal(),
+      ChatSlashCmd.None => handleUnknownSlash(cmdToken)
+    };
+    return;
+  }
+
+  pushMessage(ChatRole.User, text, "", [], []);
+  handleNaturalPrompt(text);
+}
+
+// ---- Lazy UI Mount inside #workbench.panel.chat ----------------------------------------
+
+void clearChat() {
+  messages = [];
+  searchActive = false;
+  searchId = "";
+  searchQuery = "";
+  searchHits = [];
+  searchTotalMatches = 0;
+  renderThread();
+  HTMLTextAreaElement? ta = inputEl;
+  if (ta != null) {
+    ta.focus();
+  }
+}
+
+void mountChatView() {
+  if (mounted) {
+    return;
+  }
+  HTMLElement? panelEl = document.getElementById("workbench.panel.chat");
+  if (panelEl == null) {
+    return;
+  }
+  mounted = true;
+
+  // Hide the empty pane view shell that kept 01-initial.png clean.
+  HTMLElement? pv = panelEl.querySelector(".monaco-pane-view");
+  if (pv != null) {
+    pv.style.display = "none";
+  }
+
+  HTMLElement root = div(panelEl, "interactive-session vscodelil-chat");
+  chatRoot = root;
+
+  // Empty welcome state
+  HTMLElement empty = div(root, "vscodelil-chat-empty");
+  emptyEl = empty;
+  HTMLElement iconCircle = div(empty, "vscodelil-chat-empty-icon");
+  codicon(iconCircle, "chat-sparkle");
+  HTMLElement title = append(empty, el("h3", "vscodelil-chat-empty-title"));
+  title.textContent = "Ask about your workspace";
+  HTMLElement sub = append(empty, el("p", "vscodelil-chat-empty-subtitle"));
+  sub.textContent = "Explore files, inspect symbols, search with ripgrep, or run workbench commands.";
+  HTMLElement chips = div(empty, "vscodelil-chat-chips");
+  string[][] starterChips = [
+    ["/files", "List workspace files"],
+    ["/symbols", "Inspect active symbols"],
+    ["/theme", "Switch color theme"],
+    ["/settings", "Open settings"],
+    ["/help", "All slash commands"]
+  ];
+  for (string[] pair of starterChips) {
+    HTMLElement chip = append(chips, el("button", "vscodelil-chat-chip"));
+    chip.setAttribute("type", "button");
+    span(chip, "vscodelil-chat-chip-cmd", pair[0]);
+    span(chip, "vscodelil-chat-chip-desc", pair[1]);
+    string cmd = pair[0];
+    chip.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      submitPrompt(cmd);
+    });
+  }
+
+  // Message thread
+  HTMLElement thread = div(root, "vscodelil-chat-messages");
+  thread.style.display = "none";
+  threadEl = thread;
+
+  // Input dock
+  HTMLElement dock = div(root, "vscodelil-chat-input-area");
+
+  HTMLElement slashMenu = div(dock, "vscodelil-chat-slash-menu");
+  slashMenu.style.display = "none";
+  slashMenuEl = slashMenu;
+
+  HTMLElement ctxBar = div(dock, "vscodelil-chat-context");
+  contextEl = ctxBar;
+
+  HTMLElement inputBox = div(dock, "vscodelil-chat-input-box");
+  HTMLTextAreaElement ta = asTextArea(append(inputBox, el("textarea", "vscodelil-chat-input")));
+  ta.rows = 2;
+  ta.placeholder = "Ask anything or type / for commands...";
+  ta.setAttribute("aria-label", "Chat input");
+  ta.setAttribute("spellcheck", "false");
+  inputEl = ta;
+
+  HTMLElement sendBtn = append(inputBox, el("button", "vscodelil-chat-send codicon codicon-send"));
+  sendBtn.setAttribute("type", "button");
+  sendBtn.title = "Send (Enter)";
+  sendBtn.setAttribute("aria-label", "Send");
+
+  func()->void doSend = () => {
+    string v = ta.value;
+    if (v.trim().length == 0) {
+      return;
+    }
+    ta.value = "";
+    hideSlashMenu();
+    submitPrompt(v);
+  };
+
+  sendBtn.addEventListener("click", (Event e) => {
+    e.preventDefault();
+    doSend();
+  });
+
+  ta.addEventListener("input", (Event e) => {
+    updateSlashMenu();
+  });
+
+  ta.addEventListener("keydown", (Event ev) => {
+    KeyboardEvent e = asKey(ev);
+    if (visibleSlashes.length > 0) {
+      if (e.key == "ArrowDown") {
+        e.preventDefault();
+        slashActiveIdx = (slashActiveIdx + 1) % visibleSlashes.length;
+        updateSlashMenu();
+        return;
+      }
+      if (e.key == "ArrowUp") {
+        e.preventDefault();
+        slashActiveIdx = (slashActiveIdx - 1 + visibleSlashes.length) % visibleSlashes.length;
+        updateSlashMenu();
+        return;
+      }
+      if (e.key == "Tab") {
+        e.preventDefault();
+        SlashSpec chosen = visibleSlashes[slashActiveIdx];
+        ta.value = chosen.name + " ";
+        hideSlashMenu();
+        return;
+      }
+      if (e.key == "Escape") {
+        e.preventDefault();
+        hideSlashMenu();
+        return;
+      }
+    }
+    if (e.key == "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (visibleSlashes.length > 0 && ta.value.trim().indexOf(" ") < 0) {
+        SlashSpec sp = visibleSlashes[slashActiveIdx];
+        bool needsArg = sp.cmd == ChatSlashCmd.Search || sp.cmd == ChatSlashCmd.Open;
+        if (needsArg) {
+          ta.value = sp.name + " ";
+          hideSlashMenu();
+          return;
+        }
+        ta.value = "";
+        hideSlashMenu();
+        submitPrompt(sp.name);
+        return;
+      }
+      doSend();
+    }
+  });
+
+  // Add New Chat & Clear Chat actions to the Chat container title bar once opened.
+  ViewContainer? vc = viewContainers.get("workbench.panel.chat");
+  if (vc != null) {
+    vc.setTitleActions([
+      new Action("workbench.action.chat.newChat", "New Chat", "plus", () => {
+        executeCommand("workbench.action.chat.newChat", null as JsValue);
+      }),
+      new Action("workbench.action.chat.clear", "Clear Chat", "clear-all", () => {
+        executeCommand("workbench.action.chat.clear", null as JsValue);
+      })
+    ], []);
+    auxiliarybar.refreshTitle();
+  }
+
+  renderContextPill();
+  renderThread();
+}
+
+void openChatView(JsValue arg) {
+  setAuxiliaryBarVisible(true);
+  auxiliarybar.open("workbench.panel.chat");
+  mountChatView();
+  renderContextPill();
+  if (arg is string) {
+    string prompt = arg;
+    if (prompt.trim().length > 0) {
+      submitPrompt(prompt);
+    }
+  }
+  HTMLTextAreaElement? ta = inputEl;
+  if (ta != null) {
+    setTimeout(() => { ta.focus(); }, 0);
+  }
+}
+
+void wireSearchEvents() {
+  onHost("search.result", (JsValue ev) => {
+    if (!searchActive) {
+      return;
+    }
+    if (toStr(ev.id) != searchId) {
+      return;
+    }
+    JsValue files = ev.files;
+    int nf = if (files.truthy()) { files.length as JsValue as int } else { 0 };
+    for (int i = 0; i < nf; i++) {
+      JsValue f = files[i];
+      string path = toStr(f.path);
+      string rel = if (hasFolder()) { relativePath(workspace.folder, path) } else { basename(path) };
+      JsValue ms = f.matches;
+      int nm = if (ms.truthy()) { ms.length as JsValue as int } else { 0 };
+      for (int k = 0; k < nm; k++) {
+        JsValue m = ms[k];
+        searchTotalMatches = searchTotalMatches + 1;
+        if (searchHits.length < 20) {
+          int line1 = toInt(m.line) + 1;
+          string snippet = toStr(m.text).trim();
+          if (snippet.length > 64) {
+            snippet = snippet.slice(0, 64) + "...";
+          }
+          searchHits.push(ChatLink{`${rel}:${line1}`, path, line1, snippet, "search"});
+        }
+      }
+    }
+  });
+
+  onHost("search.done", (JsValue ev) => {
+    if (!searchActive) {
+      return;
+    }
+    if (toStr(ev.id) != searchId) {
+      return;
+    }
+    string q = searchQuery;
+    int total = searchTotalMatches;
+    ChatLink[] hits = searchHits.slice(0);
+    searchActive = false;
+    searchId = "";
+    searchHits = [];
+    searchTotalMatches = 0;
+    if (total == 0) {
+      pushMessage(ChatRole.Assistant, `No matches found for "${q}".`, "", [], []);
+      return;
+    }
+    string header = `Found ${total} match${if (total == 1) { "" } else { "es" }} for "${q}"${if (total > hits.length) { ` (showing first ${hits.length})` } else { "" }}:`;
+    pushMessage(ChatRole.Assistant, header, "", hits, []);
+  });
+}
 
 export void registerChat() {
+  if (registered) {
+    return;
+  }
+  registered = true;
+  wireSearchEvents();
+
+  onDidActiveEditorChange.on(() => {
+    if (mounted) {
+      renderContextPill();
+    }
+  });
+  onDidChangeWorkspace.on(() => {
+    if (mounted) {
+      renderContextPill();
+    }
+  });
+
+  registerCommand("workbench.action.chat.open", "Open Chat", "Chat", (JsValue a) => {
+    openChatView(a);
+  });
+  registerKeybinding("ctrl+cmd+i", "workbench.action.chat.open", "");
+
+  registerCommand("workbench.action.chat.newChat", "New Chat", "Chat", (JsValue a) => {
+    openChatView(null as JsValue);
+    clearChat();
+  });
+
+  registerCommand("workbench.action.chat.clear", "Clear Chat", "Chat", (JsValue a) => {
+    if (mounted) {
+      clearChat();
+    }
+  });
+
+  registerHiddenCommand("workbench.panel.chat.view.copilot.focus", (JsValue a) => {
+    openChatView(a);
+  });
 }

@@ -6,12 +6,21 @@ import { basename } from "vscode-base/src/common/strings";
 import { CustomEditorInput, DiffInput } from "../../services/editorService";
 import { iconClassString, FILE } from "../../services/fileIcons";
 
-export int KIND_FILE = 0;
-export int KIND_CUSTOM = 1;
-export int KIND_DIFF = 2;
+export enum EditorKind {
+  File,
+  Custom,
+  Diff
+}
+
+export enum SplitDirection {
+  Right,
+  Down,
+  Left,
+  Up
+}
 
 export class EditorInput {
-  int kind;
+  EditorKind kind;
   string key;             // file path, "custom:<type>:<key>" or "diff:<key>"
   string path = "";       // the file (for diffs: the modified file)
   string name;
@@ -21,16 +30,16 @@ export class EditorInput {
   CustomEditorInput? custom = null;
   DiffInput? diff = null;
   HTMLElement? customElement = null;   // the rendered custom editor
-  init(int kind, string key, string name) {
+  init(EditorKind kind, string key, string name) {
     this.kind = kind;
     this.key = key;
     this.name = name;
   }
   bool isFile() {
-    return this.kind == KIND_FILE;
+    return this.kind == EditorKind.File;
   }
   string iconClasses() {
-    if (this.kind == KIND_CUSTOM) {
+    if (this.kind == EditorKind.Custom) {
       CustomEditorInput c = this.custom as JsValue as CustomEditorInput;
       if (c.iconClass.length > 0) {
         return c.iconClass;
@@ -45,19 +54,19 @@ export class EditorInput {
 }
 
 export EditorInput fileInput(string path) {
-  EditorInput i = new EditorInput(KIND_FILE, path, basename(path));
+  EditorInput i = new EditorInput(EditorKind.File, path, basename(path));
   i.path = path;
   return i;
 }
 
 export EditorInput customInput(CustomEditorInput c) {
-  EditorInput i = new EditorInput(KIND_CUSTOM, "custom:" + c.typeId + ":" + c.key, c.name);
+  EditorInput i = new EditorInput(EditorKind.Custom, "custom:" + c.typeId + ":" + c.key, c.name);
   i.custom = c;
   return i;
 }
 
 export EditorInput diffInput(DiffInput d) {
-  EditorInput i = new EditorInput(KIND_DIFF, "diff:" + d.key, d.name);
+  EditorInput i = new EditorInput(EditorKind.Diff, "diff:" + d.key, d.name);
   i.diff = d;
   i.path = d.rightPath;
   return i;

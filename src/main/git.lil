@@ -26,6 +26,10 @@ JsValue runGit(string cwd, JsValue args, JsValue input) {
   });
 }
 
+class GitWatchState {
+  int pending = -1;
+}
+
 Map<string, JsValue> watchers = new Map();
 
 void watchRepo(string folder, JsValue sender) {
@@ -36,7 +40,7 @@ void watchRepo(string folder, JsValue sender) {
   if (!existsSync(dotGit)) {
     return;
   }
-  int pending = -1;
+  GitWatchState state = new GitWatchState();
   try {
     JsValue w = watch(dotGit, object { recursive: true }, (string kind, string file) => {
       string f = toStr(file as JsValue);
@@ -44,11 +48,11 @@ void watchRepo(string folder, JsValue sender) {
       if (f.endsWith(".lock") || f.startsWith("objects/") || f.startsWith("logs/")) {
         return;
       }
-      if (pending >= 0) {
-        clearTimeout(pending);
+      if (state.pending >= 0) {
+        clearTimeout(state.pending);
       }
-      pending = setTimeout(() => {
-        pending = -1;
+      state.pending = setTimeout(() => {
+        state.pending = -1;
         if (!(sender.isDestroyed() as bool)) {
           sender.send("git.changed", object { folder: folder });
         }

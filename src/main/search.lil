@@ -7,14 +7,12 @@
 //   main -> renderer  "search.done"   { id, limitHit, error }
 // Offsets are UTF-16 (JS string) offsets into the line; lines are 0-based.
 
-import { ipcMain, spawn, existsSync, join, setTimeout, ChildProcess } from "./node";
+import { ipcMain, spawn, existsSync, join, homedir, setTimeout, ChildProcess, __dirname } from "./node";
 import { jsonParse } from "vscode-base/src/common/js";
 
 extern JsValue globalThis;
 
-string RG_BUNDLED = "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules.asar.unpacked/@vscode/ripgrep-universal/bin/darwin-arm64/rg";
-
-string rgPath() {
+export string rgPath() {
   JsValue env = globalThis.process.env.VSCODELIL_RG;
   if (env is string) {
     string e = env;
@@ -22,7 +20,13 @@ string rgPath() {
       return e;
     }
   }
-  for (string p of [RG_BUNDLED, "/opt/homebrew/bin/rg", "/usr/local/bin/rg"]) {
+  string[] candidates = [
+    join(__dirname, "bin/rg"),
+    join(homedir(), "ripgreplil/bin/darwin-arm64/rg"),
+    "/opt/homebrew/bin/rg",
+    "/usr/local/bin/rg"
+  ];
+  for (string p of candidates) {
     if (existsSync(p)) {
       return p;
     }

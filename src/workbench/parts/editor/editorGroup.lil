@@ -15,7 +15,7 @@ import { OpenOptions, CustomEditorInput } from "../../services/editorService";
 import { workspace } from "../../services/workspace";
 import { iconClassString, FILE, FOLDER } from "../../services/fileIcons";
 import { classesFor, labelDecorationClasses, DecorationClasses } from "../../services/decorations";
-import { EditorInput, KIND_FILE, KIND_CUSTOM, KIND_DIFF } from "./editorInput";
+import { EditorInput, EditorKind, SplitDirection } from "./editorInput";
 import { TextFile, resolveTextFile, getTextFile } from "./textFiles";
 import { DocSymbol, scanSymbols, symbolPathAt } from "./symbols";
 import { Watermark } from "./watermark";
@@ -24,7 +24,7 @@ import { Watermark } from "./watermark";
 export class GroupHost {
   func(EditorGroupView)->void activate;
   func(EditorGroupView, EditorInput[])->void close;          // confirms unsaved changes, then closeInputs
-  func(EditorGroupView, string)->void split;                 // "right" | "down" | "left" | "up"
+  func(EditorGroupView, SplitDirection)->void split;
   func(EditorGroupView)->void changed;                       // tabs or active editor changed
   func(EditorGroupView)->void empty;                         // the last editor left the group
   func(EditorGroupView, EditorInput, int)->void cursorMoved; // for navigation history
@@ -32,7 +32,7 @@ export class GroupHost {
   init() {
     this.activate = (EditorGroupView g) => {};
     this.close = (EditorGroupView g, EditorInput[] l) => {};
-    this.split = (EditorGroupView g, string d) => {};
+    this.split = (EditorGroupView g, SplitDirection d) => {};
     this.changed = (EditorGroupView g) => {};
     this.empty = (EditorGroupView g) => {};
     this.cursorMoved = (EditorGroupView g, EditorInput i, int line) => {};
@@ -69,10 +69,7 @@ void installAltTracker() {
 }
 
 string symbolIcon(DocSymbol s) {
-  if (s.kindLabel == "constructor") {
-    return "symbol-constructor";
-  }
-  return "symbol-" + s.kind;
+  return s.icon();
 }
 
 export class EditorGroupView {
@@ -208,7 +205,7 @@ export class EditorGroupView {
     this.editorContainer.style.backgroundColor = "var(--vscode-editor-background)";
 
     this.splitAction = new Action("workbench.action.splitEditor", "Split Editor Right", "split-horizontal", () => {
-      this.host.split(this, if (altDown) { "down" } else { "right" });
+      this.host.split(this, if (altDown) { SplitDirection.Down } else { SplitDirection.Right });
     });
     altListeners.push(this);
 
@@ -248,7 +245,7 @@ export class EditorGroupView {
 
   bool showsPath(string path) {
     for (EditorInput i of this.inputs) {
-      if (i.path == path && i.kind != KIND_CUSTOM) {
+      if (i.path == path && i.kind != EditorKind.Custom) {
         return true;
       }
     }
@@ -290,10 +287,10 @@ export class EditorGroupView {
       if (!o.preview || o.pinned) {
         ex.preview = false;
       }
-      if (input.kind == KIND_DIFF) {
+      if (input.kind == EditorKind.Diff) {
         ex.diff = input.diff;
       }
-      if (input.kind == KIND_CUSTOM) {
+      if (input.kind == EditorKind.Custom) {
         ex.custom = input.custom;
       }
       return ex;
@@ -336,13 +333,13 @@ export class EditorGroupView {
       this.mru.splice(m, 1);
     }
     this.disposeCustom(p);
-    if (p.kind != KIND_CUSTOM) {
+    if (p.kind != EditorKind.Custom) {
       this.host.released(p.path);
     }
   }
 
   void disposeCustom(EditorInput p) {
-    if (p.kind == KIND_CUSTOM) {
+    if (p.kind == EditorKind.Custom) {
       HTMLElement? ce = p.customElement;
       if (ce != null) {
         ce.remove();
@@ -363,7 +360,7 @@ export class EditorGroupView {
   }
 
   bool isDirtyInput(EditorInput i) {
-    if (i.kind == KIND_CUSTOM) {
+    if (i.kind == EditorKind.Custom) {
       return false;
     }
     TextFile? tf = getTextFile(i.path);
@@ -415,13 +412,13 @@ export class EditorGroupView {
     this.renderTitle();
     this.renderTabs();
     this.revealActiveTab();
-    if (input.kind == KIND_FILE) {
+    if (input.kind == EditorKind.File) {
       TextFile tf = await resolveTextFile(input.path);
       if (token != this.openToken) {
         return;
       }
       this.showText(input, tf, o);
-    } else if (input.kind == KIND_DIFF) {
+    } else if (input.kind == EditorKind.Diff) {
       TextFile tf2 = await resolveTextFile(input.path);
       if (token != this.openToken) {
         return;
@@ -436,7 +433,7 @@ export class EditorGroupView {
   }
 
   void saveViewState(EditorInput input) {
-    if (input.kind == KIND_FILE) {
+    if (input.kind == EditorKind.File) {
       CodeEditor? ce = this.codeEditor;
       if (ce != null) {
         input.viewState = saveEditorViewState(ce as JsValue as CodeEditor);
@@ -796,7 +793,7 @@ export class EditorGroupView {
 
     string cls = "monaco-icon-label " + input.iconClasses() + " tab-label";
     string tooltip = input.name;
-    if (input.kind != KIND_CUSTOM) {
+    if (input.kind != EditorKind.Custom) {
       DecorationClasses dc = classesFor(input.path, false);
       string deco = labelDecorationClasses(input.path, false, true, true);
       if (dc.badgeClass.length > 0) {
@@ -806,7 +803,7 @@ export class EditorGroupView {
         cls = cls + " " + deco;
       }
       tooltip = tildify(input.path, workspace.home);
-      if (input.kind == KIND_DIFF) {
+      if (input.kind == EditorKind.Diff) {
         tooltip = input.name;
       }
       if (dc.tooltip.length > 0) {
@@ -823,7 +820,7 @@ export class EditorGroupView {
     HTMLElement nc = span(lc, "monaco-icon-name-container", "");
     HTMLElement ln = append(nc, el("a", "label-name"));
     ln.textContent = input.name;
-    if (input.kind == KIND_DIFF) {
+    if (input.kind == EditorKind.Diff) {
       // nothing extra: the name carries "(Working Tree)"
     }
 
@@ -1125,7 +1122,7 @@ export class EditorGroupView {
     items.push(menuItem("Close Saved", () => { this.requestClose(this.saved()); }));
     items.push(menuItem("Close All", () => { this.requestClose(this.allClosable()); }));
     items.push(menuSeparator());
-    if (input.kind != KIND_CUSTOM) {
+    if (input.kind != EditorKind.Custom) {
       string p = input.path;
       MenuEntry cp = menuItem("Copy Path", () => { navigator.clipboard.writeText(p); });
       cp.accelerator = "Alt+Cmd+C";
@@ -1148,14 +1145,14 @@ export class EditorGroupView {
       items.push(menuItem("Pin", () => { this.setSticky(input, true); }));
     }
     items.push(menuSeparator());
-    items.push(menuItem("Split Up", () => { this.splitWith(input, "up"); }));
-    items.push(menuItem("Split Down", () => { this.splitWith(input, "down"); }));
-    items.push(menuItem("Split Left", () => { this.splitWith(input, "left"); }));
-    items.push(menuItem("Split Right", () => { this.splitWith(input, "right"); }));
+    items.push(menuItem("Split Up", () => { this.splitWith(input, SplitDirection.Up); }));
+    items.push(menuItem("Split Down", () => { this.splitWith(input, SplitDirection.Down); }));
+    items.push(menuItem("Split Left", () => { this.splitWith(input, SplitDirection.Left); }));
+    items.push(menuItem("Split Right", () => { this.splitWith(input, SplitDirection.Right); }));
     showContextMenu(items, x, y);
   }
 
-  void splitWith(EditorInput input, string direction) {
+  void splitWith(EditorInput input, SplitDirection direction) {
     EditorInput? a = this.active;
     if (a == null || a != input) {
       OpenOptions o = new OpenOptions();
@@ -1236,7 +1233,7 @@ export class EditorGroupView {
 
   void renderBreadcrumbs() {
     EditorInput? a = this.active;
-    bool show = a != null && (a as JsValue as EditorInput).kind != KIND_CUSTOM;
+    bool show = a != null && (a as JsValue as EditorInput).kind != EditorKind.Custom;
     toggleClass(this.breadcrumbsBelow, "hidden", !show);
     toggleClass(this.breadcrumbsControl, "hidden", !show);
     toggleClass(this.breadcrumbsControl, "relative-path", show);
@@ -1266,7 +1263,7 @@ export class EditorGroupView {
     this.fileItem(input);
     // symbols at the cursor
     CodeEditor? ce = this.codeEditor;
-    if (input.kind == KIND_FILE && ce != null) {
+    if (input.kind == EditorKind.File && ce != null) {
       CodeEditor editor = ce as JsValue as CodeEditor;
       TextModel? m = editor.getModel();
       if (m != null) {
@@ -1336,7 +1333,7 @@ export class EditorGroupView {
     this.separator(item);
     item.addEventListener("click", (Event e) => {
       CodeEditor? ce = this.codeEditor;
-      if (ce != null && input.kind == KIND_FILE) {
+      if (ce != null && input.kind == EditorKind.File) {
         this.pickSymbol(this.symbols, ce as JsValue as CodeEditor, item);
       } else {
         this.pickInFolder(dirname(input.path), item);
@@ -1348,7 +1345,7 @@ export class EditorGroupView {
     HTMLElement item = this.crumb("outline-element");
     div(item, "outline-element-icon inline codicon-colored codicon codicon-" + symbolIcon(s));
     HTMLElement l = div(item, "monaco-icon-label nowrap");
-    l.setAttribute("aria-label", s.name + " (" + s.kindLabel + ")");
+    l.setAttribute("aria-label", s.name + " (" + s.label() + ")");
     l.setAttribute("custom-hover", "true");
     HTMLElement c = div(l, "monaco-icon-label-container");
     HTMLElement n = span(c, "monaco-icon-name-container", "");
@@ -1513,12 +1510,12 @@ export class EditorGroupView {
       return;
     }
     EditorInput input = a as JsValue as EditorInput;
-    if (input.kind == KIND_FILE) {
+    if (input.kind == EditorKind.File) {
       CodeEditor? ce = this.codeEditor;
       if (ce != null) {
         (ce as JsValue as CodeEditor).layout(object { width: w, height: bh });
       }
-    } else if (input.kind == KIND_DIFF) {
+    } else if (input.kind == EditorKind.Diff) {
       HTMLElement? dh = this.diffHost;
       if (dh != null) {
         HTMLElement h = dh as JsValue as HTMLElement;
@@ -1549,12 +1546,12 @@ export class EditorGroupView {
       return;
     }
     EditorInput input = a as JsValue as EditorInput;
-    if (input.kind == KIND_FILE) {
+    if (input.kind == EditorKind.File) {
       CodeEditor? ce = this.codeEditor;
       if (ce != null) {
         (ce as JsValue as CodeEditor).focus();
       }
-    } else if (input.kind == KIND_DIFF) {
+    } else if (input.kind == EditorKind.Diff) {
       (this.diffEditor as JsValue as DiffEditor).getModifiedEditor().focus();
     } else {
       CustomEditorInput c = input.custom as JsValue as CustomEditorInput;
@@ -1575,10 +1572,10 @@ export class EditorGroupView {
       return null;
     }
     EditorInput input = a as JsValue as EditorInput;
-    if (input.kind == KIND_FILE) {
+    if (input.kind == EditorKind.File) {
       return this.codeEditor;
     }
-    if (input.kind == KIND_DIFF) {
+    if (input.kind == EditorKind.Diff) {
       DiffEditor? d = this.diffEditor;
       if (d != null) {
         return (d as JsValue as DiffEditor).getModifiedEditor();

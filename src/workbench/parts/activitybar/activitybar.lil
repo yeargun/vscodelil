@@ -3,7 +3,7 @@
 
 import { HTMLElement, Event, el, append, div, toggleClass, asMouse, MouseEvent } from "vscode-base/src/browser/dom";
 import { activitybarPart, setSideBarVisible, isVisible, sidebarPart } from "../../layout";
-import { ViewContainer, containersAt } from "../../views";
+import { ViewContainer, ViewLocation, containersAt } from "../../views";
 import { PaneCompositePart } from "../paneComposite";
 import { keybindingFor, labelForKey, executeCommand } from "../../../platform/commands";
 import { showContextMenu, MenuEntry, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
@@ -50,7 +50,7 @@ HTMLElement makeItem(HTMLElement list, string icon, string label, string role) {
 export void createActivityBar(PaneCompositePart sidebar) {
   sidebarHost = sidebar;
   initStyle();
-  for (ViewContainer c of containersAt("sidebar")) {
+  for (ViewContainer c of containersAt(ViewLocation.Sidebar)) {
     string kb = keybindingFor(c.id);
     string label = if (kb.length > 0) { c.title + " (" + labelForKey(kb) + ")" } else { c.title };
     HTMLElement li = makeItem(topList, c.icon, label, "tab");
@@ -105,16 +105,16 @@ export void createActivityBar(PaneCompositePart sidebar) {
     showContextMenu([
       menuItem("Command Palette...", () => { executeCommand("workbench.action.showCommands", null as JsValue); }),
       menuSeparator(),
-      menuItem("Profiles", () => {}),
+      menuItem("Profiles", () => { executeCommand("workbench.profiles.actions.manageProfiles", null as JsValue); }),
       menuItem("Settings", () => { executeCommand("workbench.action.openSettings", null as JsValue); }),
       menuItem("Extensions", () => { executeCommand("workbench.view.extensions", null as JsValue); }),
       menuItem("Keyboard Shortcuts", () => { executeCommand("workbench.action.openGlobalKeybindings", null as JsValue); }),
-      menuItem("Snippets", () => {}),
-      menuItem("Tasks", () => {}),
+      menuItem("Snippets", () => { executeCommand("workbench.action.openSnippets", null as JsValue); }),
+      menuItem("Tasks", () => { executeCommand("workbench.action.tasks.runTask", null as JsValue); }),
       menuSeparator(),
       menuItem("Themes", () => { executeCommand("workbench.action.selectTheme", null as JsValue); }),
       menuSeparator(),
-      menuItem("Check for Updates...", () => {})
+      menuItem("Check for Updates...", () => { executeCommand("update.showCurrentReleaseNotes", null as JsValue); })
     ], m.clientX as JsValue as int, m.clientY as JsValue as int);
   });
   sidebar.onDidChangeActive.event((string id) => { updateChecked(); });

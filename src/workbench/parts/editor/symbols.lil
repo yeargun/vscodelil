@@ -2,22 +2,69 @@
 // for brace languages (functions, classes, interfaces, enums, methods, variables) and
 // markdown headings.
 
+export enum SymbolKind {
+  Function,
+  Class,
+  Interface,
+  Enum,
+  Namespace,
+  Constant,
+  Variable,
+  Method,
+  Constructor,
+  Heading
+}
+
+export string symbolKindIcon(SymbolKind k) {
+  return match (k) {
+    SymbolKind.Function => "symbol-function",
+    SymbolKind.Class => "symbol-class",
+    SymbolKind.Interface => "symbol-interface",
+    SymbolKind.Enum => "symbol-enum",
+    SymbolKind.Namespace => "symbol-namespace",
+    SymbolKind.Constant => "symbol-constant",
+    SymbolKind.Variable => "symbol-variable",
+    SymbolKind.Method => "symbol-method",
+    SymbolKind.Constructor => "symbol-constructor",
+    SymbolKind.Heading => "symbol-string"
+  };
+}
+
+export string symbolKindLabel(SymbolKind k) {
+  return match (k) {
+    SymbolKind.Function => "function",
+    SymbolKind.Class => "class",
+    SymbolKind.Interface => "interface",
+    SymbolKind.Enum => "enum",
+    SymbolKind.Namespace => "namespace",
+    SymbolKind.Constant => "constant",
+    SymbolKind.Variable => "variable",
+    SymbolKind.Method => "method",
+    SymbolKind.Constructor => "constructor",
+    SymbolKind.Heading => "string"
+  };
+}
+
 export class DocSymbol {
   string name;
-  string kind;            // codicon suffix: function, class, method, interface, enum, variable, constant, string, namespace
-  string kindLabel;       // "function", "class", ...
+  SymbolKind kind;
   int startLine;
   int endLine;
   DocSymbol[] children = [];
   DocSymbol? parent = null;
   int depth = 0;          // brace depth before the declaration
   bool opened = false;
-  init(string name, string kind, string kindLabel, int startLine) {
+  init(string name, SymbolKind kind, int startLine) {
     this.name = name;
     this.kind = kind;
-    this.kindLabel = kindLabel;
     this.startLine = startLine;
     this.endLine = startLine;
+  }
+  string icon() {
+    return symbolKindIcon(this.kind);
+  }
+  string label() {
+    return symbolKindLabel(this.kind);
   }
 }
 
@@ -54,7 +101,8 @@ export DocSymbol[] scanSymbols(string text, string lang) {
     int lineNo = i + 1;
     DocSymbol? found = null;
     if (!inBlockComment) {
-      found = matchDeclaration(line, if (stack.length > 0) { stack[stack.length - 1].kind } else { "" }, lineNo);
+      bool inType = stack.length > 0 && (stack[stack.length - 1].kind == SymbolKind.Class || stack[stack.length - 1].kind == SymbolKind.Interface);
+      found = matchDeclaration(line, inType, lineNo);
     }
     if (found != null) {
       DocSymbol s = found as JsValue as DocSymbol;
@@ -121,48 +169,48 @@ export DocSymbol[] scanSymbols(string text, string lang) {
   return roots;
 }
 
-DocSymbol? matchDeclaration(string line, string parentKind, int lineNo) {
+DocSymbol? matchDeclaration(string line, bool inType, int lineNo) {
   JsValue m = reFunction.exec(line) as JsValue;
   if (m.truthy()) {
-    return new DocSymbol(m[1] as string, "function", "function", lineNo);
+    return new DocSymbol(m[1] as string, SymbolKind.Function, lineNo);
   }
   m = reClass.exec(line) as JsValue;
   if (m.truthy()) {
-    return new DocSymbol(m[1] as string, "class", "class", lineNo);
+    return new DocSymbol(m[1] as string, SymbolKind.Class, lineNo);
   }
   m = reInterface.exec(line) as JsValue;
   if (m.truthy()) {
-    return new DocSymbol(m[1] as string, "interface", "interface", lineNo);
+    return new DocSymbol(m[1] as string, SymbolKind.Interface, lineNo);
   }
   m = reEnum.exec(line) as JsValue;
   if (m.truthy()) {
-    return new DocSymbol(m[1] as string, "enum", "enum", lineNo);
+    return new DocSymbol(m[1] as string, SymbolKind.Enum, lineNo);
   }
   m = reNamespace.exec(line) as JsValue;
   if (m.truthy()) {
-    return new DocSymbol(m[1] as string, "namespace", "namespace", lineNo);
+    return new DocSymbol(m[1] as string, SymbolKind.Namespace, lineNo);
   }
   m = reVariable.exec(line) as JsValue;
   if (m.truthy()) {
     string rest = m[3] as string;
     JsValue arrow = reArrow.exec(rest) as JsValue;
     if (arrow.truthy()) {
-      return new DocSymbol(m[2] as string, "function", "function", lineNo);
+      return new DocSymbol(m[2] as string, SymbolKind.Function, lineNo);
     }
     if ((m[1] as string) == "const") {
-      return new DocSymbol(m[2] as string, "constant", "constant", lineNo);
+      return new DocSymbol(m[2] as string, SymbolKind.Constant, lineNo);
     }
-    return new DocSymbol(m[2] as string, "variable", "variable", lineNo);
+    return new DocSymbol(m[2] as string, SymbolKind.Variable, lineNo);
   }
-  if (parentKind == "class" || parentKind == "interface") {
+  if (inType) {
     m = reMethod.exec(line) as JsValue;
     if (m.truthy()) {
       string name = m[1] as string;
       if (notMethods.indexOf(name) < 0) {
         if (name == "constructor") {
-          return new DocSymbol(name, "method", "constructor", lineNo);
+          return new DocSymbol(name, SymbolKind.Constructor, lineNo);
         }
-        return new DocSymbol(name, "method", "method", lineNo);
+        return new DocSymbol(name, SymbolKind.Method, lineNo);
       }
     }
   }
@@ -194,7 +242,7 @@ DocSymbol[] scanMarkdown(string text) {
       levels.pop();
       done.endLine = i;
     }
-    DocSymbol s = new DocSymbol(m[2] as string, "string", "string", i + 1);
+    DocSymbol s = new DocSymbol(m[2] as string, SymbolKind.Heading, i + 1);
     if (stack.length > 0) {
       DocSymbol p = stack[stack.length - 1];
       s.parent = p;

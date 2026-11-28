@@ -1,0 +1,205 @@
+/* Port styles for the integrated terminal panel (supplements vendored VS Code terminal.css + xterm.css). */
+
+.monaco-workbench .pane-body.integrated-terminal {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  position: relative;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-outer-container {
+  display: flex;
+  flex-direction: row;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  position: relative;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-groups-container {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-group {
+  display: flex;
+  flex-direction: row;
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-group.hidden {
+  display: none;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-split-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-split-pane + .terminal-split-pane {
+  border-left: 1px solid var(--vscode-terminal-border, var(--vscode-panel-border));
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-wrapper {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-wrapper > .terminal-xterm-host {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Keep xterm canvas top-aligned inside host when panel height exceeds rows*cellHeight, matching VS Code */
+.monaco-workbench .pane-body.integrated-terminal .terminal-wrapper > .terminal-xterm-host > .terminal.xterm {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  padding-top: 4px;
+  padding-left: var(--vscode-spacing-size200, 20px);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .xterm .xterm-scrollable-element {
+  height: 100%;
+}
+
+/* Terminal tabs sidebar (shown on right when 2+ terminals exist) */
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar {
+  flex: 0 0 160px;
+  width: 160px;
+  height: 100%;
+  border-left: 1px solid var(--vscode-terminal-border, var(--vscode-panel-border));
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 0;
+  background-color: var(--vscode-terminal-background, var(--vscode-panel-background));
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar.hidden {
+  display: none;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px 0 10px;
+  font-size: 13px;
+  color: var(--vscode-foreground);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  gap: 6px;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry.split-child {
+  padding-left: 22px;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry:hover {
+  background-color: var(--vscode-list-hoverBackground);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry.is-active {
+  background-color: var(--vscode-list-inactiveSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry.is-active::before {
+  display: block;
+  position: absolute;
+  content: "";
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background-color: var(--vscode-terminal-tab-activeBorder, var(--vscode-panelTitle-activeBorder));
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry .terminal-tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry .terminal-tab-actions {
+  display: none;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry:hover .terminal-tab-actions,
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry.is-active .terminal-tab-actions {
+  display: flex;
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry .terminal-tab-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  font-size: 14px;
+  color: var(--vscode-icon-foreground, inherit);
+}
+
+.monaco-workbench .pane-body.integrated-terminal .terminal-tabs-sidebar .terminal-tabs-entry .terminal-tab-action-btn:hover {
+  background-color: var(--vscode-toolbar-hoverBackground);
+}
+
+/* Title bar single-terminal pill and + v dropdown button */
+.part.panel > .title > .title-actions .action-item .single-terminal-tab {
+  display: flex !important;
+  align-items: center;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 12px;
+  line-height: 22px;
+  color: var(--vscode-panelTitle-activeForeground, var(--vscode-foreground));
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.part.panel > .title > .title-actions .action-item .single-terminal-tab:hover {
+  background-color: var(--vscode-toolbar-hoverBackground);
+}
+
+.part.panel > .title > .title-actions .action-item.monaco-dropdown-with-primary {
+  display: flex;
+  align-items: center;
+}
+
+.part.panel > .title > .title-actions .action-item.monaco-dropdown-with-primary > .action-container,
+.part.panel > .title > .title-actions .action-item.monaco-dropdown-with-primary > .dropdown-action-container {
+  display: flex;
+  align-items: center;
+}
+
+.part.panel > .title > .title-actions .action-item.monaco-dropdown-with-primary .codicon-chevron-down {
+  font-size: 12px;
+  padding: 2px 1px;
+  width: 14px;
+}

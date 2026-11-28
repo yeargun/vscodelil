@@ -1,21 +1,21 @@
 // Every built-in view container, declared in one place with VS Code's ids, titles, icons and
 // order. Features register their views or bodies into these.
 
-import { registerViewContainer, ViewContainer } from "../views";
+import { registerViewContainer, ViewContainer, ViewLocation } from "../views";
 import { registerKeybinding } from "../../platform/commands";
 
 export void registerContainers() {
-  registerViewContainer("workbench.view.explorer", "Explorer", "explorer-view-icon", "sidebar", 0).viewletClass = "explorer-viewlet";
-  registerViewContainer("workbench.view.search", "Search", "search-view-icon", "sidebar", 1);
-  registerViewContainer("workbench.view.scm", "Source Control", "source-control-view-icon", "sidebar", 2);
-  registerViewContainer("workbench.view.debug", "Run and Debug", "run-view-icon", "sidebar", 3);
-  registerViewContainer("workbench.view.extensions", "Extensions", "extensions-view-icon", "sidebar", 4).viewletClass = "extensions-viewlet";
-  registerViewContainer("workbench.panel.markers", "Problems", "markers-view-icon", "panel", 0);
-  registerViewContainer("workbench.panel.output", "Output", "output-view-icon", "panel", 1);
-  registerViewContainer("workbench.panel.repl", "Debug Console", "debug-console-view-icon", "panel", 2);
-  registerViewContainer("terminal", "Terminal", "terminal-view-icon", "panel", 3);
-  registerViewContainer("~remote.forwardedPortsContainer", "Ports", "ports-view-icon", "panel", 4);
-  registerViewContainer("workbench.panel.chat", "Chat", "chat-sparkle", "auxiliarybar", 0);
+  registerViewContainer("workbench.view.explorer", "Explorer", "explorer-view-icon", ViewLocation.Sidebar, 0).viewletClass = "explorer-viewlet";
+  registerViewContainer("workbench.view.search", "Search", "search-view-icon", ViewLocation.Sidebar, 1);
+  registerViewContainer("workbench.view.scm", "Source Control", "source-control-view-icon", ViewLocation.Sidebar, 2);
+  registerViewContainer("workbench.view.debug", "Run and Debug", "run-view-icon", ViewLocation.Sidebar, 3);
+  registerViewContainer("workbench.view.extensions", "Extensions", "extensions-view-icon", ViewLocation.Sidebar, 4).viewletClass = "extensions-viewlet";
+  registerViewContainer("workbench.panel.markers", "Problems", "markers-view-icon", ViewLocation.Panel, 0);
+  registerViewContainer("workbench.panel.output", "Output", "output-view-icon", ViewLocation.Panel, 1);
+  registerViewContainer("workbench.panel.repl", "Debug Console", "debug-console-view-icon", ViewLocation.Panel, 2);
+  registerViewContainer("terminal", "Terminal", "terminal-view-icon", ViewLocation.Panel, 3);
+  registerViewContainer("~remote.forwardedPortsContainer", "Ports", "ports-view-icon", ViewLocation.Panel, 4);
+  registerViewContainer("workbench.panel.chat", "Chat", "chat-sparkle", ViewLocation.AuxiliaryBar, 0);
   registerKeybinding("cmd+shift+e", "workbench.view.explorer", "");
   registerKeybinding("cmd+shift+f", "workbench.view.search", "");
   registerKeybinding("ctrl+shift+g", "workbench.view.scm", "");

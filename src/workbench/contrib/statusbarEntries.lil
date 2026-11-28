@@ -5,7 +5,7 @@
 
 import { addStatusEntry, StatusEntry, setCompactLocation, hookStatusbarStyles, Alignment } from "../parts/statusbar/statusbar";
 import { countSeverity, onDidChangeMarkers } from "../services/markers";
-import { repository, onDidChangeStatus, Repository } from "../services/scm";
+import { repository, onDidChangeStatus, Repository, ScmOp } from "../services/scm";
 import { registerEditorStatus } from "./editorStatus";
 
 StatusEntry? branchEntry = null;
@@ -26,7 +26,7 @@ void updateGit() {
   string head = r.headLabel() + if (r.dirty()) { "*" } else { "" };
   string prefix = r.root.slice(r.root.lastIndexOf("/") + 1) + " (Git) - ";
   string icon = "$(git-branch)";
-  if (r.operation == "Checkout") {
+  if (r.operation == ScmOp.Checkout) {
     icon = "$(loading~spin)";
   } else if (r.merge.length > 0) {
     icon = "$(git-branch-conflicts)";
@@ -37,7 +37,7 @@ void updateGit() {
   }
   b.update(icon + " " + head, prefix + head + ", Checkout Branch/Tag...", "git.checkout");
   b.setVisible(true);
-  if (r.operation == "Push" || r.operation == "Pull" || r.operation == "Sync" || r.operation == "Fetch") {
+  if (r.operation == ScmOp.Push || r.operation == ScmOp.Pull || r.operation == ScmOp.Sync || r.operation == ScmOp.Fetch) {
     s.update("$(sync~spin)", prefix + "Synchronizing Changes...", "");
     s.setVisible(true);
   } else if (r.upstream.length == 0 && r.head.length > 0) {

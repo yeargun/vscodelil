@@ -15,7 +15,7 @@ import { openFile, openDiff, DiffInput, defaultOpenOptions, pinnedOptions, OpenO
 import { notifyError } from "../../services/notification";
 import { renderWelcome, clearWelcome, appendLabelWithIcons } from "../../welcomeView";
 import { tildify } from "vscode-base/src/common/strings";
-import { Repository, Resource, GitResult, repository, onDidChangeStatus, onDidFail, gitMissing, lastError, git, refresh, openRepository, stage, unstage, discard, commit, fetch, pull, push, sync, headContent, indexContent, UNTRACKED, INDEX_ADDED, INTENT_TO_ADD, ADDED_BY_THEM, ADDED_BY_US, BOTH_ADDED, BOTH_MODIFIED, DELETED, INDEX_DELETED } from "../../services/scm";
+import { Repository, Resource, ResourceGroup, ScmOp, scmOpName, GitResult, repository, onDidChangeStatus, onDidFail, gitMissing, lastError, git, refresh, openRepository, stage, unstage, discard, commit, fetch, pull, push, sync, headContent, indexContent, UNTRACKED, INDEX_ADDED, INTENT_TO_ADD, ADDED_BY_THEM, ADDED_BY_US, BOTH_ADDED, BOTH_MODIFIED, DELETED, INDEX_DELETED } from "../../services/scm";
 
 // ---- list styling (the rules vs/base/browser/ui/list/listWidget.ts writes per list) -------
 
@@ -129,10 +129,21 @@ HTMLElement inlineActions(HTMLElement parent, Action[] actions) {
 
 // ---- the Changes view -----------------------------------------------------------------------
 
-string groupTitle(string id) {
-  if (id == "merge") { return "Merge Changes"; }
-  if (id == "index") { return "Staged Changes"; }
-  return "Changes";
+string groupTitle(ResourceGroup g) {
+  return match (g) {
+    ResourceGroup.Merge => "Merge Changes",
+    ResourceGroup.Index => "Staged Changes",
+    _ => "Changes"
+  };
+}
+
+string groupKey(ResourceGroup g) {
+  return match (g) {
+    ResourceGroup.Merge => "merge",
+    ResourceGroup.Index => "index",
+    ResourceGroup.WorkingTree => "workingTree",
+    ResourceGroup.Untracked => "untracked"
+  };
 }
 
 class ChangesView {
@@ -142,7 +153,7 @@ class ChangesView {
   HTMLElement inputRow;
   HTMLElement inputEditor;
   HTMLTextAreaElement input;
-  Map<string, bool> collapsed = new Map();
+  Map<ResourceGroup, bool> collapsed = new Map();
   string selected = "";      // row key
   bool welcomeShown = false;
   init(ViewPane pane) {
@@ -224,7 +235,7 @@ class ChangesView {
     if (r == null) {
       return out;
     }
-    for (string g of ["merge", "index", "workingTree"]) {
+    for (ResourceGroup g of [ResourceGroup.Merge, ResourceGroup.Index, ResourceGroup.WorkingTree]) {
       if (this.collapsed.has(g)) {
         continue;
       }
@@ -303,9 +314,9 @@ class ChangesView {
       index = index + 1;
     }
     // 3. groups (merge, staged, changes); empty groups are hidden like the git extension's
-    for (string g of ["merge", "index", "workingTree"]) {
+    for (ResourceGroup g of [ResourceGroup.Merge, ResourceGroup.Index, ResourceGroup.WorkingTree]) {
       Resource[] items = groupOf(repo, g);
-      if (items.length == 0 && g != "workingTree") {
+      if (items.length == 0 && g != ResourceGroup.WorkingTree) {
         continue;
       }
       if (items.length == 0 && repo.index.length > 0) {
@@ -322,7 +333,7 @@ class ChangesView {
       HTMLElement count = div(rg, "count");
       countBadge(count, items.length);
       ChangesView self = this;
-      string gid = g;
+      ResourceGroup gid = g;
       row.addEventListener("click", (Event e) => {
         if (self.collapsed.has(gid)) {
           self.collapsed.delete(gid);
@@ -406,7 +417,7 @@ class ChangesView {
 }
 
 string rowKey(Resource r) {
-  return r.group + ":" + r.path;
+  return groupKey(r.group) + ":" + r.path;
 }
 
 string basenameOf(string rel) {
@@ -423,10 +434,12 @@ string descriptionSuffix(Resource r) {
   return if (d.length > 0) { ", " + d } else { "" };
 }
 
-Resource[] groupOf(Repository r, string g) {
-  if (g == "merge") { return r.merge; }
-  if (g == "index") { return r.index; }
-  return r.workingTree;
+Resource[] groupOf(Repository r, ResourceGroup g) {
+  return match (g) {
+    ResourceGroup.Merge => r.merge,
+    ResourceGroup.Index => r.index,
+    _ => r.workingTree
+  };
 }
 
 string noRepositoryMessage() {
@@ -441,11 +454,11 @@ string noRepositoryMessage() {
 
 // ---- actions --------------------------------------------------------------------------------
 
-Action[] groupActions(string g, Resource[] items) {
-  if (g == "merge") {
+Action[] groupActions(ResourceGroup g, Resource[] items) {
+  if (g == ResourceGroup.Merge) {
     return [new Action("git.stageAllMerge", "Stage All Merge Changes", "add", () => { stage(items); })];
   }
-  if (g == "index") {
+  if (g == ResourceGroup.Index) {
     return [
       new Action("git.viewStagedChanges", "Open Staged Changes", "diff-multiple", () => { openAll(items); }),
       new Action("git.unstageAll", "Unstage All Changes", "remove", () => { unstage(items); })
@@ -460,13 +473,13 @@ Action[] groupActions(string g, Resource[] items) {
 
 Action[] resourceActions(Resource r) {
   Resource[] one = [r];
-  if (r.group == "index") {
+  if (r.group == ResourceGroup.Index) {
     return [
       new Action("git.openFile", "Open File", "go-to-file", () => { openFile(r.path, pinnedOptions()); }),
       new Action("git.unstage", "Unstage Changes", "remove", () => { unstage(one); })
     ];
   }
-  if (r.group == "merge") {
+  if (r.group == ResourceGroup.Merge) {
     return [
       new Action("git.openFile", "Open File", "go-to-file", () => { openFile(r.path, pinnedOptions()); }),
       new Action("git.stage", "Stage Changes", "add", () => { stage(one); })
@@ -487,7 +500,7 @@ MenuEntry[] resourceMenu(Resource r) {
   }
   m.push(menuItem("Open File", () => { openFile(r.path, pinnedOptions()); }));
   m.push(menuSeparator());
-  if (r.group == "index") {
+  if (r.group == ResourceGroup.Index) {
     m.push(menuItem("Unstage Changes", () => { unstage(one); }));
   } else {
     m.push(menuItem("Stage Changes", () => { stage(one); }));
@@ -499,8 +512,8 @@ MenuEntry[] resourceMenu(Resource r) {
   return m;
 }
 
-MenuEntry[] groupMenu(string g, Resource[] items) {
-  if (g == "index") {
+MenuEntry[] groupMenu(ResourceGroup g, Resource[] items) {
+  if (g == ResourceGroup.Index) {
     return [menuItem("Unstage All Changes", () => { unstage(items); })];
   }
   return [
@@ -629,7 +642,7 @@ async void openResource(Resource r, bool pinned) {
   if (r.status == DELETED || r.status == INDEX_DELETED) {
     return;
   }
-  if (r.group == "index") {
+  if (r.group == ResourceGroup.Index) {
     string left = await headContent(r.path);
     openDiff(new DiffInput("git-index:" + r.path, name + " (Index)", left, r.path), opts);
     return;
@@ -683,10 +696,11 @@ class ActionButton {
 }
 
 ActionButton? actionButton(Repository r) {
-  if (r.operation.length > 0) {
-    ActionButton b = new ActionButton(spinnerLabel(r.operation), r.operation, () => {});
+  if (r.operation != ScmOp.None) {
+    string opLabel = scmOpName(r.operation);
+    ActionButton b = new ActionButton(spinnerLabel(r.operation), opLabel, () => {});
     b.enabled = false;
-    b.dropdown = r.operation == "Commit";
+    b.dropdown = r.operation == ScmOp.Commit;
     return b;
   }
   if (r.count() > 0) {
@@ -717,10 +731,14 @@ ActionButton? actionButton(Repository r) {
   return null;
 }
 
-string spinnerLabel(string op) {
-  if (op == "Commit") { return "$(loading~spin) Committing"; }
-  if (op == "Push" || op == "Pull" || op == "Sync") { return "$(sync~spin) Syncing Changes..."; }
-  return "$(loading~spin) " + op;
+string spinnerLabel(ScmOp op) {
+  return match (op) {
+    ScmOp.Commit => "$(loading~spin) Committing",
+    ScmOp.Push => "$(sync~spin) Syncing Changes...",
+    ScmOp.Pull => "$(sync~spin) Syncing Changes...",
+    ScmOp.Sync => "$(sync~spin) Syncing Changes...",
+    _ => "$(loading~spin) " + scmOpName(op)
+  };
 }
 
 async void commitThen(bool andPush, bool andSync) {

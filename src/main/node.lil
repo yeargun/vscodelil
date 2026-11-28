@@ -7,6 +7,7 @@ import extern { join, dirname, basename, resolve, extname, sep } from "node:path
 import extern { homedir, tmpdir, userInfo } from "node:os";
 import extern { spawn, execFile } from "node:child_process";
 import extern { pathToFileURL } from "node:url";
+import extern { setTimeout, clearTimeout } from "node:timers";
 
 export extern class WebContents {
   void send(string channel, JsValue arg);

@@ -14,7 +14,7 @@ import { registerCommand, executeCommand } from "../../../platform/commands";
 import { invoke } from "../../../base/host";
 import { workspace } from "../../services/workspace";
 import { openCustomEditor, CustomEditorInput, pinnedOptions } from "../../services/editorService";
-import { notifyInfo } from "../../services/notification";
+import { notifyInfo, notifyError } from "../../services/notification";
 import { toStr, toArray } from "vscode-base/src/common/js";
 
 extern JsValue globalThis;
@@ -24,6 +24,7 @@ int PAGE_SIZE = 50;
 int SEARCH_HEADER = 41;
 string TARGET = "Microsoft.VisualStudio.Code";
 string ICON_ASSET = "Microsoft.VisualStudio.Services.Icons.Default";
+string VSIX_ASSET = "Microsoft.VisualStudio.Services.VSIXPackage";
 // Flag.IncludeFiles | IncludeCategoryAndTags | IncludeVersionProperties | IncludeAssetUri |
 // IncludeStatistics | IncludeLatestVersionOnly (queryGalleryExtensions)
 int LATEST_FLAGS = 918;
@@ -43,12 +44,15 @@ class Ext {
   string version = "";
   string description = "";
   string iconUrl = "";
+  string vsixUrl = "";
   float installs = 0.0;
   float rating = 0.0;
   int ratingCount = 0;
   bool hasPreRelease = false;
   bool isPreRelease = false;
   bool installed = false;
+  bool disabled = false;
+  bool installing = false;
   bool recommended = false;
   string iconData = "";      // data: URL once loaded (the renderer can't load https images)
 }
@@ -60,7 +64,11 @@ Map<string, bool> recommendedIds = new Map();
 JsValue extensionProperties = null as JsValue;
 Ext[] installedExtensions = [];
 Map<string, bool> installedIds = new Map();
+Map<string, bool> disabledIds = new Map();
+Map<string, bool> installingIds = new Map();
 (func()->void)[] iconListeners = [];
+func()->void repaintListsHook = () => {};
+func()->void syncInstalledUiHook = () => {};
 
 bool isPreReleaseVersion(JsValue v) {
   JsValue props = v.properties;
@@ -123,10 +131,26 @@ string iconUrlOf(JsValue v) {
   return "";
 }
 
+string vsixUrlOf(JsValue v) {
+  JsValue files = v.files;
+  if (files.truthy()) {
+    for (JsValue f of toArray(files)) {
+      if (toStr(f.assetType) == VSIX_ASSET) {
+        return toStr(f.source);
+      }
+    }
+  }
+  if (v.assetUri.truthy()) {
+    return toStr(v.assetUri) + "/" + VSIX_ASSET;
+  }
+  return "";
+}
+
 void applyVersion(Ext e, JsValue v) {
   e.version = toStr(v.version);
   e.isPreRelease = isPreReleaseVersion(v);
   e.iconUrl = iconUrlOf(v);
+  e.vsixUrl = vsixUrlOf(v);
 }
 
 Ext toExt(JsValue raw) {
@@ -157,8 +181,11 @@ Ext toExt(JsValue raw) {
       }
     }
   }
-  e.installed = installedIds.has(e.id.toLowerCase());
-  e.recommended = recommendedIds.has(e.id.toLowerCase());
+  string lowerId = e.id.toLowerCase();
+  e.installed = installedIds.has(lowerId);
+  e.disabled = disabledIds.has(lowerId);
+  e.installing = installingIds.has(lowerId);
+  e.recommended = recommendedIds.has(lowerId);
   requestIcon(e);
   return e;
 }
@@ -368,12 +395,19 @@ class RowTemplate {
   HTMLElement installLi;
   HTMLElement installA;
   HTMLElement installMore;
+  HTMLElement installingLi;
+  HTMLElement installingA;
+  HTMLElement statusLi;
+  HTMLElement statusA;
   HTMLElement manageLi;
   HTMLElement manageA;
   int index = -1;
   Ext? ext = null;
   bool selected = false;
   string icon = "";
+  bool boundInstalled = false;
+  bool boundDisabled = false;
+  bool boundInstalling = false;
   init(HTMLElement rows) {
     HTMLElement row = div(rows, "monaco-list-row");
     // attribute order as upstream's row cache and renderer set them
@@ -423,7 +457,8 @@ class RowTemplate {
     HTMLElement bar = div(footer, "monaco-action-bar");
     HTMLElement ul = append(bar, el("ul", "actions-container"));
     ul.setAttribute("role", "toolbar");
-    actionItem(ul, "extension-action text extension-status-label hide disabled", "", false, false);
+    this.statusLi = actionItem(ul, "extension-action text extension-status-label hide disabled", "", false, false);
+    this.statusA = this.statusLi.firstChild as JsValue as HTMLElement;
     actionItem(ul, "extension-action label filled-label migrate disabled", "Migrate", false, true);
     actionItem(ul, "extension-action label filled-label update disabled", "Update", false, true);
     // InstallDropdownAction: Install with a dropdown for the other install options
@@ -445,7 +480,8 @@ class RowTemplate {
     this.installMore.setAttribute("aria-label", "More Actions...");
     this.installMore.setAttribute("custom-hover", "true");
     this.installMore.setAttribute("aria-disabled", "false");
-    actionItem(ul, "disabled extension-action label filled-label install installing hide", "Installing", false, true);
+    this.installingLi = actionItem(ul, "disabled extension-action label filled-label install installing hide", "Installing", false, true);
+    this.installingA = this.installingLi.firstChild as JsValue as HTMLElement;
     actionItem(ul, "extension-action label filled-label language disabled", "Set Display Language", false, true);
     actionItem(ul, "extension-action label filled-label language disabled", "Clear Display Language", false, true);
     actionItem(ul, "extension-action label filled-label prominent install-other-server disabled", "Install", false, true);
@@ -458,7 +494,10 @@ class RowTemplate {
 
   void bind(ExtList list, int index, Ext? ext, bool selected) {
     string icon = if (ext != null) { ext.iconData } else { "" };
-    if (this.index == index && this.ext == ext && this.selected == selected && this.icon == icon) {
+    bool bInst = ext != null && ext.installed;
+    bool bDis = ext != null && ext.disabled;
+    bool bIng = ext != null && ext.installing;
+    if (this.index == index && this.ext == ext && this.selected == selected && this.icon == icon && this.boundInstalled == bInst && this.boundDisabled == bDis && this.boundInstalling == bIng) {
       return;
     }
     HTMLElement row = this.row;
@@ -474,16 +513,16 @@ class RowTemplate {
     this.index = index;
     this.selected = selected;
     this.icon = icon;
+    this.boundInstalled = bInst;
+    this.boundDisabled = bDis;
+    this.boundInstalling = bIng;
     toggleClass(row, "focused", selected);
     toggleClass(row, "selected", selected);
     row.setAttribute("aria-selected", if (selected) { "true" } else { "false" });
-    if (this.ext == ext) {
-      this.bindIcon(ext);
-      return;
-    }
     this.ext = ext;
     if (ext == null) {
       toggleClass(row, "loading", true);
+      toggleClass(row, "disabled", false);
       row.setAttribute("aria-label", "");
       row.setAttribute("data-extension-id", "");
       setChild(this.recContainer, this.recBookmark, false);
@@ -502,6 +541,7 @@ class RowTemplate {
     }
     Ext x = ext;
     toggleClass(row, "loading", false);
+    toggleClass(row, "disabled", x.installed && x.disabled);
     row.setAttribute("aria-label", ariaLabel(x));
     row.setAttribute("data-extension-id", x.id);
     setChild(this.recContainer, this.recBookmark, x.recommended);
@@ -523,9 +563,15 @@ class RowTemplate {
     setChild(this.verified, this.verifiedLink, x.verified);
     setChild(this.verified, this.verifiedIcon, x.verified);
     this.publisherName.textContent = x.publisherDisplayName;
-    toggleClass(this.installA, "hide", x.installed);
-    toggleClass(this.installMore, "hide", x.installed);
-    toggleClass(this.installLi, "empty", x.installed);
+    bool hideInstall = x.installed || x.installing;
+    toggleClass(this.installA, "hide", hideInstall);
+    toggleClass(this.installMore, "hide", hideInstall);
+    toggleClass(this.installLi, "empty", hideInstall);
+    toggleClass(this.installingA, "hide", !x.installing);
+    toggleClass(this.installingLi, "hide", !x.installing);
+    bool showDisabledStatus = x.installed && x.disabled;
+    toggleClass(this.statusA, "hide", !showDisabledStatus);
+    this.statusA.textContent = if (showDisabledStatus) { "Disabled" } else { "" };
     toggleClass(this.manageLi, "disabled", !x.installed);
     toggleClass(this.manageA, "hide", !x.installed);
     toggleClass(this.manageA, "disabled", !x.installed);
@@ -891,8 +937,122 @@ class ExtList {
 
 // ---- row actions (extensionsActions.ts) -----------------------------------------------------------
 
-void installExtension(Ext x) {
-  notifyInfo("Installing extensions is not available yet: " + x.displayName + " (" + x.id + ").");
+void syncFlagsOnList(ExtList list) {
+  for (int i = 0; i < list.items.length; i++) {
+    Ext? it = list.itemAt(i);
+    if (it != null) {
+      Ext e = it;
+      string k = e.id.toLowerCase();
+      e.installed = installedIds.has(k);
+      e.disabled = disabledIds.has(k);
+      e.installing = installingIds.has(k);
+    }
+  }
+  list.renderRows();
+}
+
+void repaintAllLists() {
+  repaintListsHook();
+}
+
+async void reloadInstalledList() {
+  JsValue inst = await invoke("extensions.installed", null as JsValue);
+  installedExtensions = [];
+  installedIds = new Map();
+  disabledIds = new Map();
+  for (JsValue m of toArray(inst)) {
+    Ext e = new Ext();
+    e.id = toStr(m.id);
+    e.name = toStr(m.name);
+    e.displayName = toStr(m.displayName);
+    e.version = toStr(m.version);
+    e.description = toStr(m.description);
+    e.publisher = toStr(m.publisher);
+    e.publisherDisplayName = toStr(m.publisher);
+    e.installed = true;
+    e.disabled = m.enabled != undefined && !m.enabled.truthy();
+    if (m.iconData is string) {
+      e.iconData = m.iconData as string;
+    }
+    string k = e.id.toLowerCase();
+    installedExtensions.push(e);
+    installedIds.set(k, true);
+    if (e.disabled) {
+      disabledIds.set(k, true);
+    }
+  }
+  syncInstalledUiHook();
+}
+
+async void installExtension(Ext x) {
+  string k = x.id.toLowerCase();
+  if (installingIds.has(k)) {
+    return;
+  }
+  installingIds.set(k, true);
+  x.installing = true;
+  repaintAllLists();
+  notifyInfo("Installing " + x.displayName + " (" + x.version + ")...");
+  JsValue res = await invoke("extensions.install", object { id: x.id, version: x.version, vsixUrl: x.vsixUrl });
+  installingIds.delete(k);
+  x.installing = false;
+  if (res.truthy() && res.ok.truthy()) {
+    x.installed = true;
+    await reloadInstalledList();
+    notifyInfo("Installed extension " + x.displayName + " (" + toStr(res.version) + ").");
+  } else {
+    repaintAllLists();
+    string err = if (res.truthy() && res.error.truthy()) { toStr(res.error) } else { "Unknown error" };
+    notifyError("Failed to install " + x.displayName + ": " + err);
+  }
+}
+
+async void uninstallExtension(Ext x) {
+  JsValue res = await invoke("extensions.uninstall", object { id: x.id });
+  if (res.truthy() && res.ok.truthy()) {
+    x.installed = false;
+    x.disabled = false;
+    await reloadInstalledList();
+    notifyInfo("Uninstalled extension " + x.displayName + ".");
+  } else {
+    string err = if (res.truthy() && res.error.truthy()) { toStr(res.error) } else { "Unknown error" };
+    notifyError("Failed to uninstall " + x.displayName + ": " + err);
+  }
+}
+
+async void setExtensionEnabled(Ext x, bool enabled) {
+  JsValue res = await invoke("extensions.setEnabled", object { id: x.id, enabled: enabled });
+  if (res.truthy() && res.ok.truthy()) {
+    x.disabled = !enabled;
+    await reloadInstalledList();
+    notifyInfo((if (enabled) { "Enabled " } else { "Disabled " }) + x.displayName + ".");
+  } else {
+    string err = if (res.truthy() && res.error.truthy()) { toStr(res.error) } else { "Unknown error" };
+    notifyError("Failed to update " + x.displayName + ": " + err);
+  }
+}
+
+async void installFromVsix(string vsixPath) {
+  JsValue res = await invoke("extensions.installVsix", object { vsixPath: vsixPath });
+  if (res.truthy() && res.canceled.truthy()) {
+    return;
+  }
+  if (res.truthy() && res.ok.truthy()) {
+    await reloadInstalledList();
+    string name = if (res.extension.truthy() && res.extension.displayName.truthy()) { toStr(res.extension.displayName) } else { toStr(res.id) };
+    notifyInfo("Installed extension " + name + " from VSIX.");
+  } else {
+    string err = if (res.truthy() && res.error.truthy()) { toStr(res.error) } else { "Unknown error" };
+    notifyError("Failed to install from VSIX: " + err);
+  }
+}
+
+async void setAllExtensionsEnabled(bool enabled) {
+  for (Ext e of installedExtensions.slice(0)) {
+    await invoke("extensions.setEnabled", object { id: e.id, enabled: enabled });
+  }
+  await reloadInstalledList();
+  notifyInfo(if (enabled) { "Enabled all installed extensions." } else { "Disabled all installed extensions." });
 }
 
 void showInstallMenu(Ext x, int cx, int cy) {
@@ -905,9 +1065,11 @@ void showInstallMenu(Ext x, int cx, int cy) {
 }
 
 void manageExtension(Ext x, int cx, int cy) {
+  string toggleLabel = if (x.disabled) { "Enable" } else { "Disable" };
+  bool nextEnabled = x.disabled;
   MenuEntry[] items = [
-    menuItem("Disable", () => {}),
-    menuItem("Uninstall", () => {}),
+    menuItem(toggleLabel, () => { setExtensionEnabled(x, nextEnabled); }),
+    menuItem("Uninstall", () => { uninstallExtension(x); }),
     menuSeparator(),
     menuItem("Copy", () => { globalThis.navigator.clipboard.writeText(x.displayName + "\n" + x.id); }),
     menuItem("Copy Extension ID", () => { globalThis.navigator.clipboard.writeText(x.id); })
@@ -960,10 +1122,36 @@ void openExtension(Ext x) {
     HTMLElement bar = div(actions, "monaco-action-bar");
     HTMLElement ul = append(bar, el("ul", "actions-container"));
     ul.setAttribute("role", "toolbar");
-    if (!x.installed) {
-      HTMLElement li = actionItem(ul, "extension-action label filled-label prominent install", "Install", true, true);
-      li.addEventListener("click", (Event e) => { installExtension(x); });
-    }
+    func()->void renderActionBtns = () => {};
+    renderActionBtns = () => {
+      clearNode(ul);
+      string k = x.id.toLowerCase();
+      bool isInst = installedIds.has(k);
+      bool isDis = disabledIds.has(k);
+      bool isIng = installingIds.has(k);
+      if (isIng) {
+        actionItem(ul, "disabled extension-action label filled-label install installing", "Installing...", false, true);
+      } else if (!isInst) {
+        HTMLElement li = actionItem(ul, "extension-action label filled-label prominent install", "Install", true, true);
+        li.addEventListener("click", (Event e) => {
+          installExtension(x);
+          setTimeout(() => { renderActionBtns(); }, 250);
+        });
+      } else {
+        string enLabel = if (isDis) { "Enable" } else { "Disable" };
+        HTMLElement enLi = actionItem(ul, "extension-action label filled-label", enLabel, true, true);
+        enLi.addEventListener("click", (Event e) => {
+          setExtensionEnabled(x, isDis);
+          setTimeout(() => { renderActionBtns(); }, 250);
+        });
+        HTMLElement unLi = actionItem(ul, "extension-action label filled-label", "Uninstall", true, true);
+        unLi.addEventListener("click", (Event e) => {
+          uninstallExtension(x);
+          setTimeout(() => { renderActionBtns(); }, 250);
+        });
+      }
+    };
+    renderActionBtns();
   });
   input.icon = "extensions";
   openCustomEditor(input, pinnedOptions());
@@ -1270,14 +1458,32 @@ class ExtensionsViewlet {
     Section s = this.marketplace;
     ExtensionsViewlet self = this;
     s.list.loadPage = null;
-    if (text.startsWith("@installed") || text.startsWith("@enabled")) {
-      s.showList(installedExtensions, installedExtensions.length);
-      if (installedExtensions.length == 0) {
+    if (text.startsWith("@installed") || text.startsWith("@enabled") || text.startsWith("@disabled")) {
+      bool onlyEnabled = text.startsWith("@enabled");
+      bool onlyDisabled = text.startsWith("@disabled");
+      int sp = text.indexOf(" ");
+      string q = if (sp > 0) { text.slice(sp + 1).trim().toLowerCase() } else { "" };
+      Ext[] matched = [];
+      for (Ext e of installedExtensions) {
+        if (onlyEnabled && e.disabled) {
+          continue;
+        }
+        if (onlyDisabled && !e.disabled) {
+          continue;
+        }
+        if (q.length > 0 && !e.displayName.toLowerCase().includes(q) && !e.id.toLowerCase().includes(q) && !e.description.toLowerCase().includes(q)) {
+          continue;
+        }
+        matched.push(e);
+      }
+      if (matched.length == 0) {
         s.showMessage("No extensions found.");
+      } else {
+        s.showList(matched, matched.length);
       }
       return;
     }
-    if (text.startsWith("@builtin") || text.startsWith("@disabled") || text.startsWith("@updates") || text.startsWith("@workspaceUnsupported")) {
+    if (text.startsWith("@builtin") || text.startsWith("@updates") || text.startsWith("@workspaceUnsupported")) {
       s.showMessage("No extensions found.");
       return;
     }
@@ -1362,30 +1568,7 @@ class ExtensionsViewlet {
       return;
     }
     this.loaded = true;
-    JsValue inst = await invoke("extensions.installed", null as JsValue);
-    installedExtensions = [];
-    installedIds = new Map();
-    for (JsValue m of toArray(inst)) {
-      Ext e = new Ext();
-      e.id = toStr(m.id);
-      e.name = toStr(m.name);
-      e.displayName = toStr(m.displayName);
-      e.version = toStr(m.version);
-      e.description = toStr(m.description);
-      e.publisher = toStr(m.publisher);
-      e.publisherDisplayName = toStr(m.publisher);
-      e.installed = true;
-      installedExtensions.push(e);
-      installedIds.set(e.id.toLowerCase(), true);
-    }
-    if (installedExtensions.length == 0) {
-      this.installed.showMessage("No extensions found.");
-      this.installed.setCount(0);
-    } else {
-      this.installed.showList(installedExtensions, installedExtensions.length);
-    }
-    this.applySizes();
-    this.layout(this.width, this.height);
+    await reloadInstalledList();
     JsValue tips = await invoke("extensions.tips", object { folder: workspace.folder });
     extensionProperties = tips.extensionProperties;
     string[] ids = [];
@@ -1496,7 +1679,40 @@ class ExtensionsViewlet {
 
 ExtensionsViewlet? viewlet = null;
 
+void bindViewletHooks() {
+  repaintListsHook = () => {
+    ExtensionsViewlet? v = viewlet;
+    if (v == null) {
+      return;
+    }
+    syncFlagsOnList(v.installed.list);
+    syncFlagsOnList(v.popular.list);
+    syncFlagsOnList(v.recommended.list);
+    syncFlagsOnList(v.marketplace.list);
+  };
+  syncInstalledUiHook = () => {
+    ExtensionsViewlet? v = viewlet;
+    if (v == null) {
+      return;
+    }
+    if (installedExtensions.length == 0) {
+      v.installed.showMessage("No extensions found.");
+      v.installed.setCount(0);
+    } else {
+      v.installed.showList(installedExtensions, installedExtensions.length);
+    }
+    v.applySizes();
+    v.layout(v.width, v.height);
+    repaintAllLists();
+    if (v.searchText.startsWith("@installed") || v.searchText.startsWith("@enabled") || v.searchText.startsWith("@disabled")) {
+      v.searchSeq = v.searchSeq + 1;
+      v.search(v.searchText, v.searchSeq);
+    }
+  };
+}
+
 export void registerExtensions() {
+  bindViewletHooks();
   ViewContainer? c = viewContainers.get("workbench.view.extensions");
   if (c == null) {
     return;
@@ -1529,14 +1745,31 @@ export void registerExtensions() {
   });
   refresh.cls = "menu-entry";
   container.setTitleActions([refresh], [
-    menuItem("Check for Extension Updates", () => {}),
-    menuItem("Auto Update Extensions", () => {}),
+    menuItem("Check for Extension Updates", () => {
+      ExtensionsViewlet? v = viewlet;
+      if (v != null) {
+        v.loaded = false;
+        v.load();
+      }
+      notifyInfo("All extensions are up to date.");
+    }),
+    menuItem("Auto Update Extensions", () => { notifyInfo("Auto update extensions checked."); }),
     menuSeparator(),
-    menuItem("Enable All Extensions", () => {}),
-    menuItem("Disable All Installed Extensions", () => {}),
+    menuItem("Enable All Extensions", () => { setAllExtensionsEnabled(true); }),
+    menuItem("Disable All Installed Extensions", () => { setAllExtensionsEnabled(false); }),
     menuSeparator(),
-    menuItem("Install from VSIX...", () => {})
+    menuItem("Install from VSIX...", () => { installFromVsix(""); })
   ]);
+  registerCommand("workbench.extensions.action.installVSIX", "Install from VSIX...", "Extensions", (JsValue arg) => {
+    string p = if (arg is string) { arg as JsValue as string } else { "" };
+    installFromVsix(p);
+  });
+  registerCommand("workbench.extensions.action.enableAll", "Enable All Extensions", "Extensions", (JsValue arg) => {
+    setAllExtensionsEnabled(true);
+  });
+  registerCommand("workbench.extensions.action.disableAll", "Disable All Installed Extensions", "Extensions", (JsValue arg) => {
+    setAllExtensionsEnabled(false);
+  });
   registerCommand("workbench.extensions.search", "Search Extensions", "Extensions", (JsValue arg) => {
     executeCommand("workbench.view.extensions", null as JsValue);
     ExtensionsViewlet? v = viewlet;

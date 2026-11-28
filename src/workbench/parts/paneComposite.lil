@@ -7,7 +7,7 @@ import { Action, Toolbar, ActionBar } from "vscode-base/src/browser/ui/actionbar
 import { MenuEntry, showContextMenu, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
 import { Emitter } from "vscode-base/src/common/event";
 import { Part } from "../layout";
-import { ViewContainer, ContainerView, ViewPane, containersAt, viewContainers, renderActionViewItems } from "../views";
+import { ViewContainer, ContainerView, ViewPane, ViewLocation, containersAt, viewContainers, renderActionViewItems } from "../views";
 import { setContext, keybindingFor, labelForKey } from "../../platform/commands";
 import { onDidColorThemeChange, ColorTheme } from "../../platform/theme";
 
@@ -15,7 +15,7 @@ extern JsValue globalThis;
 
 export class PaneCompositePart {
   Part part;
-  string location;
+  ViewLocation location;
   HTMLElement title;
   HTMLElement titleLabel;
   HTMLElement h2;
@@ -32,13 +32,13 @@ export class PaneCompositePart {
   Emitter<string> onDidChangeActive = new Emitter();
   int insetWidth = 3;      // floating card margins + borders (measured from VS Code 1.149)
   int insetHeight = 38;    // the same plus the 35px title
-  init(Part part, string location, int insetWidth, int insetHeight) {
+  init(Part part, ViewLocation location, int insetWidth, int insetHeight) {
     this.insetWidth = insetWidth;
     this.insetHeight = insetHeight;
     this.part = part;
     this.location = location;
     HTMLElement root = part.element;
-    bool hasTabs = location != "sidebar";
+    bool hasTabs = location != ViewLocation.Sidebar;
     this.title = div(root, if (hasTabs) { "composite title has-composite-bar" } else { "composite title" });
     if (hasTabs) {
       HTMLElement barContainer = div(this.title, "composite-bar-container");
@@ -52,7 +52,7 @@ export class PaneCompositePart {
     this.h2.setAttribute("draggable", "true");
     HTMLElement ta = div(this.title, "title-actions");
     this.titleActions = new Toolbar(ta, false, "toolbar");
-    if (location == "auxiliarybar") {
+    if (location == ViewLocation.AuxiliaryBar) {
       // the secondary side bar's title toolbar is responsive (paneCompositePart.ts)
       ta.setAttribute("style", "min-width: 0px;");
       this.titleActions.element.classList.add("responsive");
@@ -85,7 +85,7 @@ export class PaneCompositePart {
   // CompositePart.updateStyles + CompositeBarActionViewItem.updateStyles: the side bar title
   // and the tab labels carry their theme colours inline.
   void updateStyles() {
-    if (this.location == "sidebar") {
+    if (this.location == ViewLocation.Sidebar) {
       this.h2.style.color = this.themeColor("--vscode-sideBarTitle-foreground");
     }
     this.updateTabs();
@@ -119,7 +119,7 @@ export class PaneCompositePart {
     int shown = 0;
     for (ViewContainer c of containersAt(this.location)) {
       // A secondary side bar container without views has no tab (an empty Chat container).
-      if (this.location == "auxiliarybar" && c.views.length == 0 && c.renderBody == null) {
+      if (this.location == ViewLocation.AuxiliaryBar && c.views.length == 0 && c.renderBody == null) {
         continue;
       }
       shown = shown + 1;
@@ -197,8 +197,7 @@ export class PaneCompositePart {
     if (existing != null) {
       return existing;
     }
-    string kind = if (this.location == "sidebar") { "viewlet" } else { if (this.location == "panel") { "panel" } else { "auxiliarybar" } };
-    ContainerView v = new ContainerView(c, kind);
+    ContainerView v = new ContainerView(c, this.location);
     v.element.style.display = "none";
     this.content.appendChild(v.element);
     this.views.set(c.id, v);
@@ -246,7 +245,7 @@ export class PaneCompositePart {
         more.title = "Views and More Actions...";
       }
     }
-    if (this.location == "panel") {
+    if (this.location == ViewLocation.Panel) {
       ul.setAttribute("role", if (any) { "toolbar" } else { "presentation" });
       if (any) {
         // the panel title toolbar ends with a separator (trailingSeparator: true)
@@ -280,7 +279,11 @@ export class PaneCompositePart {
     this.part.element.setAttribute("data-active-composite", id);
     this.updateTitle();
     this.updateTabs();
-    string key = if (this.location == "sidebar") { "activeViewlet" } else { if (this.location == "panel") { "activePanel" } else { "activeAuxiliary" } };
+    string key = match (this.location) {
+      ViewLocation.Sidebar => "activeViewlet",
+      ViewLocation.Panel => "activePanel",
+      ViewLocation.AuxiliaryBar => "activeAuxiliary"
+    };
     setContext(key, id);
     this.layout(this.part.width, this.part.height);
     this.onDidChangeActive.fire(id);

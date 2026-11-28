@@ -1,0 +1,500 @@
+/* Port styles for Keyboard Shortcuts Editor, centered layout, zen mode, and custom doc editors */
+
+.keybindings-editor {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  box-sizing: border-box;
+  position: relative;
+  background-color: var(--vscode-editor-background);
+  color: var(--vscode-foreground);
+  overflow: hidden;
+  user-select: none;
+}
+
+.keybindings-editor > .overlay-container {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 40;
+  background-color: rgba(0, 0, 0, 0.35);
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.keybindings-editor > .overlay-container.visible {
+  display: flex;
+}
+
+.keybindings-editor .defineKeybindingWidget {
+  position: relative;
+  width: 420px;
+  min-height: 112px;
+  padding: 14px 16px;
+  box-sizing: border-box;
+  background-color: var(--vscode-editorWidget-background);
+  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-editorWidget-border);
+  border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+.keybindings-editor .defineKeybindingWidget .message {
+  width: 100%;
+  text-align: center;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.keybindings-editor .defineKeybindingWidget .monaco-inputbox {
+  margin-top: 10px;
+  width: 100%;
+  height: 28px;
+  box-sizing: border-box;
+  background-color: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+  border-radius: 2px;
+  display: flex;
+  align-items: center;
+}
+
+.keybindings-editor .defineKeybindingWidget .monaco-inputbox .ibwrapper {
+  width: 100%;
+  height: 100%;
+  display: flex;
+}
+
+.keybindings-editor .defineKeybindingWidget .monaco-inputbox input.input {
+  width: 100%;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--vscode-input-foreground);
+  text-align: center;
+  font-size: 13px;
+  padding: 2px 6px;
+  box-sizing: border-box;
+}
+
+.keybindings-editor .defineKeybindingWidget .output {
+  margin-top: 10px;
+  width: 100%;
+  min-height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.keybindings-editor .defineKeybindingWidget .existing {
+  margin-top: 6px;
+  width: 100%;
+  min-height: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--vscode-textLink-foreground);
+}
+
+.keybindings-editor .defineKeybindingWidget .existing .existingText {
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* Search header */
+
+.keybindings-editor > .keybindings-header {
+  padding: 0 27px 11px 0;
+  flex-shrink: 0;
+}
+
+.keybindings-editor > .keybindings-header > .search-container {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .monaco-inputbox {
+  width: 100%;
+  height: 26px;
+  background-color: var(--vscode-settings-textInputBackground, var(--vscode-input-background));
+  color: var(--vscode-settings-textInputForeground, var(--vscode-input-foreground));
+  border: 1px solid var(--vscode-settings-textInputBorder, var(--vscode-input-border, transparent));
+  border-radius: 2px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .monaco-inputbox.synthetic-focus {
+  border-color: var(--vscode-focusBorder, #007fd4);
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .monaco-inputbox > .ibwrapper {
+  width: 100%;
+  height: 100%;
+  display: flex;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .monaco-inputbox input.input {
+  width: 100%;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  padding: 2px 110px 2px 8px;
+  box-sizing: border-box;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .keybindings-search-actions-container {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  margin-top: 0;
+  display: flex;
+  align-items: center;
+  height: 22px;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .keybindings-search-actions-container .monaco-action-bar .actions-container {
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .keybindings-search-actions-container .action-item {
+  display: flex;
+  align-items: center;
+  margin-right: 2px;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .keybindings-search-actions-container .action-label {
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  cursor: pointer;
+  color: var(--vscode-icon-foreground, var(--vscode-foreground));
+  border: 1px solid transparent;
+  box-sizing: border-box;
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .keybindings-search-actions-container .action-label:hover {
+  background-color: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .keybindings-search-actions-container .action-label.checked {
+  background-color: var(--vscode-inputOption-activeBackground, rgba(0, 127, 212, 0.4));
+  border-color: var(--vscode-inputOption-activeBorder, #007fd4);
+  color: var(--vscode-inputOption-activeForeground, #ffffff);
+}
+
+.keybindings-editor > .keybindings-header > .search-container > .keybindings-search-actions-container .action-label.disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* Table body */
+
+.keybindings-editor > .keybindings-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-right: 27px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.keybindings-editor > .keybindings-body > .keybindings-table-container {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.keybindings-editor .monaco-table {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.keybindings-editor .monaco-table-header {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  line-height: 28px;
+  flex-shrink: 0;
+  background-color: var(--vscode-keybindingTable-headerBackground, rgba(128, 128, 128, 0.08));
+  border-bottom: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.2));
+  font-size: 13px;
+}
+
+.keybindings-editor .monaco-table-th,
+.keybindings-editor .monaco-table-td {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  padding-left: 10px;
+  padding-right: 6px;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keybindings-editor .monaco-table-th[data-col-index="0"],
+.keybindings-editor .monaco-table-td[data-col-index="0"] {
+  width: 36px;
+  flex: 0 0 36px;
+  padding-left: 8px;
+  padding-right: 4px;
+  justify-content: center;
+}
+
+.keybindings-editor .monaco-table-th[data-col-index="1"],
+.keybindings-editor .monaco-table-td[data-col-index="1"] {
+  flex: 0 0 34%;
+  min-width: 140px;
+}
+
+.keybindings-editor .monaco-table-th[data-col-index="2"],
+.keybindings-editor .monaco-table-td[data-col-index="2"] {
+  flex: 0 0 22%;
+  min-width: 100px;
+}
+
+.keybindings-editor .monaco-table-th[data-col-index="3"],
+.keybindings-editor .monaco-table-td[data-col-index="3"] {
+  flex: 1 1 30%;
+  min-width: 100px;
+}
+
+.keybindings-editor .monaco-table-th[data-col-index="4"],
+.keybindings-editor .monaco-table-td[data-col-index="4"] {
+  flex: 0 0 110px;
+}
+
+.keybindings-editor .monaco-list {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  outline: none;
+  overflow: hidden;
+}
+
+.keybindings-editor .monaco-list .monaco-scrollable-element {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+.keybindings-editor .monaco-list .monaco-list-rows {
+  position: relative;
+  width: 100%;
+}
+
+.keybindings-editor .monaco-list .monaco-list-row {
+  position: absolute;
+  left: 0;
+  width: 100%;
+  height: 24px;
+  line-height: 24px;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.keybindings-editor .monaco-list .monaco-list-row:hover:not(.selected) {
+  background-color: var(--vscode-list-hoverBackground);
+  color: var(--vscode-list-hoverForeground);
+}
+
+.keybindings-editor .monaco-list .monaco-list-row.selected {
+  background-color: var(--vscode-list-inactiveSelectionBackground);
+  color: var(--vscode-list-inactiveSelectionForeground);
+}
+
+.keybindings-editor .monaco-table.focused .monaco-list .monaco-list-row.selected {
+  background-color: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground);
+}
+
+.keybindings-editor .monaco-list .monaco-list-row .command {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  width: 100%;
+}
+
+.keybindings-editor .monaco-list .monaco-list-row .command-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.keybindings-editor .monaco-list .monaco-list-row .command-id-label {
+  opacity: 0.6;
+  font-family: var(--monaco-monospace-font, Menlo, Monaco, monospace);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.keybindings-editor .monaco-keybinding {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  line-height: 11px;
+}
+
+.keybindings-editor .monaco-keybinding > .monaco-keybinding-key {
+  display: inline-block;
+  border-style: solid;
+  border-width: 1px;
+  border-radius: 3px;
+  vertical-align: middle;
+  font-size: 11px;
+  padding: 3px 5px;
+  margin: 0 1px;
+  background-color: var(--vscode-keybindingLabel-background, rgba(128, 128, 128, 0.17));
+  border-color: var(--vscode-keybindingLabel-border, rgba(51, 51, 51, 0.6));
+  border-bottom-color: var(--vscode-keybindingLabel-bottomBorder, rgba(68, 68, 68, 0.6));
+  box-shadow: inset 0 -1px 0 var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+  color: var(--vscode-keybindingLabel-foreground, var(--vscode-foreground));
+}
+
+.keybindings-editor .monaco-keybinding > .monaco-keybinding-key-chord-separator {
+  display: inline-block;
+  width: 6px;
+}
+
+.keybindings-editor .when-input {
+  width: 100%;
+  height: 20px;
+  background-color: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+  font-family: var(--monaco-monospace-font, Menlo, Monaco, monospace);
+  font-size: 12px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.keybindings-editor .row-edit-btn {
+  display: none;
+  cursor: pointer;
+  font-size: 14px;
+  width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+}
+
+.keybindings-editor .monaco-list-row:hover .row-edit-btn,
+.keybindings-editor .monaco-list-row.selected .row-edit-btn {
+  display: flex;
+}
+
+.keybindings-editor .row-edit-btn:hover {
+  background-color: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.keybindings-editor .kb-empty-state {
+  padding: 24px;
+  text-align: center;
+  opacity: 0.7;
+  font-size: 13px;
+}
+
+/* Custom editor tab icon label fix (when .codicon is on .monaco-icon-label) */
+
+.tabs-container .tab .monaco-icon-label.codicon {
+  font-family: inherit;
+  font-size: inherit;
+  display: flex;
+  align-items: center;
+}
+
+.tabs-container .tab .monaco-icon-label.codicon::before {
+  font-family: "codicon";
+  font-size: 16px;
+  margin-right: 6px;
+  flex-shrink: 0;
+}
+
+/* Workbench layout modes toggled by editorCommands.lil */
+
+.part.editor.centered-layout > .content > .grid-view-container {
+  max-width: 960px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.monaco-workbench.zen-mode .part.editor {
+  border-radius: 0 !important;
+}
+
+/* Custom documentation / info views (Release Notes, Process Explorer) */
+
+.vscodelil-doc-editor {
+  height: 100%;
+  width: 100%;
+  overflow-y: auto;
+  padding: 24px 36px;
+  box-sizing: border-box;
+  background-color: var(--vscode-editor-background);
+  color: var(--vscode-editor-foreground);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.vscodelil-doc-editor h1 {
+  font-size: 22px;
+  font-weight: 500;
+  margin: 0 0 12px 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.2));
+}
+
+.vscodelil-doc-editor h2 {
+  font-size: 16px;
+  font-weight: 500;
+  margin: 20px 0 8px 0;
+}
+
+.vscodelil-doc-editor table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+}
+
+.vscodelil-doc-editor th,
+.vscodelil-doc-editor td {
+  text-align: left;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.2));
+}
+
+.vscodelil-doc-editor code {
+  font-family: var(--monaco-monospace-font, Menlo, Monaco, monospace);
+  background: rgba(128, 128, 128, 0.16);
+  padding: 1px 5px;
+  border-radius: 3px;
+}

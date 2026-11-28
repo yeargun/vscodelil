@@ -537,7 +537,18 @@ class OutputView {
         ranges.push(object { startLineNumber: start + 1, startColumn: 1, endLineNumber: n, endColumn: 1 });
       }
     }
-    (ce as JsValue).setHiddenAreas(ranges as JsValue);
+    JsValue ceJs = ce as JsValue;
+    if (ceJs.setHiddenAreas.truthy()) {
+      ceJs.setHiddenAreas(ranges as JsValue);
+    } else if (this.filtering) {
+      string[] visible = [];
+      for (int i = 0; i < n; i++) {
+        if (this.lineShown(c, i)) {
+          visible.push(c.lines[i]);
+        }
+      }
+      ce.setValue(visible.join("\n"));
+    }
     int count = if (this.includes.length > 0 || this.excludes.length > 0) { n - this.hiddenCount(ranges) } else { -1 };
     this.filter.setBadge(if (count >= 0) { `Showing ${count} of ${n}` } else { "" });
   }

@@ -4,13 +4,13 @@
 import { registerCommand, registerHiddenCommand, registerKeybinding, executeCommand } from "../platform/commands";
 import { setSideBarVisible, setPanelVisible, setAuxiliaryBarVisible, setStatusBarVisible, setActivityBarVisible, togglePanelMaximized, isVisible, sidebarPart, panelPart, auxiliarybarPart, statusbarPart, activitybarPart, onDidChangePartVisibility } from "./layout";
 import { sidebar, panel, auxiliarybar } from "./parts/parts";
-import { ViewContainer, containersAt } from "./views";
+import { ViewContainer, ViewLocation, containersAt } from "./views";
 import { updateChecked } from "./parts/activitybar/activitybar";
 import { sendHost, invoke } from "../base/host";
 import { Action } from "vscode-base/src/browser/ui/actionbar";
 
 export void openContainer(string id) {
-  for (ViewContainer c of containersAt("sidebar")) {
+  for (ViewContainer c of containersAt(ViewLocation.Sidebar)) {
     if (c.id == id) {
       setSideBarVisible(true);
       sidebar.open(id);
@@ -18,14 +18,14 @@ export void openContainer(string id) {
       return;
     }
   }
-  for (ViewContainer c of containersAt("panel")) {
+  for (ViewContainer c of containersAt(ViewLocation.Panel)) {
     if (c.id == id) {
       setPanelVisible(true);
       panel.open(id);
       return;
     }
   }
-  for (ViewContainer c of containersAt("auxiliarybar")) {
+  for (ViewContainer c of containersAt(ViewLocation.AuxiliaryBar)) {
     if (c.id == id) {
       setAuxiliaryBarVisible(true);
       auxiliarybar.open(id);
@@ -36,7 +36,7 @@ export void openContainer(string id) {
 
 // Like the view shortcuts: opens the container, or hides it if it is open and focused.
 void toggleContainer(string id) {
-  for (ViewContainer c of containersAt("panel")) {
+  for (ViewContainer c of containersAt(ViewLocation.Panel)) {
     if (c.id == id && isVisible(panelPart) && panel.activeId == id) {
       setPanelVisible(false);
       return;
@@ -50,11 +50,11 @@ void windowCommand(string cmd) {
 }
 
 export void registerCoreActions() {
-  for (ViewContainer c of containersAt("sidebar")) {
+  for (ViewContainer c of containersAt(ViewLocation.Sidebar)) {
     string id = c.id;
     registerCommand(id, "Show " + c.title, "View", (JsValue a) => { openContainer(id); });
   }
-  for (ViewContainer c of containersAt("panel")) {
+  for (ViewContainer c of containersAt(ViewLocation.Panel)) {
     string id = c.id;
     registerCommand(id, "Focus on " + c.title + " View", "View", (JsValue a) => { toggleContainer(id); });
   }
@@ -113,7 +113,7 @@ export void registerCoreActions() {
     new Action("workbench.action.closePanel", "Hide Panel (⌘J)", "panel-close", () => { setPanelVisible(false); })
   ]);
   auxiliarybar.setGlobalActions([
-    new Action("workbench.action.toggleMaximizedAuxiliaryBar", "Maximize Secondary Side Bar", "auxiliarybar-maximize", () => {}),
+    new Action("workbench.action.toggleMaximizedAuxiliaryBar", "Maximize Secondary Side Bar", "auxiliarybar-maximize", () => { executeCommand("workbench.action.toggleMaximizedAuxiliaryBar", null as JsValue); }),
     new Action("workbench.action.closeAuxiliaryBar", "Hide Secondary Side Bar (⌥⌘B)", "auxiliarybar-close", () => { setAuxiliaryBarVisible(false); })
   ]);
   sidebar.setGlobalActions([]);

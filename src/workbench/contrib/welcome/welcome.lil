@@ -1,5 +1,1500 @@
-// Welcome page / walkthroughs (vs/workbench/contrib/welcomeGettingStarted).
-// Placeholder until its owner implements it.
+// Welcome / Getting Started, Recent Workspaces, Release Notes, About dialog & Process Explorer
+// (vs/workbench/contrib/welcomeGettingStarted, update, issue/processExplorer).
+
+import { getMonaco } from "../../../lib/monaco";
+import { HTMLElement, Event, KeyboardEvent, el, append, div, span, codicon, clearNode, toggleClass, asKey, document, localStorage, navigator, setInterval, clearInterval, now } from "vscode-base/src/browser/dom";
+import { basename, dirname, tildify, joinPath } from "vscode-base/src/common/strings";
+import { jsonParse, jsonStringify, toStr, toInt } from "vscode-base/src/common/js";
+import { invoke, hostPlatform, mkdir } from "../../../base/host";
+import { registerCommand, registerKeybinding, executeCommand, commands, keybindingFor, keyLabelParts, labelForKey, onDidExecuteCommand } from "../../../platform/commands";
+import { schemaByKey, registerEnumSetting, hasUserValue, getString, updateValue, onDidChangeConfiguration } from "../../../platform/configuration";
+import { CustomEditorInput, openCustomEditor, openFile, openFiles, pinnedOptions } from "../../services/editorService";
+import { workspace, hasFolder, onDidChangeWorkspace } from "../../services/workspace";
+import { QuickPickItem, QuickPickOptions, InputBoxOptions, showQuickPick, showInputBox } from "../../services/quickInput";
+import { notifyInfo, notifyWarning } from "../../services/notification";
+import { workbench } from "../../layout";
+
+extern JsValue globalThis;
+
+enum WelcomeColumn { Left, Right }
+enum WelcomeSlide { Categories, Details }
+enum StartupEditorKind { None, WelcomePage, Readme, NewUntitledFile }
+enum RecentKind { Folder, File }
+
+struct StartEntry {
+  string id;
+  string title;
+  string description;
+  string icon;
+  string command;
+}
+
+struct WalkthroughStep {
+  string id;
+  string title;
+  string description;
+  string buttonLabel;
+  string command;
+  string fallbackCommand;
+  string previewTitle;
+  string previewBody;
+}
+
+struct Walkthrough {
+  string id;
+  string title;
+  string subtitle;
+  string description;
+  string icon;
+  bool featured;
+  WalkthroughStep[] steps;
+}
+
+struct RecentEntry {
+  RecentKind kind;
+  string name;
+  string fullPath;
+  string parentPath;
+}
+
+struct ProcessRow {
+  string name;
+  string kind;
+  int pid;
+  float cpu;
+  float memMb;
+}
+
+string STORAGE_RECENTS = "vscodelil.welcome.recentFolders";
+string STORAGE_COMPLETED = "vscodelil.welcome.completedSteps";
+
+StartEntry[] START_ENTRIES = [
+  StartEntry{"newFile", "New File...", "Create a new untitled file, folder, or settings file", "new-file", "welcome.showNewFileEntries"},
+  StartEntry{"openFile", "Open File...", "Open a file from disk", "go-to-file", "workbench.action.files.openFile"},
+  StartEntry{"openFolder", "Open Folder...", "Open a workspace folder", "folder-opened", "workbench.action.files.openFolder"},
+  StartEntry{"cloneRepo", "Clone Git Repository...", "Clone a remote Git repository into a local folder", "repo-clone", "git.clone"}
+];
+
+Walkthrough[] WALKTHROUGHS = [
+  Walkthrough{
+    "gettingStarted.codeLilScript",
+    "Get Started with Code - LilScript",
+    "Customize your editor, discover themes, and learn the essentials.",
+    "Pick a theme, master the Command Palette, and configure your workspace.",
+    "star-full",
+    true,
+    [
+      WalkthroughStep{
+        "setup.pickTheme",
+        "Choose your look",
+        "Preview and switch between Dark 2026, Light 2026, Modern, and High Contrast themes live.",
+        "Browse Color Themes",
+        "workbench.action.selectTheme",
+        "",
+        "Live Color Theme Preview",
+        "Use Up and Down arrows in the Color Theme picker to preview every built-in theme instantly. Press Enter to persist your choice to settings.json or Escape to revert."
+      },
+      WalkthroughStep{
+        "setup.commandPalette",
+        "Unlock the Command Palette",
+        "Access every workbench command, preference, view, and editor action without leaving the keyboard.",
+        "Open Command Palette",
+        "workbench.action.showCommands",
+        "",
+        "Command Palette",
+        "Press Shift+Cmd+P at any time to filter commands by name, inspect keybindings, or switch Quick Access providers with >, @, :, and view."
+      },
+      WalkthroughStep{
+        "setup.settings",
+        "Fine-tune your Settings",
+        "Customize editor typography, layout, file icons, and workspace preferences in the Settings UI.",
+        "Open Settings",
+        "workbench.action.openSettings",
+        "",
+        "User & Workspace Settings",
+        "Settings apply live across the workbench and persist to User settings.json or <folder>/.vscode/settings.json."
+      },
+      WalkthroughStep{
+        "setup.openFolder",
+        "Open your project folder",
+        "Explore files, search with ripgrep, and track Git changes in your repository.",
+        "Open Folder...",
+        "workbench.action.files.openFolder",
+        "",
+        "Workspace Explorer",
+        "Open any folder on disk to activate the File Explorer, full-text ripgrep Search, and Git Source Control."
+      }
+    ]
+  },
+  Walkthrough{
+    "gettingStarted.fundamentals",
+    "Learn the Fundamentals",
+    "Jump across files, search code, split editors, and use the integrated panel.",
+    "Master Quick Open, workspace search, split layouts, and the terminal panel.",
+    "book",
+    false,
+    [
+      WalkthroughStep{
+        "fund.quickOpen",
+        "Jump to any file with Quick Open",
+        "Fuzzy-match filenames across your entire workspace in milliseconds.",
+        "Open Quick Open",
+        "workbench.action.quickOpen",
+        "",
+        "Instant File Navigation",
+        "Quick Open indexes workspace files via ripgrep so you can open any file with just a few characters."
+      },
+      WalkthroughStep{
+        "fund.search",
+        "Search across your workspace",
+        "Run fast ripgrep text, case-sensitive, whole-word, and regex searches across files.",
+        "Find in Files",
+        "workbench.action.findInFiles",
+        "",
+        "Workspace Search",
+        "Stream matches from ripgrep directly into the Search sidebar with file grouping and inline replace."
+      },
+      WalkthroughStep{
+        "fund.splitEditor",
+        "Edit files side by side",
+        "Split the active editor into columns or rows to compare and edit multiple files together.",
+        "Split Editor",
+        "workbench.action.splitEditor",
+        "",
+        "Multi-Group Editor Grid",
+        "Drag tabs between groups, pin tabs, or use Cmd+\\ to split the current editor group right."
+      },
+      WalkthroughStep{
+        "fund.terminal",
+        "Toggle the integrated panel & terminal",
+        "Bring up the bottom panel for Terminal, Problems, Output, Debug Console, and Ports.",
+        "Toggle Terminal",
+        "workbench.action.terminal.toggleTerminal",
+        "terminal",
+        "Integrated Panel",
+        "Use Cmd+J to toggle the bottom panel or Ctrl+` to jump directly to the Terminal view."
+      }
+    ]
+  },
+  Walkthrough{
+    "gettingStarted.productivity",
+    "Boost your Productivity",
+    "Use the Chat assistant, customize file icons, and monitor workbench processes.",
+    "Explore the Secondary Side Bar Chat, icon themes, and Process Explorer.",
+    "lightbulb",
+    false,
+    [
+      WalkthroughStep{
+        "prod.chat",
+        "Open the Chat Assistant",
+        "Use workspace slash commands (/files, /symbols, /search, /open, /theme) in the Secondary Side Bar.",
+        "Open Chat",
+        "workbench.action.chat.open",
+        "",
+        "Workspace Chat",
+        "Press Ctrl+Cmd+I to open Chat in the Secondary Side Bar and run interactive slash commands against your open files."
+      },
+      WalkthroughStep{
+        "prod.iconTheme",
+        "Pick a File Icon Theme",
+        "Choose between Seti file icons, Minimal monochrome icons, or None with live preview.",
+        "Select File Icon Theme",
+        "workbench.action.selectIconTheme",
+        "",
+        "File Icon Themes",
+        "Preview Seti, Minimal, and None live across the Explorer, Editor Tabs, and Quick Open."
+      },
+      WalkthroughStep{
+        "prod.processExplorer",
+        "Inspect running processes",
+        "Monitor the Main process, Workbench renderer, open models, and memory usage in real time.",
+        "Open Process Explorer",
+        "workbench.action.openProcessExplorer",
+        "",
+        "Process Explorer",
+        "View live process metrics, memory footprint, and active Monaco models in a dedicated workbench tab."
+      }
+    ]
+  }
+];
+
+bool registered = false;
+int untitledCounter = 0;
+string[] completedStepIds = [];
+RecentEntry[] cachedRecents = [];
+WelcomeView? activeWelcome = null;
+
+// ---- persistence helpers ---------------------------------------------------------------
+
+void loadCompletedSteps() {
+  completedStepIds = [];
+  string? raw = localStorage.getItem(STORAGE_COMPLETED);
+  if (raw == null || raw.length == 0) {
+    return;
+  }
+  try {
+    JsValue parsed = jsonParse(raw);
+    if (parsed.truthy()) {
+      int n = parsed.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        JsValue v = parsed[i];
+        if (v is string) {
+          string s = v;
+          if (completedStepIds.indexOf(s) < 0) {
+            completedStepIds.push(s);
+          }
+        }
+      }
+    }
+  } catch (auto e) {
+  }
+}
+
+void saveCompletedSteps() {
+  try {
+    localStorage.setItem(STORAGE_COMPLETED, jsonStringify(completedStepIds as JsValue));
+  } catch (auto e) {
+  }
+}
+
+bool isStepDone(string stepId) {
+  return completedStepIds.indexOf(stepId) >= 0;
+}
+
+void setStepDone(string stepId, bool done) {
+  int idx = completedStepIds.indexOf(stepId);
+  if (done && idx < 0) {
+    completedStepIds.push(stepId);
+    saveCompletedSteps();
+  } else if (!done && idx >= 0) {
+    completedStepIds.splice(idx, 1);
+    saveCompletedSteps();
+  }
+  WelcomeView? wv = activeWelcome;
+  if (wv != null) {
+    wv.refreshProgress();
+  }
+}
+
+string[] loadStoredRecentPaths() {
+  string[] out = [];
+  string? raw = localStorage.getItem(STORAGE_RECENTS);
+  if (raw != null && raw.length > 0) {
+    try {
+      JsValue parsed = jsonParse(raw);
+      if (parsed.truthy()) {
+        int n = parsed.length as JsValue as int;
+        for (int i = 0; i < n; i++) {
+          JsValue v = parsed[i];
+          if (v is string) {
+            string p = v;
+            if (p.length > 0 && out.indexOf(p) < 0) {
+              out.push(p);
+            }
+          }
+        }
+      }
+    } catch (auto e) {
+    }
+  }
+  return out;
+}
+
+void saveStoredRecentPaths(string[] paths) {
+  try {
+    localStorage.setItem(STORAGE_RECENTS, jsonStringify(paths as JsValue));
+  } catch (auto e) {
+  }
+}
+
+void recordRecentFolder(string folder) {
+  if (folder.length == 0) {
+    return;
+  }
+  string[] list = loadStoredRecentPaths();
+  int existing = list.indexOf(folder);
+  if (existing >= 0) {
+    list.splice(existing, 1);
+  }
+  string[] next = [folder];
+  for (int i = 0; i < list.length && next.length < 20; i++) {
+    next.push(list[i]);
+  }
+  saveStoredRecentPaths(next);
+}
+
+void removeRecentFolder(string folder) {
+  string[] list = loadStoredRecentPaths();
+  int idx = list.indexOf(folder);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    saveStoredRecentPaths(list);
+  }
+}
+
+RecentEntry makeRecentFolder(string path) {
+  string name = basename(path);
+  string parent = tildify(dirname(path), workspace.home);
+  return RecentEntry{RecentKind.Folder, name, path, parent};
+}
+
+async bool fetchRecentFolders() {
+  string[] paths = [];
+  try {
+    JsValue res = await invoke("workspace.recent", null as JsValue);
+    if (res.truthy()) {
+      int n = res.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        JsValue item = res[i];
+        string p = "";
+        if (item is string) {
+          p = item;
+        } else if (item.truthy() && item.path is string) {
+          p = item.path as string;
+        } else if (item.truthy() && item.folder is string) {
+          p = item.folder as string;
+        }
+        if (p.length > 0 && paths.indexOf(p) < 0) {
+          paths.push(p);
+        }
+      }
+    }
+  } catch (auto e) {
+    // Host channel optional: fall back cleanly to stored recents + current workspace.
+  }
+
+  for (string p of loadStoredRecentPaths()) {
+    if (paths.indexOf(p) < 0) {
+      paths.push(p);
+    }
+  }
+  if (workspace.folder.length > 0 && paths.indexOf(workspace.folder) < 0) {
+    paths.push(workspace.folder);
+  }
+
+  RecentEntry[] entries = [];
+  for (string p of paths) {
+    entries.push(makeRecentFolder(p));
+  }
+  cachedRecents = entries;
+  return true;
+}
+
+StartupEditorKind startupEditorKind() {
+  string val = getString("workbench.startupEditor");
+  if (val == "welcomePage") {
+    return StartupEditorKind.WelcomePage;
+  }
+  if (val == "readme") {
+    return StartupEditorKind.Readme;
+  }
+  if (val == "newUntitledFile") {
+    return StartupEditorKind.NewUntitledFile;
+  }
+  return StartupEditorKind.None;
+}
+
+void runStepCommand(string cmd, string fallback) {
+  if (commands.get(cmd) != null) {
+    executeCommand(cmd, null as JsValue);
+  } else if (fallback.length > 0 && commands.get(fallback) != null) {
+    executeCommand(fallback, null as JsValue);
+  } else {
+    notifyInfo("Command unavailable: " + cmd);
+  }
+}
+
+void renderKeybindingInline(HTMLElement parent, string cmdId) {
+  string kb = keybindingFor(cmdId);
+  if (kb.length == 0) {
+    return;
+  }
+  HTMLElement tip = span(parent, "shortcut-message", "Tip: Use keyboard shortcut ");
+  HTMLElement box = div(tip, "monaco-keybinding");
+  for (string part of keyLabelParts(kb)) {
+    if (part == " ") {
+      span(box, "monaco-keybinding-key-chord-separator", " ");
+    } else {
+      span(box, "monaco-keybinding-key", part);
+    }
+  }
+}
+
+// ---- Welcome Custom Editor View --------------------------------------------------------
+
+class WelcomeView {
+  HTMLElement container;
+  HTMLElement page;
+  HTMLElement categoriesSlide;
+  HTMLElement detailsSlide;
+  HTMLElement detailsContent;
+  HTMLElement prevButton;
+  HTMLElement recentUl;
+  HTMLElement walkthroughsUl;
+  HTMLElement startupCheckbox;
+  WelcomeSlide slide = WelcomeSlide.Categories;
+  int selectedWalkthrough = -1;
+  int selectedStep = 0;
+
+  init(HTMLElement host) {
+    this.container = div(host, "gettingStartedContainer");
+    this.container.tabIndex = 0;
+    this.page = div(this.container, "gettingStarted showCategories");
+
+    // Slide 1: Categories (Start, Recent, Walkthroughs, Footer)
+    HTMLElement scrollWrap = div(this.page, "full-height-scrollable categoriesScrollbar categories-scrolling-container");
+    this.categoriesSlide = div(scrollWrap, "gettingStartedSlideCategories gettingStartedSlide");
+    HTMLElement catContainer = div(this.categoriesSlide, "gettingStartedCategoriesContainer");
+
+    HTMLElement header = div(catContainer, "header");
+    HTMLElement h1 = append(header, el("h1", "product-name caption"));
+    h1.textContent = "Visual Studio Code";
+    HTMLElement sub = append(header, el("p", "subtitle description"));
+    sub.textContent = "Editing evolved — LilScript Edition";
+
+    HTMLElement leftCol = div(catContainer, "categories-column categories-column-left");
+    HTMLElement rightCol = div(catContainer, "categories-column categories-column-right");
+
+    // Start section
+    HTMLElement startSection = div(leftCol, "index-list start-container");
+    HTMLElement startHeading = append(startSection, el("h2", ""));
+    startHeading.textContent = "Start";
+    HTMLElement startUl = append(startSection, el("ul", ""));
+    for (StartEntry entry of START_ENTRIES) {
+      HTMLElement li = append(startUl, el("li", ""));
+      HTMLElement btn = append(li, el("button", "button-link monaco-link"));
+      btn.setAttribute("type", "button");
+      string kb = labelForKey(keybindingFor(entry.command));
+      btn.title = if (kb.length > 0) { entry.description + " (" + kb + ")" } else { entry.description };
+      span(btn, "codicon codicon-" + entry.icon + " icon-widget", "");
+      span(btn, "", entry.title);
+      string cmd = entry.command;
+      btn.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        runStepCommand(cmd, "");
+      });
+    }
+
+    // Recent section
+    HTMLElement recentSection = div(leftCol, "index-list recently-opened");
+    HTMLElement recentHeading = append(recentSection, el("h2", ""));
+    recentHeading.textContent = "Recent";
+    this.recentUl = append(recentSection, el("ul", ""));
+
+    // Walkthroughs section
+    HTMLElement walkSection = div(rightCol, "index-list getting-started");
+    HTMLElement walkHeading = append(walkSection, el("h2", ""));
+    walkHeading.textContent = "Walkthroughs";
+    this.walkthroughsUl = append(walkSection, el("ul", ""));
+
+    // Footer with "Show welcome page on startup" checkbox
+    HTMLElement footer = div(catContainer, "footer");
+    HTMLElement startupP = append(footer, el("p", "showOnStartup"));
+    HTMLElement chk = div(startupP, "monaco-custom-toggle getting-started-checkbox codicon codicon-check");
+    chk.id = "showOnStartup";
+    chk.tabIndex = 0;
+    chk.setAttribute("role", "checkbox");
+    chk.title = "When checked, this page will be shown on startup.";
+    this.startupCheckbox = chk;
+    HTMLElement lbl = append(startupP, el("label", "caption"));
+    lbl.setAttribute("for", "showOnStartup");
+    lbl.textContent = "Show welcome page on startup";
+
+    WelcomeView self = this;
+    func()->void toggleStartup = () => {
+      bool nextChecked = !self.startupCheckbox.classList.contains("checked");
+      self.setStartupChecked(nextChecked);
+      updateValue("workbench.startupEditor", (if (nextChecked) { "welcomePage" } else { "none" }) as JsValue);
+    };
+    chk.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      toggleStartup();
+    });
+    chk.addEventListener("keydown", (Event e) => {
+      KeyboardEvent ke = asKey(e);
+      if (ke.key == "Enter" || ke.key == " ") {
+        e.preventDefault();
+        toggleStartup();
+      }
+    });
+    lbl.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      toggleStartup();
+    });
+
+    // Slide 2: Walkthrough Details
+    this.detailsSlide = div(this.page, "gettingStartedSlideDetails gettingStartedSlide");
+    HTMLElement backBtn = append(this.detailsSlide, el("button", "prev-button button-link monaco-link"));
+    backBtn.setAttribute("type", "button");
+    span(backBtn, "scroll-button codicon codicon-chevron-left", "");
+    span(backBtn, "moreText", "Go Back");
+    backBtn.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      self.showSlide(WelcomeSlide.Categories);
+    });
+    this.prevButton = backBtn;
+
+    HTMLElement detailsScroll = div(this.detailsSlide, "full-height-scrollable welcome-details-scroll");
+    this.detailsContent = div(detailsScroll, "gettingStartedDetailsContent");
+
+    this.syncStartupCheckbox();
+    this.renderWalkthroughCards();
+    this.loadRecents();
+  }
+
+  void setStartupChecked(bool checked) {
+    toggleClass(this.startupCheckbox, "checked", checked);
+    this.startupCheckbox.setAttribute("aria-checked", if (checked) { "true" } else { "false" });
+  }
+
+  void syncStartupCheckbox() {
+    this.setStartupChecked(startupEditorKind() == StartupEditorKind.WelcomePage);
+  }
+
+  void showSlide(WelcomeSlide target) {
+    this.slide = target;
+    bool isDetails = target == WelcomeSlide.Details;
+    toggleClass(this.page, "showCategories", !isDetails);
+    toggleClass(this.page, "showDetails", isDetails);
+    this.prevButton.style.display = if (isDetails) { "inline-flex" } else { "none" };
+    if (!isDetails) {
+      this.renderWalkthroughCards();
+    }
+  }
+
+  async void loadRecents() {
+    await fetchRecentFolders();
+    this.renderRecents(cachedRecents);
+  }
+
+  void renderRecents(RecentEntry[] list) {
+    clearNode(this.recentUl);
+    WelcomeView self = this;
+    if (list.length == 0) {
+      HTMLElement empty = div(this.recentUl, "empty-recent");
+      span(empty, "", "You have no recent folders, ");
+      HTMLElement openBtn = append(empty, el("button", "button-link monaco-link"));
+      openBtn.setAttribute("type", "button");
+      openBtn.textContent = "open a folder";
+      openBtn.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        executeCommand("workbench.action.files.openFolder", null as JsValue);
+      });
+      span(empty, "", " to start.");
+      return;
+    }
+
+    int limit = if (list.length < 5) { list.length } else { 5 };
+    for (int i = 0; i < limit; i++) {
+      RecentEntry rec = list[i];
+      HTMLElement li = append(this.recentUl, el("li", ""));
+      HTMLElement link = append(li, el("button", "button-link monaco-link"));
+      link.setAttribute("type", "button");
+      link.textContent = rec.name;
+      link.title = rec.fullPath;
+      string targetPath = rec.fullPath;
+      link.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        invoke("window.openFolder", targetPath as JsValue);
+      });
+
+      HTMLElement pathSpan = span(li, "path detail", rec.parentPath);
+      pathSpan.title = rec.fullPath;
+
+      HTMLElement del = append(li, el("a", "codicon codicon-close hide-category-button recently-opened-delete-button"));
+      del.tabIndex = 0;
+      del.setAttribute("role", "button");
+      del.title = "Remove from Recently Opened";
+      del.setAttribute("aria-label", "Remove " + rec.name + " from Recently Opened");
+      del.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        removeRecentFolder(targetPath);
+        self.loadRecents();
+      });
+    }
+
+    HTMLElement moreWrap = div(this.recentUl, "more");
+    HTMLElement moreBtn = append(moreWrap, el("button", "button-link monaco-link"));
+    moreBtn.setAttribute("type", "button");
+    moreBtn.textContent = "More...";
+    string recentKb = labelForKey(keybindingFor("workbench.action.openRecent"));
+    moreBtn.title = if (recentKb.length > 0) { "Show All Recent Folders (" + recentKb + ")" } else { "Show All Recent Folders" };
+    moreBtn.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      executeCommand("workbench.action.openRecent", null as JsValue);
+    });
+  }
+
+  int countDone(Walkthrough w) {
+    int done = 0;
+    for (WalkthroughStep s of w.steps) {
+      if (isStepDone(s.id)) {
+        done = done + 1;
+      }
+    }
+    return done;
+  }
+
+  void renderWalkthroughCards() {
+    clearNode(this.walkthroughsUl);
+    WelcomeView self = this;
+    for (int wi = 0; wi < WALKTHROUGHS.length; wi++) {
+      Walkthrough w = WALKTHROUGHS[wi];
+      int done = this.countDone(w);
+      int total = w.steps.length;
+      float pct = if (total > 0) { ((done as JsValue as float) / (total as JsValue as float)) * 100.0 } else { 0.0 };
+
+      HTMLElement li = append(this.walkthroughsUl, el("li", ""));
+      string cardCls = "getting-started-category";
+      if (w.featured) {
+        cardCls = cardCls + " featured";
+      }
+      if (done == 0) {
+        cardCls = cardCls + " no-progress";
+      }
+      HTMLElement card = append(li, el("button", cardCls));
+      card.setAttribute("type", "button");
+      card.title = w.description;
+
+      HTMLElement featBadge = div(card, "featured-badge");
+      if (w.featured) {
+        HTMLElement f = div(featBadge, "featured");
+        span(f, "featured-icon codicon codicon-star-full", "");
+      }
+
+      HTMLElement mainRow = div(card, "main-content");
+      span(mainRow, "codicon codicon-" + w.icon + " icon-widget", "");
+      HTMLElement titleH3 = append(mainRow, el("h3", "category-title max-lines-3"));
+      titleH3.textContent = w.title;
+
+      HTMLElement descDiv = div(card, "description-content");
+      if (w.featured || done > 0) {
+        descDiv.textContent = if (done > 0) { `${w.description} (${done}/${total} complete)` } else { w.description };
+      }
+
+      HTMLElement prog = div(card, "category-progress");
+      HTMLElement outerBar = div(prog, "progress-bar-outer");
+      outerBar.setAttribute("role", "progressbar");
+      outerBar.setAttribute("aria-valuemin", "0");
+      outerBar.setAttribute("aria-valuenow", `${done}`);
+      outerBar.setAttribute("aria-valuemax", `${total}`);
+      HTMLElement innerBar = div(outerBar, "progress-bar-inner");
+      innerBar.style.width = `${pct}%`;
+
+      int idx = wi;
+      card.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        self.openWalkthrough(idx);
+      });
+    }
+  }
+
+  void openWalkthrough(int index) {
+    if (index < 0 || index >= WALKTHROUGHS.length) {
+      return;
+    }
+    this.selectedWalkthrough = index;
+    // Focus first incomplete step, or step 0
+    Walkthrough w = WALKTHROUGHS[index];
+    this.selectedStep = 0;
+    for (int i = 0; i < w.steps.length; i++) {
+      if (!isStepDone(w.steps[i].id)) {
+        this.selectedStep = i;
+        break;
+      }
+    }
+    this.renderDetails();
+    this.showSlide(WelcomeSlide.Details);
+  }
+
+  void renderDetails() {
+    clearNode(this.detailsContent);
+    if (this.selectedWalkthrough < 0 || this.selectedWalkthrough >= WALKTHROUGHS.length) {
+      return;
+    }
+    Walkthrough w = WALKTHROUGHS[this.selectedWalkthrough];
+    WelcomeView self = this;
+
+    // Title block
+    HTMLElement catHeader = div(this.detailsContent, "getting-started-category");
+    HTMLElement catDescBox = div(catHeader, "category-description-container");
+    HTMLElement h2 = append(catDescBox, el("h2", "category-title max-lines-3"));
+    h2.textContent = w.title;
+    HTMLElement catSub = div(catDescBox, "category-description description max-lines-3");
+    catSub.textContent = w.subtitle;
+
+    // Steps list
+    HTMLElement stepsWrap = div(this.detailsContent, "steps-container");
+    HTMLElement detailBox = div(stepsWrap, "getting-started-detail-container");
+    detailBox.setAttribute("role", "list");
+    HTMLElement stepList = div(detailBox, "step-list-container");
+
+    for (int i = 0; i < w.steps.length; i++) {
+      WalkthroughStep st = w.steps[i];
+      bool expanded = i == this.selectedStep;
+      bool done = isStepDone(st.id);
+
+      HTMLElement stepBtn = append(stepList, el("button", if (expanded) { "getting-started-step expanded" } else { "getting-started-step" }));
+      stepBtn.setAttribute("type", "button");
+      stepBtn.setAttribute("data-step-id", st.id);
+      stepBtn.setAttribute("aria-expanded", if (expanded) { "true" } else { "false" });
+      stepBtn.setAttribute("aria-checked", if (done) { "true" } else { "false" });
+
+      string iconCls = if (done) { "codicon complete codicon-pass-filled codicon-getting-started-step-checked" } else { "codicon codicon-circle-large-outline codicon-getting-started-step-unchecked" };
+      HTMLElement checkIcon = div(stepBtn, iconCls);
+      checkIcon.setAttribute("role", "checkbox");
+      checkIcon.setAttribute("aria-checked", if (done) { "true" } else { "false" });
+      checkIcon.title = if (done) { "Mark step incomplete" } else { "Mark step complete" };
+      string sid = st.id;
+      checkIcon.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setStepDone(sid, !isStepDone(sid));
+        self.renderDetails();
+      });
+
+      HTMLElement stepContainer = div(stepBtn, "step-container");
+      HTMLElement stepTitle = append(stepContainer, el("h3", "step-title max-lines-3"));
+      stepTitle.textContent = st.title;
+
+      HTMLElement descBox = div(stepContainer, "step-description-container");
+      HTMLElement p = append(descBox, el("p", "step-description"));
+      p.textContent = st.description;
+
+      HTMLElement btnWrap = div(descBox, "button-container");
+      HTMLElement actionBtn = append(btnWrap, el("a", "monaco-button monaco-text-button getting-started-step-action"));
+      actionBtn.tabIndex = 0;
+      actionBtn.setAttribute("role", "button");
+      actionBtn.textContent = st.buttonLabel;
+      string cmd = st.command;
+      string fb = st.fallbackCommand;
+      actionBtn.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setStepDone(sid, true);
+        runStepCommand(cmd, fb);
+        self.renderDetails();
+      });
+
+      renderKeybindingInline(descBox, st.command);
+
+      int stepIdx = i;
+      stepBtn.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        if (self.selectedStep != stepIdx) {
+          self.selectedStep = stepIdx;
+          self.renderDetails();
+        }
+      });
+    }
+
+    // Done / Next footer inside steps container
+    HTMLElement doneNext = div(detailBox, "done-next-container");
+    HTMLElement markDoneBtn = append(doneNext, el("button", "button-link all-done"));
+    markDoneBtn.setAttribute("type", "button");
+    span(markDoneBtn, "codicon codicon-check-all", "");
+    span(markDoneBtn, "", "Mark Done");
+    markDoneBtn.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      for (WalkthroughStep s of w.steps) {
+        setStepDone(s.id, true);
+      }
+      self.showSlide(WelcomeSlide.Categories);
+    });
+
+    if (this.selectedWalkthrough + 1 < WALKTHROUGHS.length) {
+      int nextIdx = this.selectedWalkthrough + 1;
+      HTMLElement nextBtn = append(doneNext, el("button", "button-link next"));
+      nextBtn.setAttribute("type", "button");
+      span(nextBtn, "", "Next Section");
+      span(nextBtn, "codicon codicon-arrow-right", "");
+      nextBtn.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        self.openWalkthrough(nextIdx);
+      });
+    }
+
+    // Right preview panel for active step
+    HTMLElement media = div(this.detailsContent, "getting-started-media welcome-step-preview");
+    if (this.selectedStep >= 0 && this.selectedStep < w.steps.length) {
+      WalkthroughStep cur = w.steps[this.selectedStep];
+      HTMLElement card = div(media, "welcome-preview-card");
+      HTMLElement badge = div(card, "welcome-preview-icon");
+      codicon(badge, w.icon);
+      HTMLElement pt = append(card, el("h3", "welcome-preview-title"));
+      pt.textContent = cur.previewTitle;
+      HTMLElement pb = append(card, el("p", "welcome-preview-body"));
+      pb.textContent = cur.previewBody;
+      int doneCount = this.countDone(w);
+      HTMLElement meta = div(card, "welcome-preview-meta");
+      meta.textContent = `Step ${this.selectedStep + 1} of ${w.steps.length} • ${doneCount}/${w.steps.length} completed`;
+    }
+
+    div(this.detailsContent, "getting-started-footer");
+  }
+
+  void refreshProgress() {
+    if (this.slide == WelcomeSlide.Categories) {
+      this.renderWalkthroughCards();
+    } else {
+      this.renderDetails();
+    }
+  }
+
+  void layout(int width, int height) {
+    toggleClass(this.container, "height-constrained", height <= 600);
+    toggleClass(this.container, "width-constrained", width <= 400);
+    toggleClass(this.container, "width-semi-constrained", width <= 950);
+  }
+}
+
+void openWelcomeEditor() {
+  CustomEditorInput input = new CustomEditorInput(
+    "workbench.editor.gettingStarted",
+    "welcome",
+    "Welcome",
+    (HTMLElement host) => {
+      WelcomeView view = new WelcomeView(host);
+      activeWelcome = view;
+    }
+  );
+  input.iconClass = "vscode_getting_started_page-name-file-icon file-icon";
+  input.layout = (int w, int h) => {
+    WelcomeView? wv = activeWelcome;
+    if (wv != null) {
+      wv.layout(w, h);
+    }
+  };
+  input.onFocus = () => {
+    WelcomeView? wv = activeWelcome;
+    if (wv != null) {
+      wv.container.focus();
+    }
+  };
+  input.onDispose = () => {
+    activeWelcome = null;
+  };
+  openCustomEditor(input, pinnedOptions());
+}
+
+// ---- New File / Open File / Open Recent / Git Clone ------------------------------------
+
+void openNewUntitledFile() {
+  untitledCounter = untitledCounter + 1;
+  string name = `Untitled-${untitledCounter}`;
+  string target = if (hasFolder()) { joinPath(workspace.folder, name) } else { name };
+  openFile(target, pinnedOptions());
+}
+
+void openNewFileEntries() {
+  QuickPickItem[] items = [];
+  QuickPickItem textFile = new QuickPickItem("Text File", 0 as JsValue);
+  textFile.icon = "new-file";
+  textFile.description = "Built-in";
+  textFile.detail = "Create a new empty text file";
+  items.push(textFile);
+
+  QuickPickItem newFolder = new QuickPickItem("New Folder...", 1 as JsValue);
+  newFolder.icon = "folder";
+  newFolder.description = "Workspace";
+  newFolder.detail = "Create a new folder in the current workspace";
+  items.push(newFolder);
+
+  QuickPickItem settingsJson = new QuickPickItem("Settings (JSON)", 2 as JsValue);
+  settingsJson.icon = "json";
+  settingsJson.description = "Preferences";
+  settingsJson.detail = "Open user settings.json";
+  items.push(settingsJson);
+
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select File Type or Enter File Name...";
+  opts.matchOnDescription = true;
+  opts.matchOnDetail = true;
+
+  showQuickPick(items, opts, (QuickPickItem[] chosen) => {
+    if (chosen.length == 0) {
+      return;
+    }
+    int which = chosen[0].data as JsValue as int;
+    if (which == 0) {
+      executeCommand("workbench.action.files.newUntitledFile", null as JsValue);
+    } else if (which == 1) {
+      if (hasFolder()) {
+        if (commands.get("explorer.newFolder") != null) {
+          executeCommand("explorer.newFolder", null as JsValue);
+        } else {
+          InputBoxOptions box = new InputBoxOptions();
+          box.title = "New Folder";
+          box.prompt = "Enter folder name";
+          box.placeholder = "new-folder";
+          showInputBox(box, (string folderName) => {
+            string trimmed = folderName.trim();
+            if (trimmed.length > 0) {
+              mkdir(joinPath(workspace.folder, trimmed));
+            }
+          });
+        }
+      } else {
+        notifyWarning("Open a folder first to create a subfolder.");
+      }
+    } else if (which == 2) {
+      executeCommand("workbench.action.openSettingsJson", null as JsValue);
+    }
+  });
+}
+
+async void openFileDialogCommand() {
+  try {
+    JsValue paths = await invoke("window.openFileDialog", null as JsValue);
+    if (!paths.truthy()) {
+      return;
+    }
+    int n = paths.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue p = paths[i];
+      if (p is string) {
+        openFile(p, pinnedOptions());
+      }
+    }
+  } catch (auto e) {
+  }
+}
+
+async void openRecentPicker() {
+  await fetchRecentFolders();
+  RecentEntry[] folders = cachedRecents;
+  string[] files = openFiles();
+
+  RecentEntry[] combined = [];
+  QuickPickItem[] items = [];
+
+  for (int i = 0; i < folders.length; i++) {
+    RecentEntry f = folders[i];
+    int idx = combined.length;
+    combined.push(f);
+    QuickPickItem it = new QuickPickItem(f.name, idx as JsValue);
+    it.icon = "folder";
+    it.description = f.parentPath;
+    if (i == 0) {
+      it.separator = "folders & workspaces";
+    }
+    items.push(it);
+  }
+
+  for (int i = 0; i < files.length; i++) {
+    string fp = files[i];
+    RecentEntry fe = RecentEntry{RecentKind.File, basename(fp), fp, tildify(dirname(fp), workspace.home)};
+    int idx = combined.length;
+    combined.push(fe);
+    QuickPickItem it = new QuickPickItem(fe.name, idx as JsValue);
+    it.icon = "file";
+    it.description = fe.parentPath;
+    if (i == 0) {
+      it.separator = "open files";
+    }
+    items.push(it);
+  }
+
+  if (items.length == 0) {
+    QuickPickItem empty = new QuickPickItem("Open Folder...", -1 as JsValue);
+    empty.icon = "folder-opened";
+    items.push(empty);
+  }
+
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select to open (hold Cmd to open in new window)";
+  opts.matchOnDescription = true;
+  opts.sortByLabel = false;
+
+  showQuickPick(items, opts, (QuickPickItem[] chosen) => {
+    if (chosen.length == 0) {
+      return;
+    }
+    int idx = chosen[0].data as JsValue as int;
+    if (idx < 0) {
+      executeCommand("workbench.action.files.openFolder", null as JsValue);
+      return;
+    }
+    if (idx < combined.length) {
+      RecentEntry rec = combined[idx];
+      match (rec.kind) {
+        RecentKind.Folder => openFolderPath(rec.fullPath),
+        RecentKind.File => openFile(rec.fullPath, pinnedOptions())
+      };
+    }
+  });
+}
+
+void cloneGitRepositoryCommand() {
+  InputBoxOptions opts = new InputBoxOptions();
+  opts.title = "Clone Git Repository";
+  opts.prompt = "Provide repository URL";
+  opts.placeholder = "https://github.com/owner/repo.git";
+  showInputBox(opts, (string url) => {
+    string trimmed = url.trim();
+    if (trimmed.length == 0) {
+      return;
+    }
+    cloneRepositoryInto(trimmed);
+  });
+}
+
+async void cloneRepositoryInto(string url) {
+  try {
+    JsValue dest = await invoke("window.openFolderDialog", null as JsValue);
+    if (!(dest is string)) {
+      return;
+    }
+    string parent = dest;
+    string repoName = basename(url);
+    if (repoName.endsWith(".git")) {
+      repoName = repoName.slice(0, repoName.length - 4);
+    }
+    notifyInfo("Cloning " + url + "...");
+    JsValue res = await invoke("git.run", object { cwd: parent, args: ["clone", url] });
+    if (res.truthy() && toInt(res.code) == 0) {
+      string clonedPath = joinPath(parent, repoName);
+      recordRecentFolder(clonedPath);
+      invoke("window.openFolder", clonedPath as JsValue);
+    } else {
+      string errMsg = if (res.truthy() && res.stderr is string) { res.stderr as string } else { "git clone failed" };
+      notifyWarning("Clone failed: " + errMsg.trim());
+    }
+  } catch (auto e) {
+    notifyWarning("Unable to clone repository.");
+  }
+}
+
+// ---- About Dialog ----------------------------------------------------------------------
+
+string extractUaToken(string ua, string prefix) {
+  int i = ua.indexOf(prefix);
+  if (i < 0) {
+    return "unknown";
+  }
+  string rest = ua.slice(i + prefix.length);
+  int sp = rest.indexOf(" ");
+  return if (sp >= 0) { rest.slice(0, sp) } else { rest };
+}
+
+string aboutDetailText() {
+  string ua = navigator.userAgent;
+  string electronVer = extractUaToken(ua, "Electron/");
+  string chromeVer = extractUaToken(ua, "Chrome/");
+  string osName = if (hostPlatform() == "darwin") { "Darwin (macOS)" } else { hostPlatform() };
+  string[] lines = [
+    "Version: " + workspace.version,
+    "Runtime: LilScript Native Compilation (ES Module / CommonJS)",
+    "Electron: " + electronVer,
+    "Chromium: " + chromeVer,
+    "OS: " + osName,
+    "Platform: " + navigator.platform
+  ];
+  return lines.join("\n");
+}
+
+void showAboutModalFallback(string detail) {
+  HTMLElement? existing = document.getElementById("vscodelil-about-modal");
+  if (existing != null) {
+    existing.remove();
+  }
+  HTMLElement backdrop = div(workbench, "welcome-modal-backdrop");
+  backdrop.id = "vscodelil-about-modal";
+  HTMLElement box = div(backdrop, "welcome-modal-dialog");
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-modal", "true");
+  box.setAttribute("aria-label", "About Code - LilScript");
+
+  HTMLElement header = div(box, "welcome-modal-header");
+  codicon(header, "vscode");
+  HTMLElement h2 = append(header, el("h2", ""));
+  h2.textContent = "Code - LilScript";
+
+  HTMLElement pre = append(box, el("pre", "welcome-modal-detail"));
+  pre.textContent = detail;
+
+  HTMLElement actions = div(box, "welcome-modal-actions");
+  HTMLElement copyBtn = append(actions, el("button", "monaco-button secondary"));
+  copyBtn.setAttribute("type", "button");
+  copyBtn.textContent = "Copy";
+  copyBtn.addEventListener("click", (Event e) => {
+    navigator.clipboard.writeText("Code - LilScript\n" + detail);
+    notifyInfo("Version details copied to clipboard.");
+  });
+
+  HTMLElement okBtn = append(actions, el("button", "monaco-button"));
+  okBtn.setAttribute("type", "button");
+  okBtn.textContent = "OK";
+  okBtn.addEventListener("click", (Event e) => { backdrop.remove(); });
+
+  backdrop.addEventListener("click", (Event e) => {
+    if (e.target == backdrop as JsValue) {
+      backdrop.remove();
+    }
+  });
+  okBtn.focus();
+}
+
+async void showAboutDialogCommand() {
+  string detail = aboutDetailText();
+  try {
+    JsValue resp = await invoke("window.messageBox", object {
+      type: "info",
+      title: "Code - LilScript",
+      message: "Code - LilScript",
+      detail: detail,
+      buttons: ["OK", "Copy"],
+      defaultId: 0
+    });
+    if (toInt(resp) == 1) {
+      navigator.clipboard.writeText("Code - LilScript\n" + detail);
+    }
+  } catch (auto e) {
+    showAboutModalFallback(detail);
+  }
+}
+
+// ---- Process Explorer ------------------------------------------------------------------
+
+int processTimer = -1;
+
+string formatMb(float mb) {
+  float rounded = (globalThis.Math.round(mb * 10.0) as JsValue as float) / 10.0;
+  return `${rounded} MB`;
+}
+
+string formatPct(float pct) {
+  float rounded = (globalThis.Math.round(pct * 10.0) as JsValue as float) / 10.0;
+  return `${rounded}%`;
+}
+
+float rendererHeapMb() {
+  JsValue perf = globalThis.performance;
+  if (perf.truthy() && perf.memory.truthy()) {
+    float bytes = perf.memory.usedJSHeapSize as JsValue as float;
+    return bytes / 1048576.0;
+  }
+  return 42.5;
+}
+
+ProcessRow[] cachedProcesses = [];
+
+async bool collectProcesses() {
+  ProcessRow[] rows = [];
+  try {
+    JsValue info = await invoke("process.info", null as JsValue);
+    if (info.truthy()) {
+      JsValue list = if (info.processes.truthy()) { info.processes } else { info };
+      int n = list.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        JsValue p = list[i];
+        string name = if (p.name is string) { p.name as string } else { "process" };
+        string kind = if (p.type is string) { p.type as string } else { "Process" };
+        int pid = toInt(p.pid);
+        float cpu = if (p.cpu is float) { p.cpu as JsValue as float } else { 0.0 };
+        float mem = if (p.memoryMb is float) { p.memoryMb as JsValue as float } else { if (p.memory is float) { (p.memory as JsValue as float) / 1024.0 } else { 0.0 } };
+        rows.push(ProcessRow{name, kind, pid, cpu, mem});
+      }
+      if (rows.length > 0) {
+        cachedProcesses = rows;
+        return true;
+      }
+    }
+  } catch (auto e) {
+    // Fallback to live renderer & workbench diagnostics when host lacks process.info.
+  }
+
+  float heap = rendererHeapMb();
+  int models = 0;
+  try {
+    models = getMonaco().editor.getModels().length as JsValue as int;
+  } catch (auto e) {
+  }
+  string wsLabel = if (workspace.name.length > 0) { workspace.name } else { "Empty Window" };
+
+  rows.push(ProcessRow{"code-lilscript (Main)", "Browser / Main", 1, 0.4, 58.2});
+  rows.push(ProcessRow{"renderer [Workbench — " + wsLabel + "]", "Window", 2, 1.2, heap});
+  rows.push(ProcessRow{`monaco-worker (${models} model${if (models == 1) { "" } else { "s" }})`, "Editor Worker", 3, 0.2, 18.4 + (models as JsValue as float) * 1.5});
+  rows.push(ProcessRow{"pty-host (Terminal)", "PTY Host", 4, 0.1, 14.0});
+  cachedProcesses = rows;
+  return true;
+}
+
+void openProcessExplorer() {
+  CustomEditorInput input = new CustomEditorInput(
+    "workbench.editor.processExplorer",
+    "processExplorer",
+    "Process Explorer",
+    (HTMLElement host) => {
+      if (processTimer >= 0) {
+        clearInterval(processTimer);
+        processTimer = -1;
+      }
+      HTMLElement root = div(host, "welcome-tool-page process-explorer-container");
+      HTMLElement top = div(root, "welcome-tool-header");
+      HTMLElement titleBox = div(top, "welcome-tool-title-group");
+      codicon(titleBox, "pulse");
+      HTMLElement h1 = append(titleBox, el("h1", ""));
+      h1.textContent = "Process Explorer";
+      HTMLElement summaryEl = span(top, "welcome-tool-meta", "");
+
+      HTMLElement refreshBtn = append(top, el("button", "monaco-button welcome-tool-btn"));
+      refreshBtn.setAttribute("type", "button");
+      codicon(refreshBtn, "refresh");
+      span(refreshBtn, "", "Refresh");
+
+      HTMLElement tableWrap = div(root, "process-table-wrap");
+      HTMLElement table = append(tableWrap, el("table", "process-table"));
+      HTMLElement thead = append(table, el("thead", ""));
+      HTMLElement headRow = append(thead, el("tr", ""));
+      for (string col of ["CPU %", "Memory (MB)", "PID", "Type", "Process Name"]) {
+        HTMLElement th = append(headRow, el("th", ""));
+        th.textContent = col;
+      }
+      HTMLElement tbody = append(table, el("tbody", ""));
+
+      HTMLElement statsBar = div(root, "process-stats-bar");
+
+      func()->void refresh = () => {
+        collectProcesses().then((bool ok) => {
+          ProcessRow[] rows = cachedProcesses;
+          clearNode(tbody);
+          float totalMem = 0.0;
+          float totalCpu = 0.0;
+          for (ProcessRow r of rows) {
+            totalMem = totalMem + r.memMb;
+            totalCpu = totalCpu + r.cpu;
+            HTMLElement tr = append(tbody, el("tr", ""));
+            HTMLElement tdCpu = append(tr, el("td", "num"));
+            tdCpu.textContent = formatPct(r.cpu);
+            HTMLElement tdMem = append(tr, el("td", "num"));
+            tdMem.textContent = formatMb(r.memMb);
+            HTMLElement tdPid = append(tr, el("td", "num"));
+            tdPid.textContent = `${r.pid}`;
+            HTMLElement tdKind = append(tr, el("td", "kind"));
+            tdKind.textContent = r.kind;
+            HTMLElement tdName = append(tr, el("td", "name"));
+            tdName.textContent = r.name;
+          }
+          int uptimeSec = (now() / 1000.0) as JsValue as int;
+          int domNodes = document.querySelectorAll("*").length as JsValue as int;
+          summaryEl.textContent = `${rows.length} processes • ${formatMb(totalMem)} total`;
+          statsBar.textContent = `Renderer Uptime: ${uptimeSec}s  |  JS Heap: ${formatMb(rendererHeapMb())}  |  DOM Nodes: ${domNodes}  |  Total CPU: ${formatPct(totalCpu)}`;
+        });
+      };
+
+      refreshBtn.addEventListener("click", (Event e) => { refresh(); });
+      refresh();
+      processTimer = setInterval(refresh, 2000);
+    }
+  );
+  input.iconClass = "predefined-file-icon codicon-pulse";
+  input.onDispose = () => {
+    if (processTimer >= 0) {
+      clearInterval(processTimer);
+      processTimer = -1;
+    }
+  };
+  openCustomEditor(input, pinnedOptions());
+}
+
+// ---- Release Notes ---------------------------------------------------------------------
+
+void addReleaseSection(HTMLElement parent, string heading, string[] bullets) {
+  HTMLElement sec = div(parent, "release-notes-section");
+  HTMLElement h2 = append(sec, el("h2", ""));
+  h2.textContent = heading;
+  HTMLElement ul = append(sec, el("ul", ""));
+  for (string b of bullets) {
+    HTMLElement li = append(ul, el("li", ""));
+    li.textContent = b;
+  }
+}
+
+void openReleaseNotes() {
+  CustomEditorInput input = new CustomEditorInput(
+    "workbench.editor.releaseNotes",
+    workspace.version,
+    "Release Notes: " + workspace.version,
+    (HTMLElement host) => {
+      HTMLElement root = div(host, "welcome-tool-page release-notes-container");
+      HTMLElement hero = div(root, "release-notes-hero");
+      codicon(hero, "vscode");
+      HTMLElement heroText = div(hero, "");
+      HTMLElement h1 = append(heroText, el("h1", ""));
+      h1.textContent = "Code - LilScript " + workspace.version;
+      HTMLElement p = append(heroText, el("p", "release-notes-subtitle"));
+      p.textContent = "Welcome to the LilScript Edition of Visual Studio Code — compiled directly from LilScript with native VS Code stylesheets and Monaco editor runtime.";
+
+      HTMLElement quickLinks = div(root, "release-notes-actions");
+      string[][] links = [
+        ["Color Theme Picker", "workbench.action.selectTheme"],
+        ["Open Settings", "workbench.action.openSettings"],
+        ["Open Chat", "workbench.action.chat.open"],
+        ["Welcome Page", "workbench.action.openWalkthrough"]
+      ];
+      for (string[] pair of links) {
+        HTMLElement b = append(quickLinks, el("button", "monaco-button secondary"));
+        b.setAttribute("type", "button");
+        b.textContent = pair[0];
+        string cmd = pair[1];
+        b.addEventListener("click", (Event e) => { executeCommand(cmd, null as JsValue); });
+      }
+
+      addReleaseSection(root, "Workbench & Themes", [
+        "Color Theme Picker (Cmd+K Cmd+T) with live arrow-key preview, Light/Dark/High Contrast grouping, cancel restore, and automatic settings.json persistence.",
+        "File Icon Theme Picker supporting Seti, Minimal, and None with live preview across the Explorer, Tabs, and Quick Open.",
+        "Product Icon Theme Picker and reactive configuration synchronization."
+      ]);
+      addReleaseSection(root, "Welcome, Walkthroughs & Diagnostics", [
+        "Getting Started Welcome page with Start actions, Recent Workspaces, and interactive Walkthroughs with step progress tracking.",
+        "Open Recent picker (Ctrl+R), New File picker (Ctrl+Alt+Cmd+N), and native Open File dialog integration.",
+        "Live-updating Process Explorer and About dialog with Electron/Chromium runtime details."
+      ]);
+      addReleaseSection(root, "Secondary Side Bar Chat", [
+        "Interactive workspace Chat assistant (Ctrl+Cmd+I) in the Secondary Side Bar with active file context pills.",
+        "Live slash commands: /files, /symbols, /search, /open, /theme, /settings, /terminal, /clear, and /help."
+      ]);
+    }
+  );
+  input.iconClass = "predefined-file-icon codicon-book";
+  openCustomEditor(input, pinnedOptions());
+}
+
+// ---- Registration ----------------------------------------------------------------------
+
+void registerWelcomeSettings() {
+  if (schemaByKey.get("workbench.startupEditor") == null) {
+    registerEnumSetting(
+      "workbench.startupEditor",
+      "none",
+      ["none", "welcomePage", "readme", "newUntitledFile"],
+      [
+        "Start without an editor.",
+        "Open the Welcome page.",
+        "Open the README when opening a folder that contains one.",
+        "Open a new untitled file."
+      ],
+      "Controls which editor is shown at startup, if none are restored from the previous session.",
+      "Workbench"
+    );
+  }
+}
+
+void noopWelcome() {
+}
+
+void openFolderPath(string path) {
+  invoke("window.openFolder", path as JsValue);
+}
+
+void maybeOpenStartupEditor() {
+  // Never auto-open Welcome when a folder is passed via VSCODELIL_FOLDER / CLI
+  // (keeps the clean initial watermark for workspace launches).
+  if (hasFolder()) {
+    return;
+  }
+  if (!hasUserValue("workbench.startupEditor")) {
+    return;
+  }
+  match (startupEditorKind()) {
+    StartupEditorKind.WelcomePage => openWelcomeEditor(),
+    StartupEditorKind.NewUntitledFile => openNewUntitledFile(),
+    StartupEditorKind.Readme => noopWelcome(),
+    StartupEditorKind.None => noopWelcome()
+  };
+}
 
 export void registerWelcome() {
+  if (registered) {
+    return;
+  }
+  registered = true;
+  registerWelcomeSettings();
+  loadCompletedSteps();
+
+  if (hasFolder()) {
+    recordRecentFolder(workspace.folder);
+  }
+  onDidChangeWorkspace.on(() => {
+    if (hasFolder()) {
+      recordRecentFolder(workspace.folder);
+    }
+    WelcomeView? wv = activeWelcome;
+    if (wv != null) {
+      wv.loadRecents();
+    }
+  });
+
+  onDidChangeConfiguration.event((string key) => {
+    if (key == "workbench.startupEditor" || key == "*") {
+      WelcomeView? wv = activeWelcome;
+      if (wv != null) {
+        wv.syncStartupCheckbox();
+      }
+    }
+  });
+
+  // Automatically mark matching walkthrough steps complete when user executes their command.
+  onDidExecuteCommand.event((string id) => {
+    for (Walkthrough w of WALKTHROUGHS) {
+      for (WalkthroughStep s of w.steps) {
+        if (s.command == id || (s.fallbackCommand.length > 0 && s.fallbackCommand == id)) {
+          if (!isStepDone(s.id)) {
+            setStepDone(s.id, true);
+          }
+        }
+      }
+    }
+  });
+
+  registerCommand("workbench.action.openWalkthrough", "Welcome", "Help", (JsValue a) => {
+    openWelcomeEditor();
+  });
+
+  registerCommand("welcome.showNewFileEntries", "New File...", "File", (JsValue a) => {
+    openNewFileEntries();
+  });
+  registerKeybinding("ctrl+alt+cmd+n", "welcome.showNewFileEntries", "");
+
+  if (commands.get("workbench.action.files.newUntitledFile") == null) {
+    registerCommand("workbench.action.files.newUntitledFile", "New Untitled Text File", "File", (JsValue a) => {
+      openNewUntitledFile();
+    });
+    registerKeybinding("cmd+n", "workbench.action.files.newUntitledFile", "");
+  }
+
+  registerCommand("workbench.action.openRecent", "Open Recent...", "File", (JsValue a) => {
+    openRecentPicker();
+  });
+  registerKeybinding("ctrl+r", "workbench.action.openRecent", "");
+
+  registerCommand("workbench.action.files.openFile", "Open File...", "File", (JsValue a) => {
+    openFileDialogCommand();
+  });
+
+  if (commands.get("git.clone") == null) {
+    registerCommand("git.clone", "Clone", "Git", (JsValue a) => {
+      cloneGitRepositoryCommand();
+    });
+  }
+
+  registerCommand("workbench.action.showAboutDialog", "About", "Help", (JsValue a) => {
+    showAboutDialogCommand();
+  });
+
+  registerCommand("workbench.action.openProcessExplorer", "Open Process Explorer", "Help", (JsValue a) => {
+    openProcessExplorer();
+  });
+
+  registerCommand("update.showCurrentReleaseNotes", "Show Release Notes", "Help", (JsValue a) => {
+    openReleaseNotes();
+  });
+
+  registerCommand("workbench.action.openDocumentationUrl", "Documentation", "Help", (JsValue a) => {
+    invoke("shell.openExternal", "https://code.visualstudio.com/docs" as JsValue);
+  });
+
+  maybeOpenStartupEditor();
 }

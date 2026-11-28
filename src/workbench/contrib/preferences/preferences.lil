@@ -8,6 +8,8 @@ import { openFile, pinnedOptions } from "../../services/editorService";
 import { workspace, onDidChangeWorkspace } from "../../services/workspace";
 import { toStr, jsonStringify } from "vscode-base/src/common/js";
 import { SettingsEditor } from "./settingsEditor";
+import { registerKeybindingsEditor } from "./keybindingsEditor";
+import { registerExtraCommands } from "../editorCommands";
 
 SettingsEditor? editor = null;
 
@@ -61,6 +63,8 @@ export void registerPreferences() {
     }
   });
   registerKeybinding("cmd+,", "workbench.action.openSettings", "");
+  registerKeybindingsEditor();
+  registerExtraCommands();
   onDidChangeWorkspace.on(() => { reloadWorkspace(); });
   onHost("fs.changed", (JsValue e) => {
     string p = workspaceSettingsPath();

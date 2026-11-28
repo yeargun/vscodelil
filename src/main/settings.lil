@@ -1,8 +1,14 @@
-// User settings (vs/platform/configuration + userDataProfile): <userData>/User/settings.json,
-// read with comments and trailing commas allowed, written back pretty-printed.
+// User settings & keybindings (vs/platform/configuration + userDataProfile):
+// <userData>/User/settings.json and keybindings.json, parsed and edited in place with
+// @itslil/jsonc-parser so existing user comments and formatting are preserved.
 
 import { ipcMain, app, join, dirname, existsSync, readFileSync, writeFileSync, mkdirSync, watch } from "./node";
-import { jsonParse, jsonPretty, newObject, setProp, deleteProp, isUndefined } from "vscode-base/src/common/js";
+import { parse, modify, applyEdits } from "jsonc-parser";
+import { jsonPretty, newObject, setProp, deleteProp, isUndefined } from "vscode-base/src/common/js";
+
+JsValue PARSE_OPTS = object { allowTrailingComma: true };
+JsValue MODIFY_OPTS = object { formattingOptions: object { tabSize: 4, insertSpaces: true, eol: "\n" } };
+string KEYBINDINGS_HEADER = "// Place your key bindings in this file to override the defaults\n";
 
 export string settingsPath() {
   return join(join(app.getPath("userData"), "User"), "settings.json");
@@ -12,87 +18,193 @@ export string keybindingsPath() {
   return join(join(app.getPath("userData"), "User"), "keybindings.json");
 }
 
-// Strips // and /* */ comments and trailing commas (JSONC), outside strings.
-export string stripJsonc(string text) {
-  string out = "";
-  int i = 0;
-  bool inString = false;
-  while (i < text.length) {
-    string c = text.charAt(i);
-    if (inString) {
-      out = out + c;
-      if (c == "\\" && i + 1 < text.length) {
-        out = out + text.charAt(i + 1);
-        i = i + 2;
-        continue;
-      }
-      if (c == "\"") {
-        inString = false;
-      }
-      i = i + 1;
-      continue;
-    }
-    if (c == "\"") {
-      inString = true;
-      out = out + c;
-      i = i + 1;
-      continue;
-    }
-    if (c == "/" && i + 1 < text.length && text.charAt(i + 1) == "/") {
-      while (i < text.length && text.charAt(i) != "\n") {
-        i = i + 1;
-      }
-      continue;
-    }
-    if (c == "/" && i + 1 < text.length && text.charAt(i + 1) == "*") {
-      i = i + 2;
-      while (i + 1 < text.length && !(text.charAt(i) == "*" && text.charAt(i + 1) == "/")) {
-        i = i + 1;
-      }
-      i = i + 2;
-      continue;
-    }
-    out = out + c;
-    i = i + 1;
-  }
-  return out.replace(new Regex(",(\\s*[}\\]])", "g"), "$1");
-}
-
-JsValue readSettings() {
-  string p = settingsPath();
-  if (!existsSync(p)) {
+JsValue parseJsoncObject(string raw) {
+  if (raw.trim().length == 0) {
     return newObject();
   }
   try {
-    string text = stripJsonc(readFileSync(p, "utf8"));
-    if (text.trim().length == 0) {
-      return newObject();
+    JsValue v = parse(raw, undefined, PARSE_OPTS);
+    if (v.truthy() && typeof v == "object" && !v.isArray()) {
+      return v;
     }
-    return jsonParse(text);
   } catch (auto e) {
-    return newObject();
   }
+  return newObject();
 }
 
-void writeSettings(JsValue values) {
-  mkdirSync(join(app.getPath("userData"), "User"), object { recursive: true });
-  writeFileSync(settingsPath(), jsonPretty(values) + "\n", "utf8");
+JsValue parseJsoncArray(string raw) {
+  JsValue[] empty = [];
+  if (raw.trim().length == 0) {
+    return empty as JsValue;
+  }
+  try {
+    JsValue v = parse(raw, undefined, PARSE_OPTS);
+    if (v.truthy() && v.isArray()) {
+      return v;
+    }
+  } catch (auto e) {
+  }
+  return empty as JsValue;
 }
 
-// Workspace settings (<folder>/.vscode/settings.json): the same read/update for a given path.
 JsValue readSettingsAt(string p) {
   if (!existsSync(p)) {
     return newObject();
   }
   try {
-    string text = stripJsonc(readFileSync(p, "utf8"));
-    if (text.trim().length == 0) {
-      return newObject();
-    }
-    return jsonParse(text);
+    return parseJsoncObject(readFileSync(p, "utf8"));
   } catch (auto e) {
     return newObject();
   }
+}
+
+JsValue readSettings() {
+  return readSettingsAt(settingsPath());
+}
+
+// Updates a single key in a JSONC settings file in place using jsonc-parser's modify +
+// applyEdits so existing comments and formatting stay intact. Falls back to jsonPretty only
+// when the file is missing, empty, or not a valid JSONC object.
+JsValue updateJsoncSetting(string p, string key, JsValue val) {
+  bool remove = isUndefined(val) || JS.strictEqual(val, null as JsValue);
+  string raw = "";
+  if (existsSync(p)) {
+    try {
+      raw = readFileSync(p, "utf8");
+    } catch (auto e) {
+      raw = "";
+    }
+  }
+  JsValue parsed = parseJsoncObject(raw);
+  if (remove) {
+    deleteProp(parsed, key);
+  } else {
+    setProp(parsed, key, val);
+  }
+  string nextText = "";
+  if (raw.trim().length > 0) {
+    try {
+      JsValue[] errs = [];
+      JsValue check = parse(raw, errs as JsValue, PARSE_OPTS);
+      if (errs.length == 0 && check.truthy() && typeof check == "object" && !check.isArray()) {
+        string[] path = [key];
+        JsValue modVal = if (remove) { undefined } else { val };
+        JsValue edits = modify(raw, path as JsValue, modVal, MODIFY_OPTS);
+        nextText = applyEdits(raw, edits) as string;
+        if (nextText.length > 0 && !nextText.endsWith("\n")) {
+          nextText = nextText + "\n";
+        }
+      }
+    } catch (auto e) {
+      nextText = "";
+    }
+  }
+  if (nextText.length == 0) {
+    nextText = jsonPretty(parsed) + "\n";
+  }
+  mkdirSync(dirname(p), object { recursive: true });
+  writeFileSync(p, nextText, "utf8");
+  return parsed;
+}
+
+JsValue readKeybindings() {
+  string p = keybindingsPath();
+  if (!existsSync(p)) {
+    JsValue[] empty = [];
+    return empty as JsValue;
+  }
+  try {
+    return parseJsoncArray(readFileSync(p, "utf8"));
+  } catch (auto e) {
+    JsValue[] empty = [];
+    return empty as JsValue;
+  }
+}
+
+JsValue writeKeybindingsArray(string p, JsValue entries) {
+  string raw = "";
+  if (existsSync(p)) {
+    try {
+      raw = readFileSync(p, "utf8");
+    } catch (auto e) {
+      raw = "";
+    }
+  }
+  string nextText = "";
+  if (raw.trim().length > 0) {
+    try {
+      JsValue[] errs = [];
+      JsValue check = parse(raw, errs as JsValue, PARSE_OPTS);
+      if (errs.length == 0 && check.truthy() && check.isArray()) {
+        JsValue[] rootPath = [];
+        JsValue edits = modify(raw, rootPath as JsValue, entries, MODIFY_OPTS);
+        nextText = applyEdits(raw, edits) as string;
+        if (nextText.length > 0 && !nextText.endsWith("\n")) {
+          nextText = nextText + "\n";
+        }
+      }
+    } catch (auto e) {
+      nextText = "";
+    }
+  }
+  if (nextText.length == 0) {
+    nextText = KEYBINDINGS_HEADER + jsonPretty(entries) + "\n";
+  }
+  mkdirSync(dirname(p), object { recursive: true });
+  writeFileSync(p, nextText, "utf8");
+  return entries;
+}
+
+JsValue writeKeybindings(JsValue arg) {
+  string p = keybindingsPath();
+  if (arg is string) {
+    mkdirSync(dirname(p), object { recursive: true });
+    writeFileSync(p, arg, "utf8");
+    return readKeybindings();
+  }
+  if (arg.truthy() && arg.isArray()) {
+    return writeKeybindingsArray(p, arg);
+  }
+  if (arg.truthy() && typeof arg == "object") {
+    if (arg.entries.truthy() && arg.entries.isArray()) {
+      return writeKeybindingsArray(p, arg.entries);
+    }
+    if (arg.key.truthy() && arg.command.truthy()) {
+      string raw = "";
+      if (existsSync(p)) {
+        try {
+          raw = readFileSync(p, "utf8");
+        } catch (auto e) {
+          raw = "";
+        }
+      }
+      string nextText = "";
+      if (raw.trim().length > 0) {
+        try {
+          JsValue[] errs = [];
+          JsValue check = parse(raw, errs as JsValue, PARSE_OPTS);
+          if (errs.length == 0 && check.truthy() && check.isArray()) {
+            int[] appendPath = [-1];
+            JsValue edits = modify(raw, appendPath as JsValue, arg, MODIFY_OPTS);
+            nextText = applyEdits(raw, edits) as string;
+            if (nextText.length > 0 && !nextText.endsWith("\n")) {
+              nextText = nextText + "\n";
+            }
+          }
+        } catch (auto e) {
+          nextText = "";
+        }
+      }
+      if (nextText.length == 0) {
+        JsValue[] list = [arg];
+        nextText = KEYBINDINGS_HEADER + jsonPretty(list as JsValue) + "\n";
+      }
+      mkdirSync(dirname(p), object { recursive: true });
+      writeFileSync(p, nextText, "utf8");
+      return readKeybindings();
+    }
+  }
+  return readKeybindings();
 }
 
 export void registerSettings() {
@@ -109,36 +221,24 @@ export void registerSettings() {
   ipcMain.handle("settings.keybindingsPath", (JsValue event, JsValue arg) => {
     mkdirSync(join(app.getPath("userData"), "User"), object { recursive: true });
     if (!existsSync(keybindingsPath())) {
-      writeFileSync(keybindingsPath(), "// Place your key bindings in this file to override the defaults\n[\n]\n", "utf8");
+      writeFileSync(keybindingsPath(), KEYBINDINGS_HEADER + "[\n]\n", "utf8");
     }
     return keybindingsPath() as JsValue;
   });
+  ipcMain.handle("keybindings.read", (JsValue event, JsValue arg) => {
+    return readKeybindings();
+  });
+  ipcMain.handle("keybindings.write", (JsValue event, JsValue arg) => {
+    return writeKeybindings(arg);
+  });
   ipcMain.handle("settings.update", (JsValue event, JsValue arg) => {
-    JsValue values = readSettings();
-    string key = arg.key as string;
-    if (isUndefined(arg.value) || JS.strictEqual(arg.value, null as JsValue)) {
-      deleteProp(values, key);
-    } else {
-      setProp(values, key, arg.value);
-    }
-    writeSettings(values);
-    return values;
+    return updateJsoncSetting(settingsPath(), arg.key as string, arg.value);
   });
   ipcMain.handle("settings.readAt", (JsValue event, JsValue arg) => {
     return readSettingsAt(arg.path as string);
   });
   ipcMain.handle("settings.updateAt", (JsValue event, JsValue arg) => {
-    string p = arg.path as string;
-    JsValue values = readSettingsAt(p);
-    string key = arg.key as string;
-    if (isUndefined(arg.value) || JS.strictEqual(arg.value, null as JsValue)) {
-      deleteProp(values, key);
-    } else {
-      setProp(values, key, arg.value);
-    }
-    mkdirSync(dirname(p), object { recursive: true });
-    writeFileSync(p, jsonPretty(values) + "\n", "utf8");
-    return values;
+    return updateJsoncSetting(arg.path as string, arg.key as string, arg.value);
   });
   ipcMain.on("settings.watch", (JsValue event, JsValue arg) => {
     JsValue sender = event.sender;

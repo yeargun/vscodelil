@@ -1,30 +1,69 @@
 // Extensions (vs/platform/extensionManagement): the gallery client, the installed-extensions
-// scanner and the extension tips. The renderer's CSP allows no https fetches or images, so the
-// gallery queries and icon downloads run here. Query results and icons are cached under the
-// app's user data (CachedExtensionQueries, CachedExtensionIcons); a fresh cache or a failed
-// network falls back to the cache. Installed extensions live in <userData>/extensions.
+// scanner, VSIX installation/uninstallation (same ZIP/ZIP64 central-directory format as
+// @itslil/yauzl, avoiding the extern `Number` contract collision between yauzllil and
+// jsonc-parserlil), enable/disable state, and extension tips. Installed extensions live in
+// <userData>/extensions.
 
-import { app, ipcMain, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, readdirSync, join, homedir } from "./node";
-import { jsonStringify, jsonParse, toStr, objectKeys } from "vscode-base/src/common/js";
+import { app, ipcMain, BrowserWindow, Window, dialog, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, readdirSync, renameSync, rmSync, join, dirname, homedir, __dirname } from "./node";
+import { jsonStringify, jsonParse, jsonPretty, toStr, objectKeys, toArray } from "vscode-base/src/common/js";
 
 extern JsValue globalThis;
+extern JsValue require(string id);
 
-string PRODUCT_JSON = "/Applications/Visual Studio Code.app/Contents/Resources/app/product.json";
+JsValue readRawFileSync(string path) {
+  return require("node:fs").readFileSync(path);
+}
+
+void writeRawFileSync(string path, JsValue data) {
+  require("node:fs").writeFileSync(path, data);
+}
+
+JsValue gunzipSync(JsValue buf) {
+  return require("node:zlib").gunzipSync(buf);
+}
+
+JsValue inflateRawSync(JsValue buf) {
+  return require("node:zlib").inflateRawSync(buf);
+}
+
 string DEFAULT_SERVICE_URL = "https://marketplace.visualstudio.com/_apis/public/gallery";
 float QUERY_TTL_MS = 3600000.0;
+const float TWO_32 = 4294967296.0;
 JsValue product = null as JsValue;
 bool productLoaded = false;
 
 JsValue productJson() {
   if (!productLoaded) {
     productLoaded = true;
-    try {
-      product = jsonParse(readFileSync(PRODUCT_JSON, "utf8"));
-    } catch (auto e) {
-      product = object {};
+    product = object {};
+    string[] candidates = [
+      join(__dirname, "product.json"),
+      join(dirname(__dirname), "product.json"),
+      join(dirname(__dirname), "resources/product.json"),
+      join(dirname(__dirname), "vendor/vscode/product.json")
+    ];
+    for (string p of candidates) {
+      if (existsSync(p)) {
+        try {
+          product = jsonParse(readFileSync(p, "utf8"));
+          break;
+        } catch (auto e) {
+        }
+      }
     }
   }
   return product;
+}
+
+string productVersion() {
+  JsValue v = productJson().version;
+  if (v is string) {
+    string s = v as JsValue as string;
+    if (s.length > 0) {
+      return s;
+    }
+  }
+  return "1.149.0";
 }
 
 string serviceUrl() {
@@ -72,6 +111,63 @@ bool isFresh(string file) {
   return false;
 }
 
+// ---- disabled extensions persistence ----------------------------------------------------
+
+string disabledFilePath() {
+  return join(userDir("extensions"), "disabled.json");
+}
+
+Map<string, bool> readDisabledIds() {
+  Map<string, bool> out = new Map();
+  string p = disabledFilePath();
+  if (!existsSync(p)) {
+    return out;
+  }
+  try {
+    JsValue parsed = jsonParse(readFileSync(p, "utf8"));
+    for (JsValue item of toArray(parsed)) {
+      string id = toStr(item).toLowerCase();
+      if (id.length > 0) {
+        out.set(id, true);
+      }
+    }
+  } catch (auto e) {
+  }
+  return out;
+}
+
+void writeDisabledIds(Map<string, bool> map) {
+  string[] ids = [];
+  for (string k, bool v of map) {
+    if (v) {
+      ids.push(k);
+    }
+  }
+  writeFileSync(disabledFilePath(), jsonPretty(ids as JsValue) + "\n", "utf8");
+}
+
+JsValue setEnabled(JsValue arg) {
+  string id = toStr(arg.id).toLowerCase();
+  bool enabled = arg.enabled.truthy();
+  if (id.length == 0) {
+    return object { ok: false, error: "missing extension id" };
+  }
+  Map<string, bool> disabled = readDisabledIds();
+  if (enabled) {
+    disabled.delete(id);
+  } else {
+    disabled.set(id, true);
+  }
+  try {
+    writeDisabledIds(disabled);
+    return object { ok: true, id: id, enabled: enabled };
+  } catch (auto e) {
+    return object { ok: false, error: toStr(e as JsValue) };
+  }
+}
+
+// ---- gallery queries & icons ------------------------------------------------------------
+
 // POST <serviceUrl>/extensionquery with the gallery request shape (extensionGalleryService.ts).
 JsValue query(JsValue arg) {
   string file = join(userDir("CachedExtensionQueries"), safeName(arg.key as string) + ".json");
@@ -80,12 +176,13 @@ JsValue query(JsValue arg) {
   if (cached != null && isFresh(file)) {
     return P.resolve(cached);
   }
+  string ver = productVersion();
   JsValue headers = object {
     "Content-Type": "application/json",
     "Accept": "application/json;api-version=3.0-preview.1",
     "Accept-Encoding": "gzip",
-    "X-Market-Client-Id": "VSCode " + toStr(productJson().version),
-    "User-Agent": "VSCode " + toStr(productJson().version)
+    "X-Market-Client-Id": "VSCode " + ver,
+    "User-Agent": "VSCode " + ver
   };
   JsValue req = globalThis.fetch(serviceUrl() + "/extensionquery", object { method: "POST", headers: headers, body: jsonStringify(arg.body) });
   return req.then((JsValue r) => {
@@ -132,10 +229,51 @@ JsValue icon(string url) {
   }).catch((JsValue err) => { return ""; });
 }
 
+string localIconData(string extDir, JsValue iconField) {
+  if (!(iconField is string)) {
+    return "";
+  }
+  string rel = iconField as JsValue as string;
+  if (rel.length == 0) {
+    return "";
+  }
+  string full = join(extDir, rel);
+  if (!existsSync(full)) {
+    return "";
+  }
+  try {
+    JsValue raw = readRawFileSync(full);
+    string lower = rel.toLowerCase();
+    string mime = if (lower.endsWith(".svg")) { "image/svg+xml" } else { if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) { "image/jpeg" } else { "image/png" } };
+    return "data:" + mime + ";base64," + (raw.toString("base64") as string);
+  } catch (auto e) {
+  }
+  return "";
+}
+
+JsValue manifestToInfo(JsValue m, string extDir, Map<string, bool> disabled) {
+  string pub = toStr(m.publisher);
+  string name = toStr(m.name);
+  string id = pub + "." + name;
+  bool isDisabled = disabled.has(id.toLowerCase());
+  return object {
+    id: id,
+    name: name,
+    displayName: if (m.displayName.truthy()) { toStr(m.displayName) } else { name },
+    version: toStr(m.version),
+    description: if (m.description.truthy()) { toStr(m.description) } else { "" },
+    publisher: pub,
+    enabled: !isDisabled,
+    iconData: localIconData(extDir, m.icon),
+    path: extDir
+  };
+}
+
 // <userData>/extensions/<publisher.name-version>/package.json
 JsValue installed() {
   JsValue[] out = [];
   string dir = userDir("extensions");
+  Map<string, bool> disabled = readDisabledIds();
   try {
     JsValue entries = readdirSync(dir, object { withFileTypes: true });
     int n = entries.length as JsValue as int;
@@ -144,20 +282,18 @@ JsValue installed() {
       if (!(d.isDirectory() as JsValue as bool)) {
         continue;
       }
-      string pj = join(join(dir, d.name as string), "package.json");
+      string dname = d.name as string;
+      if (dname.startsWith(".")) {
+        continue;
+      }
+      string extDir = join(dir, dname);
+      string pj = join(extDir, "package.json");
       if (!existsSync(pj)) {
         continue;
       }
       try {
         JsValue m = jsonParse(readFileSync(pj, "utf8"));
-        out.push(object {
-          id: toStr(m.publisher) + "." + toStr(m.name),
-          name: toStr(m.name),
-          displayName: if (m.displayName.truthy()) { toStr(m.displayName) } else { toStr(m.name) },
-          version: toStr(m.version),
-          description: toStr(m.description),
-          publisher: toStr(m.publisher)
-        });
+        out.push(manifestToInfo(m, extDir, disabled));
       } catch (auto e) {
       }
     }
@@ -165,6 +301,319 @@ JsValue installed() {
   }
   return out as JsValue;
 }
+
+// ---- typed ZIP / VSIX extraction (EOCDR + Central Directory + Local Header) -------------
+
+int u16(Uint8Array b, int o) {
+  return b[o] | (b[o + 1] << 8);
+}
+
+int i32(Uint8Array b, int o) {
+  return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+}
+
+float u32(Uint8Array b, int o) {
+  float v = i32(b, o) as JsValue as float;
+  if (v < 0.0) {
+    v = v + TWO_32;
+  }
+  return v;
+}
+
+int u64Int(Uint8Array b, int o) {
+  float f = u32(b, o + 4) * TWO_32 + u32(b, o);
+  return f as JsValue as int;
+}
+
+void removeExistingVersions(string extRoot, string extIdLower) {
+  try {
+    JsValue entries = readdirSync(extRoot, object { withFileTypes: true });
+    int n = entries.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue d = entries[i];
+      if (!(d.isDirectory() as JsValue as bool)) {
+        continue;
+      }
+      string dname = d.name as string;
+      if (dname.startsWith(".")) {
+        continue;
+      }
+      string full = join(extRoot, dname);
+      bool matches = dname.toLowerCase().startsWith(extIdLower + "-");
+      if (!matches) {
+        string pj = join(full, "package.json");
+        if (existsSync(pj)) {
+          try {
+            JsValue m = jsonParse(readFileSync(pj, "utf8"));
+            string mid = (toStr(m.publisher) + "." + toStr(m.name)).toLowerCase();
+            if (mid == extIdLower) {
+              matches = true;
+            }
+          } catch (auto e) {
+          }
+        }
+      }
+      if (matches) {
+        rmSync(full, object { recursive: true, force: true });
+      }
+    }
+  } catch (auto e) {
+  }
+}
+
+int unzipExtensionEntries(Uint8Array bytes, string staging) {
+  int total = bytes.length;
+  int minOff = total - 22 - 65535;
+  if (minOff < 0) {
+    minOff = 0;
+  }
+  int eocdr = -1;
+  int pos = total - 22;
+  while (pos >= minOff) {
+    if (bytes[pos] == 0x50 && bytes[pos + 1] == 0x4b && bytes[pos + 2] == 0x05 && bytes[pos + 3] == 0x06) {
+      int commentLen = u16(bytes, pos + 20);
+      if (pos + 22 + commentLen == total) {
+        eocdr = pos;
+        break;
+      }
+    }
+    pos = pos - 1;
+  }
+  if (eocdr < 0) {
+    return -1;
+  }
+  int entryCount = u16(bytes, eocdr + 10);
+  int cdOffset = u32(bytes, eocdr + 16) as JsValue as int;
+
+  // ZIP64 End of Central Directory Locator (0x07064b50)
+  if (eocdr >= 20 && bytes[eocdr - 20] == 0x50 && bytes[eocdr - 19] == 0x4b && bytes[eocdr - 18] == 0x06 && bytes[eocdr - 17] == 0x07) {
+    int z64Off = u64Int(bytes, eocdr - 20 + 8);
+    if (z64Off >= 0 && z64Off + 56 <= total && bytes[z64Off] == 0x50 && bytes[z64Off + 1] == 0x4b && bytes[z64Off + 2] == 0x06 && bytes[z64Off + 3] == 0x06) {
+      entryCount = u64Int(bytes, z64Off + 32);
+      cdOffset = u64Int(bytes, z64Off + 48);
+    }
+  }
+
+  JsValue Buffer = globalThis.Buffer;
+  int cursor = cdOffset;
+  int extractedCount = 0;
+  for (int i = 0; i < entryCount; i++) {
+    if (cursor + 46 > total) {
+      break;
+    }
+    if (bytes[cursor] != 0x50 || bytes[cursor + 1] != 0x4b || bytes[cursor + 2] != 0x01 || bytes[cursor + 3] != 0x02) {
+      break;
+    }
+    int method = u16(bytes, cursor + 10);
+    int compSize = u32(bytes, cursor + 20) as JsValue as int;
+    int uncompSize = u32(bytes, cursor + 24) as JsValue as int;
+    int nameLen = u16(bytes, cursor + 28);
+    int extraLen = u16(bytes, cursor + 30);
+    int commentLen = u16(bytes, cursor + 32);
+    int lhOffset = u32(bytes, cursor + 42) as JsValue as int;
+
+    int nameStart = cursor + 46;
+    int extraStart = nameStart + nameLen;
+    string rawName = (Buffer.from(bytes.subarray(nameStart, extraStart)).toString("utf8") as string).split("\\").join("/");
+
+    // Parse ZIP64 extra field (0x0001) if any 32-bit field overflowed
+    if (uncompSize == -1 || compSize == -1 || lhOffset == -1 || u32(bytes, cursor + 20) == 4294967295.0 || u32(bytes, cursor + 24) == 4294967295.0 || u32(bytes, cursor + 42) == 4294967295.0) {
+      int eo = extraStart;
+      int eEnd = extraStart + extraLen;
+      while (eo + 4 <= eEnd) {
+        int hid = u16(bytes, eo);
+        int dsz = u16(bytes, eo + 2);
+        if (hid == 0x0001) {
+          int zp = eo + 4;
+          if (u32(bytes, cursor + 24) == 4294967295.0 && zp + 8 <= eo + 4 + dsz) {
+            uncompSize = u64Int(bytes, zp);
+            zp = zp + 8;
+          }
+          if (u32(bytes, cursor + 20) == 4294967295.0 && zp + 8 <= eo + 4 + dsz) {
+            compSize = u64Int(bytes, zp);
+            zp = zp + 8;
+          }
+          if (u32(bytes, cursor + 42) == 4294967295.0 && zp + 8 <= eo + 4 + dsz) {
+            lhOffset = u64Int(bytes, zp);
+          }
+          break;
+        }
+        eo = eo + 4 + dsz;
+      }
+    }
+
+    cursor = extraStart + extraLen + commentLen;
+
+    if (rawName.endsWith("/") || !rawName.startsWith("extension/")) {
+      continue;
+    }
+    string rel = rawName.slice(10);
+    if (rel.length == 0 || rel.startsWith("/") || rel.split("/").indexOf("..") >= 0) {
+      continue;
+    }
+    if (lhOffset < 0 || lhOffset + 30 > total) {
+      continue;
+    }
+    if (bytes[lhOffset] != 0x50 || bytes[lhOffset + 1] != 0x4b || bytes[lhOffset + 2] != 0x03 || bytes[lhOffset + 3] != 0x04) {
+      continue;
+    }
+    int lhNameLen = u16(bytes, lhOffset + 26);
+    int lhExtraLen = u16(bytes, lhOffset + 28);
+    int dataStart = lhOffset + 30 + lhNameLen + lhExtraLen;
+    int dataEnd = dataStart + compSize;
+    if (dataEnd > total) {
+      continue;
+    }
+    JsValue slice = bytes.subarray(dataStart, dataEnd) as JsValue;
+    JsValue outBuf = slice;
+    if (method == 8) {
+      outBuf = inflateRawSync(slice);
+    } else if (method != 0) {
+      continue;
+    }
+    string dest = join(staging, rel);
+    mkdirSync(dirname(dest), object { recursive: true });
+    writeRawFileSync(dest, outBuf);
+    extractedCount = extractedCount + 1;
+  }
+  return extractedCount;
+}
+
+JsValue extractVsixBuffer(JsValue rawBuf, string fallbackId, string fallbackVersion) {
+  string extRoot = userDir("extensions");
+  string staging = join(extRoot, ".tmp-" + toStr(globalThis.Date.now()));
+  try {
+    JsValue buf = rawBuf;
+    int len = buf.length as JsValue as int;
+    // Marketplace VSIX downloads are frequently gzip-wrapped zips (magic 0x1f 0x8b)
+    if (len >= 2 && (buf[0] as JsValue as int) == 0x1f && (buf[1] as JsValue as int) == 0x8b) {
+      buf = gunzipSync(buf);
+    }
+    mkdirSync(staging, object { recursive: true });
+    int extractedCount = unzipExtensionEntries(buf as Uint8Array, staging);
+    if (extractedCount < 0) {
+      rmSync(staging, object { recursive: true, force: true });
+      return object { ok: false, error: "Invalid VSIX/ZIP archive (EOCDR not found)" };
+    }
+    if (extractedCount == 0) {
+      rmSync(staging, object { recursive: true, force: true });
+      return object { ok: false, error: "VSIX archive contained no extension/ files" };
+    }
+    string pj = join(staging, "package.json");
+    if (!existsSync(pj)) {
+      rmSync(staging, object { recursive: true, force: true });
+      return object { ok: false, error: "VSIX archive missing extension/package.json" };
+    }
+    JsValue manifest = jsonParse(readFileSync(pj, "utf8"));
+    string pub = if (manifest.publisher.truthy()) { toStr(manifest.publisher) } else { "" };
+    string name = if (manifest.name.truthy()) { toStr(manifest.name) } else { "" };
+    string extId = if (pub.length > 0 && name.length > 0) { pub + "." + name } else { fallbackId };
+    string ver = if (manifest.version.truthy()) { toStr(manifest.version) } else { fallbackVersion };
+    if (extId.length == 0) {
+      extId = "unknown.extension";
+    }
+    if (ver.length == 0) {
+      ver = "0.0.0";
+    }
+    removeExistingVersions(extRoot, extId.toLowerCase());
+    string finalDir = join(extRoot, safeName(extId.toLowerCase() + "-" + ver));
+    if (existsSync(finalDir)) {
+      rmSync(finalDir, object { recursive: true, force: true });
+    }
+    renameSync(staging, finalDir);
+    Map<string, bool> disabled = readDisabledIds();
+    JsValue info = manifestToInfo(manifest, finalDir, disabled);
+    return object { ok: true, id: extId, version: ver, path: finalDir, extension: info };
+  } catch (auto e) {
+    try {
+      rmSync(staging, object { recursive: true, force: true });
+    } catch (auto e2) {
+    }
+    return object { ok: false, error: toStr(e as JsValue) };
+  }
+}
+
+string defaultVsixUrl(string id, string version) {
+  int dot = id.indexOf(".");
+  if (dot <= 0 || version.length == 0) {
+    return "";
+  }
+  string pub = id.slice(0, dot);
+  string name = id.slice(dot + 1);
+  return serviceUrl() + "/publishers/" + pub + "/vsextensions/" + name + "/" + version + "/vspackage";
+}
+
+async JsValue installRemote(JsValue arg) {
+  string id = if (arg.truthy() && arg.id.truthy()) { toStr(arg.id) } else { "" };
+  string version = if (arg.truthy() && arg.version.truthy()) { toStr(arg.version) } else { "" };
+  string url = if (arg.truthy() && arg.vsixUrl.truthy()) { toStr(arg.vsixUrl) } else { defaultVsixUrl(id, version) };
+  if (url.length == 0) {
+    return object { ok: false, error: "No VSIX download URL available for " + id };
+  }
+  try {
+    string ver = productVersion();
+    JsValue headers = object {
+      "X-Market-Client-Id": "VSCode " + ver,
+      "User-Agent": "VSCode " + ver
+    };
+    JsValue resp = await (globalThis.fetch(url, object { headers: headers, redirect: "follow" }) as Task<JsValue>);
+    if (!(resp.ok as JsValue as bool)) {
+      return object { ok: false, error: "Download failed: HTTP " + toStr(resp.status) };
+    }
+    JsValue ab = await (resp.arrayBuffer() as Task<JsValue>);
+    JsValue buf = globalThis.Buffer.from(ab);
+    return extractVsixBuffer(buf, id, version);
+  } catch (auto e) {
+    return object { ok: false, error: toStr(e as JsValue) };
+  }
+}
+
+async JsValue installLocalVsix(JsValue event, JsValue arg) {
+  string path = if (arg.truthy() && arg.vsixPath is string) { arg.vsixPath as string } else { "" };
+  if (path.length == 0) {
+    Window win = BrowserWindow.fromWebContents(event.sender) as Window;
+    JsValue filters = [object { name: "VSIX Extensions", extensions: ["vsix"] }] as JsValue;
+    JsValue res = await dialog.showOpenDialog(win, object { title: "Install from VSIX", properties: ["openFile"], filters: filters });
+    if (res.canceled.truthy()) {
+      return object { ok: false, canceled: true };
+    }
+    JsValue[] paths = toArray(res.filePaths);
+    if (paths.length == 0) {
+      return object { ok: false, canceled: true };
+    }
+    path = toStr(paths[0]);
+  }
+  if (!existsSync(path)) {
+    return object { ok: false, error: "VSIX file not found: " + path };
+  }
+  try {
+    JsValue buf = readRawFileSync(path);
+    return extractVsixBuffer(buf, "", "");
+  } catch (auto e) {
+    return object { ok: false, error: toStr(e as JsValue) };
+  }
+}
+
+JsValue uninstallExtension(JsValue arg) {
+  string id = if (arg.truthy() && arg.id.truthy()) { toStr(arg.id) } else { "" };
+  if (id.length == 0) {
+    return object { ok: false, error: "missing extension id" };
+  }
+  string extRoot = userDir("extensions");
+  string lower = id.toLowerCase();
+  removeExistingVersions(extRoot, lower);
+  Map<string, bool> disabled = readDisabledIds();
+  if (disabled.has(lower)) {
+    disabled.delete(lower);
+    try {
+      writeDisabledIds(disabled);
+    } catch (auto e) {
+    }
+  }
+  return object { ok: true, id: id };
+}
+
+// ---- tips -------------------------------------------------------------------------------
 
 void addTip(string[] ids, Map<string, bool> seen, string id) {
   string k = id.toLowerCase();
@@ -293,6 +742,18 @@ export void registerExtensionsHost() {
   });
   ipcMain.handle("extensions.installed", (JsValue event, JsValue arg) => {
     return installed();
+  });
+  ipcMain.handle("extensions.install", (JsValue event, JsValue arg) => {
+    return installRemote(arg) as JsValue;
+  });
+  ipcMain.handle("extensions.installVsix", (JsValue event, JsValue arg) => {
+    return installLocalVsix(event, arg) as JsValue;
+  });
+  ipcMain.handle("extensions.uninstall", (JsValue event, JsValue arg) => {
+    return uninstallExtension(arg);
+  });
+  ipcMain.handle("extensions.setEnabled", (JsValue event, JsValue arg) => {
+    return setEnabled(arg);
   });
   ipcMain.handle("extensions.tips", (JsValue event, JsValue arg) => {
     return tips(arg);

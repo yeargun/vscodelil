@@ -1,8 +1,9 @@
 // The three pane composite parts, shared by everything that opens views.
 
 import { PaneCompositePart } from "./paneComposite";
+import { ViewLocation } from "../views";
 import { sidebarPart, panelPart, auxiliarybarPart } from "../layout";
 
-export PaneCompositePart sidebar = new PaneCompositePart(sidebarPart, "sidebar", 3, 38);
-export PaneCompositePart panel = new PaneCompositePart(panelPart, "panel", 6, 42);
-export PaneCompositePart auxiliarybar = new PaneCompositePart(auxiliarybarPart, "auxiliarybar", 11, 38);
+export PaneCompositePart sidebar = new PaneCompositePart(sidebarPart, ViewLocation.Sidebar, 3, 38);
+export PaneCompositePart panel = new PaneCompositePart(panelPart, ViewLocation.Panel, 6, 42);
+export PaneCompositePart auxiliarybar = new PaneCompositePart(auxiliarybarPart, ViewLocation.AuxiliaryBar, 11, 38);

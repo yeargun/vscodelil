@@ -15,6 +15,12 @@ import { contextMatches, onDidChangeContext, executeCommand, registerHiddenComma
 
 export int PANE_HEADER_SIZE = 28;
 
+export enum ViewLocation {
+  Sidebar,
+  Panel,
+  AuxiliaryBar
+}
+
 // Custom action view items (a filter box, a select): the renderer fills the action's li in
 // whichever toolbar rendered it last, so a widget moves between the pane header and the
 // container title like upstream's action view item providers.
@@ -91,7 +97,7 @@ export class ViewContainer {
   string id;                // e.g. "workbench.view.explorer"
   string title;             // e.g. "Explorer"
   string icon;              // codicon id for the activity bar
-  string location;          // "sidebar" | "panel" | "auxiliarybar"
+  ViewLocation location;
   int order;
   string keybinding = "";
   string viewletClass = ""; // extra class on the viewlet element (e.g. "explorer-viewlet")
@@ -107,7 +113,7 @@ export class ViewContainer {
   (func(HTMLElement)->void)? renderBody = null;
   (func(int, int)->void)? layoutBody = null;
   (func()->void)? onShow = null;
-  init(string id, string title, string icon, string location, int order) {
+  init(string id, string title, string icon, ViewLocation location, int order) {
     this.id = id;
     this.title = title;
     this.icon = icon;
@@ -130,7 +136,7 @@ export Map<string, ViewContainer> viewContainers = new Map();
 export Map<string, ViewDescriptor> viewDescriptors = new Map();
 export Emitter<ViewContainer> onDidRegisterContainer = new Emitter();
 
-export ViewContainer registerViewContainer(string id, string title, string icon, string location, int order) {
+export ViewContainer registerViewContainer(string id, string title, string icon, ViewLocation location, int order) {
   ViewContainer c = new ViewContainer(id, title, icon, location, order);
   viewContainers.set(id, c);
   onDidRegisterContainer.fire(c);
@@ -148,7 +154,7 @@ export ViewDescriptor registerView(string id, string name, string containerId, s
   return d;
 }
 
-export ViewContainer[] containersAt(string location) {
+export ViewContainer[] containersAt(ViewLocation location) {
   ViewContainer[] out = [];
   for (string cid, ViewContainer c of viewContainers) {
     if (c.location == location) {
@@ -444,8 +450,13 @@ export class ContainerView {
   ViewPane? merged = null;              // the one shown view merged into the title
   ViewPane? lastMergedCollapsed = null;
   bool visible = false;
-  init(ViewContainer container, string kindClass) {
+  init(ViewContainer container, ViewLocation loc) {
     this.container = container;
+    string kindClass = match (loc) {
+      ViewLocation.Sidebar => "viewlet",
+      ViewLocation.Panel => "panel",
+      ViewLocation.AuxiliaryBar => "auxiliarybar"
+    };
     string cls = "composite " + kindClass;
     if (container.viewletClass.length > 0) {
       cls = cls + " " + container.viewletClass;
@@ -459,8 +470,8 @@ export class ContainerView {
     }
     PaneView pv = new PaneView(this.element);
     this.paneView = pv;
-    bool isPanel = kindClass == "panel";
-    if (kindClass != "viewlet") {
+    bool isPanel = loc == ViewLocation.Panel;
+    if (loc != ViewLocation.Sidebar) {
       pv.setOrientation(isPanel);
     }
     for (ViewDescriptor d of container.views) {

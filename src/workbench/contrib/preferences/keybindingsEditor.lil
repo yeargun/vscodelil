@@ -1,0 +1,1350 @@
+// Keyboard Shortcuts editor (vs/workbench/contrib/preferences/browser/keybindingsEditor.ts,
+// keybindingWidgets.ts, keybindingsEditorModel.ts): full UI table, live key recording modal
+// supporting 2-key chords, user keybindings.json persistence, and search filters.
+
+import { HTMLElement, HTMLInputElement, Event, KeyboardEvent, MouseEvent, WheelEvent, el, append, div, span, toggleClass, asKey, asMouse, asWheel, asInput, clearNode, document, window, navigator, setTimeout, clearTimeout } from "vscode-base/src/browser/dom";
+import { MenuEntry, menuItem, menuSeparator, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { matchesFuzzy } from "vscode-base/src/common/filters";
+import { sortBy, compareStrings } from "vscode-base/src/common/strings";
+import { jsonParse, jsonPretty, toStr, toArray } from "vscode-base/src/common/js";
+import { Command, Keybinding, commands, commandList, keybindings, registerCommand, registerKeybinding, normalizeKey, labelForKey, eventKeyName, eventChord, keyLabelParts } from "../../../platform/commands";
+import { invoke, onHost, readFile, writeFile } from "../../../base/host";
+import { openCustomEditor, openFile, CustomEditorInput, pinnedOptions } from "../../services/editorService";
+import { notifyInfo, notifyError } from "../../services/notification";
+
+extern JsValue globalThis;
+
+int ROW_HEIGHT = 24;
+int HEADER_HEIGHT = 28;
+int SCROLLBAR_HIDE_MS = 600;
+
+enum BindingSource { Default, User }
+enum ModalState { Closed, Recording }
+enum SortOrder { Alphabetical, Precedence }
+
+class UserRule {
+  string key;
+  string command;
+  string when;
+  init(string key, string command, string when) {
+    this.key = key;
+    this.command = command;
+    this.when = when;
+  }
+}
+
+// ---- user keybindings.json state ---------------------------------------------------------
+
+UserRule[] userRules = [];
+Keybinding[] appliedUserBindings = [];
+string userKeybindingsFile = "";
+bool userLoaded = false;
+KeybindingsEditorView? activeEditor = null;
+
+string stripJsonc(string text) {
+  string out = "";
+  int i = 0;
+  bool inStr = false;
+  while (i < text.length) {
+    string c = text.charAt(i);
+    if (inStr) {
+      out = out + c;
+      if (c == "\\" && i + 1 < text.length) {
+        out = out + text.charAt(i + 1);
+        i = i + 2;
+        continue;
+      }
+      if (c == "\"") {
+        inStr = false;
+      }
+      i = i + 1;
+      continue;
+    }
+    if (c == "\"") {
+      inStr = true;
+      out = out + c;
+      i = i + 1;
+      continue;
+    }
+    if (c == "/" && i + 1 < text.length && text.charAt(i + 1) == "/") {
+      while (i < text.length && text.charAt(i) != "\n") {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (c == "/" && i + 1 < text.length && text.charAt(i + 1) == "*") {
+      i = i + 2;
+      while (i + 1 < text.length && !(text.charAt(i) == "*" && text.charAt(i + 1) == "/")) {
+        i = i + 1;
+      }
+      i = i + 2;
+      continue;
+    }
+    out = out + c;
+    i = i + 1;
+  }
+  return out.replace(new Regex(",(\\s*[}\\]])", "g"), "$1");
+}
+
+bool isUserBinding(Keybinding kb) {
+  return appliedUserBindings.indexOf(kb) >= 0;
+}
+
+void syncAppliedUserBindings() {
+  for (Keybinding old of appliedUserBindings) {
+    int idx = keybindings.indexOf(old);
+    if (idx >= 0) {
+      keybindings.splice(idx, 1);
+    }
+  }
+  appliedUserBindings = [];
+  for (UserRule r of userRules) {
+    Keybinding kb = new Keybinding(normalizeKey(r.key), r.command, r.when, null as JsValue);
+    keybindings.push(kb);
+    appliedUserBindings.push(kb);
+  }
+}
+
+async string ensureKeybindingsPath() {
+  if (userKeybindingsFile.length > 0) {
+    return userKeybindingsFile;
+  }
+  JsValue p = await invoke("settings.keybindingsPath", null as JsValue);
+  if (p is string) {
+    userKeybindingsFile = p as JsValue as string;
+  }
+  return userKeybindingsFile;
+}
+
+async void loadUserKeybindings() {
+  try {
+    string path = await ensureKeybindingsPath();
+    if (path.length == 0) {
+      return;
+    }
+    string raw = await readFile(path);
+    string clean = stripJsonc(raw).trim();
+    UserRule[] next = [];
+    if (clean.length > 0) {
+      JsValue parsed = jsonParse(clean);
+      for (JsValue item of toArray(parsed)) {
+        if (!item.truthy()) {
+          continue;
+        }
+        string k = if (item.key is string) { normalizeKey(item.key as string) } else { "" };
+        string c = if (item.command is string) { (item.command as string).trim() } else { "" };
+        string w = if (item.when is string) { (item.when as string).trim() } else { "" };
+        if (c.length > 0) {
+          next.push(new UserRule(k, c, w));
+        }
+      }
+    }
+    userRules = next;
+    userLoaded = true;
+    syncAppliedUserBindings();
+    KeybindingsEditorView? v = activeEditor;
+    if (v != null) {
+      v.rebuild();
+    }
+  } catch (auto e) {
+    userLoaded = true;
+  }
+}
+
+async void persistUserKeybindings() {
+  syncAppliedUserBindings();
+  try {
+    string path = await ensureKeybindingsPath();
+    if (path.length == 0) {
+      return;
+    }
+    JsValue[] arr = [];
+    for (UserRule r of userRules) {
+      if (r.when.length > 0) {
+        arr.push(object { key: r.key, command: r.command, when: r.when });
+      } else {
+        arr.push(object { key: r.key, command: r.command });
+      }
+    }
+    string header = "// Place your key bindings in this file to override the defaults\n";
+    await writeFile(path, header + jsonPretty(arr as JsValue) + "\n");
+  } catch (auto e) {
+    notifyError("Failed to save keybindings.json: " + toStr(e as JsValue));
+  }
+}
+
+// ---- key rendering & recording helpers ---------------------------------------------------
+
+bool isModifierKeyName(string name) {
+  return name == "shiftleft" || name == "shiftright" || name == "controlleft" || name == "controlright" || name == "altleft" || name == "altright" || name == "metaleft" || name == "metaright" || name == "capslock" || name == "shift" || name == "control" || name == "alt" || name == "meta";
+}
+
+void renderKeyPills(HTMLElement parent, string key) {
+  clearNode(parent);
+  if (key.length == 0) {
+    return;
+  }
+  HTMLElement wrap = span(parent, "monaco-keybinding", "");
+  wrap.title = labelForKey(key);
+  string[] parts = keyLabelParts(key);
+  for (string p of parts) {
+    if (p == " ") {
+      span(wrap, "monaco-keybinding-key-chord-separator", "");
+    } else {
+      span(wrap, "monaco-keybinding-key", p);
+    }
+  }
+}
+
+string commandTitleOf(string cmdId) {
+  Command? c = commands.get(cmdId);
+  if (c != null) {
+    string lbl = c.label();
+    if (lbl.length > 0) {
+      return lbl;
+    }
+  }
+  return cmdId;
+}
+
+// ---- row template for virtualized table --------------------------------------------------
+
+class KbRowTemplate {
+  HTMLElement row;
+  HTMLElement editBtn;
+  HTMLElement cmdLabel;
+  HTMLElement cmdIdLabel;
+  HTMLElement keyCell;
+  HTMLElement whenWrap;
+  HTMLElement whenLabel;
+  HTMLElement sourceCell;
+  int boundIndex = -1;
+  init(HTMLElement parent) {
+    this.row = div(parent, "monaco-list-row");
+    this.row.setAttribute("role", "row");
+    HTMLElement tr = div(this.row, "monaco-table-tr");
+    HTMLElement td0 = div(tr, "monaco-table-td");
+    td0.setAttribute("data-col-index", "0");
+    this.editBtn = append(td0, el("a", "row-edit-btn codicon codicon-edit"));
+    this.editBtn.setAttribute("role", "button");
+    this.editBtn.setAttribute("title", "Change Keybinding");
+    HTMLElement td1 = div(tr, "monaco-table-td");
+    td1.setAttribute("data-col-index", "1");
+    HTMLElement cmdDiv = div(td1, "command");
+    this.cmdLabel = span(cmdDiv, "command-label", "");
+    this.cmdIdLabel = span(cmdDiv, "command-id-label", "");
+    HTMLElement td2 = div(tr, "monaco-table-td");
+    td2.setAttribute("data-col-index", "2");
+    this.keyCell = div(td2, "keybinding");
+    HTMLElement td3 = div(tr, "monaco-table-td");
+    td3.setAttribute("data-col-index", "3");
+    this.whenWrap = div(td3, "when");
+    this.whenLabel = span(this.whenWrap, "when-label code", "");
+    HTMLElement td4 = div(tr, "monaco-table-td");
+    td4.setAttribute("data-col-index", "4");
+    this.sourceCell = div(td4, "source");
+  }
+}
+
+// ---- the editor view ---------------------------------------------------------------------
+
+class KeybindingsEditorView {
+  HTMLElement root;
+  HTMLElement overlay;
+  HTMLElement modal;
+  HTMLInputElement modalInput;
+  HTMLElement modalOutput;
+  HTMLElement modalExisting;
+  HTMLElement header;
+  HTMLElement searchBox;
+  HTMLInputElement searchInput;
+  HTMLElement recordingBadge;
+  HTMLElement recordBtn;
+  HTMLElement sortBtn;
+  HTMLElement clearBtn;
+  HTMLElement openJsonBtn;
+  HTMLElement tableEl;
+  HTMLElement listEl;
+  HTMLElement scrollEl;
+  HTMLElement rowsEl;
+  HTMLElement vbar;
+  HTMLElement vslider;
+  HTMLElement emptyEl;
+
+  // Flat resolved model arrays
+  string[] rowCommand = [];
+  string[] rowTitle = [];
+  string[] rowKey = [];
+  string[] rowKeyLabel = [];
+  string[] rowWhen = [];
+  BindingSource[] rowSource = [];
+  int[] rowPrecedence = [];
+  int[] rowUserIdx = [];
+  int[] filtered = [];
+
+  KbRowTemplate[] pool = [];
+  int scrollTop = 0;
+  int listHeight = 400;
+  int selected = -1;
+  bool recordSearchKeys = false;
+  SortOrder sortOrder = SortOrder.Alphabetical;
+  ModalState modalState = ModalState.Closed;
+  int modalRow = -1;
+  string[] recordedChords = [];
+  string[] searchRecordedChords = [];
+  int editingWhenRow = -1;
+  int fadeTimer = 0;
+  bool disposed = false;
+  func(Event)->void captureHandler = (Event e) => {};
+
+  init(HTMLElement parent) {
+    KeybindingsEditorView self = this;
+    this.root = div(parent, "keybindings-editor");
+    this.root.setAttribute("role", "region");
+    this.root.setAttribute("aria-label", "Keyboard Shortcuts");
+
+    // Overlay + DefineKeybindingWidget modal
+    this.overlay = div(this.root, "overlay-container");
+    this.modal = div(this.overlay, "defineKeybindingWidget");
+    HTMLElement msg = div(this.modal, "message");
+    msg.textContent = "Press desired key combination and then press ENTER.";
+    HTMLElement mbox = div(this.modal, "monaco-inputbox");
+    HTMLElement mwrap = div(mbox, "ibwrapper");
+    this.modalInput = asInput(append(mwrap, el("input", "input")));
+    this.modalInput.setAttribute("type", "text");
+    this.modalInput.setAttribute("readonly", "true");
+    this.modalInput.setAttribute("aria-label", "Press desired key combination and then press ENTER.");
+    this.modalOutput = div(this.modal, "output");
+    this.modalExisting = div(this.modal, "existing");
+
+    this.overlay.addEventListener("mousedown", (Event e) => {
+      if (e.target == self.overlay as JsValue) {
+        self.closeModal();
+      }
+    });
+
+    // Header
+    this.header = div(this.root, "keybindings-header");
+    HTMLElement searchContainer = div(this.header, "search-container");
+    this.searchBox = div(searchContainer, "monaco-inputbox idle");
+    HTMLElement swrap = div(this.searchBox, "ibwrapper");
+    this.searchInput = asInput(append(swrap, el("input", "input")));
+    this.searchInput.setAttribute("type", "text");
+    this.searchInput.setAttribute("spellcheck", "false");
+    this.searchInput.setAttribute("placeholder", "Type to search in keybindings");
+    this.searchInput.setAttribute("aria-label", "Type to search in keybindings");
+
+    HTMLElement actions = div(searchContainer, "keybindings-search-actions-container");
+    this.recordingBadge = div(actions, "recording-badge monaco-count-badge long disabled");
+    this.recordingBadge.textContent = "Recording Keys";
+    HTMLElement ab = div(actions, "monaco-action-bar");
+    HTMLElement ul = append(ab, el("ul", "actions-container"));
+    ul.setAttribute("role", "toolbar");
+
+    this.recordBtn = this.addHeaderAction(ul, "codicon codicon-record-keys monaco-custom-toggle", "Record Keys", () => {
+      self.setRecordSearch(!self.recordSearchKeys);
+    });
+    this.sortBtn = this.addHeaderAction(ul, "codicon codicon-sort-precedence monaco-custom-toggle", "Sort by Precedence (Highest first)", () => {
+      self.sortOrder = if (self.sortOrder == SortOrder.Alphabetical) { SortOrder.Precedence } else { SortOrder.Alphabetical };
+      toggleClass(self.sortBtn, "checked", self.sortOrder == SortOrder.Precedence);
+      self.sortBtn.setAttribute("aria-pressed", if (self.sortOrder == SortOrder.Precedence) { "true" } else { "false" });
+      self.applyFilter();
+    });
+    this.clearBtn = this.addHeaderAction(ul, "codicon codicon-clear-all disabled", "Clear Keybindings Search Input", () => {
+      if (self.searchInput.value.length > 0) {
+        self.searchInput.value = "";
+        self.searchRecordedChords = [];
+        self.updateClearBtn();
+        self.applyFilter();
+        self.searchInput.focus();
+      }
+    });
+    this.openJsonBtn = this.addHeaderAction(ul, "codicon codicon-go-to-file", "Open Keyboard Shortcuts (JSON)", () => {
+      openKeybindingsJson();
+    });
+
+    // Body + Table
+    HTMLElement body = div(this.root, "keybindings-body");
+    HTMLElement tc = div(body, "keybindings-table-container");
+    this.tableEl = div(tc, "monaco-table");
+    this.tableEl.setAttribute("role", "table");
+
+    HTMLElement thead = div(this.tableEl, "monaco-table-header");
+    thead.setAttribute("role", "row");
+    this.addHeaderCol(thead, "0", "");
+    this.addHeaderCol(thead, "1", "Command");
+    this.addHeaderCol(thead, "2", "Keybinding");
+    this.addHeaderCol(thead, "3", "When");
+    this.addHeaderCol(thead, "4", "Source");
+
+    this.listEl = div(this.tableEl, "monaco-list mouse-support");
+    this.listEl.tabIndex = 0;
+    this.listEl.setAttribute("role", "rowgroup");
+    this.listEl.setAttribute("aria-label", "Keybindings");
+    this.scrollEl = div(this.listEl, "monaco-scrollable-element mac");
+    this.rowsEl = div(this.scrollEl, "monaco-list-rows");
+    this.vbar = div(this.scrollEl, "invisible scrollbar vertical");
+    this.vbar.setAttribute("style", "position: absolute; width: 8px; right: 0px; top: 0px;");
+    this.vslider = div(this.vbar, "slider");
+    this.vslider.setAttribute("style", "position: absolute; top: 0px; left: 0px; width: 8px;");
+    this.emptyEl = div(this.scrollEl, "kb-empty-state");
+    this.emptyEl.style.display = "none";
+    this.emptyEl.textContent = "No keybindings found.";
+
+    // Wire events
+    this.searchInput.addEventListener("input", (Event e) => {
+      if (!self.recordSearchKeys) {
+        self.updateClearBtn();
+        self.applyFilter();
+      }
+    });
+    this.searchInput.addEventListener("focus", (Event e) => {
+      self.searchBox.classList.add("synthetic-focus");
+    });
+    this.searchInput.addEventListener("blur", (Event e) => {
+      self.searchBox.classList.remove("synthetic-focus");
+      if (self.recordSearchKeys) {
+        self.setRecordSearch(false);
+      }
+    });
+    this.searchInput.addEventListener("keydown", (Event e) => {
+      if (self.recordSearchKeys) {
+        return;
+      }
+      KeyboardEvent k = asKey(e);
+      if (k.key == "ArrowDown" && self.filtered.length > 0) {
+        e.preventDefault();
+        self.selectRow(0, true);
+      } else if (k.key == "Escape" && self.searchInput.value.length > 0) {
+        e.preventDefault();
+        self.searchInput.value = "";
+        self.updateClearBtn();
+        self.applyFilter();
+      }
+    });
+
+    this.listEl.addEventListener("focus", (Event e) => { self.tableEl.classList.add("focused"); });
+    this.listEl.addEventListener("blur", (Event e) => { self.tableEl.classList.remove("focused"); });
+    this.listEl.addEventListener("keydown", (Event e) => {
+      if (self.editingWhenRow >= 0 || self.modalState != ModalState.Closed) {
+        return;
+      }
+      KeyboardEvent k = asKey(e);
+      if (k.key == "ArrowDown") {
+        e.preventDefault();
+        self.selectRow(if (self.selected < 0) { 0 } else { self.selected + 1 }, false);
+      } else if (k.key == "ArrowUp") {
+        e.preventDefault();
+        self.selectRow(if (self.selected <= 0) { 0 } else { self.selected - 1 }, false);
+      } else if (k.key == "PageDown") {
+        e.preventDefault();
+        int step = if (self.listHeight > ROW_HEIGHT) { self.listHeight / ROW_HEIGHT } else { 10 };
+        self.selectRow(self.selected + step, false);
+      } else if (k.key == "PageUp") {
+        e.preventDefault();
+        int step = if (self.listHeight > ROW_HEIGHT) { self.listHeight / ROW_HEIGHT } else { 10 };
+        self.selectRow(if (self.selected - step < 0) { 0 } else { self.selected - step }, false);
+      } else if (k.key == "Enter" && self.selected >= 0) {
+        e.preventDefault();
+        self.openModalForFiltered(self.selected);
+      } else if ((k.key == "Delete" || k.key == "Backspace") && self.selected >= 0) {
+        e.preventDefault();
+        self.removeBindingAt(self.filtered[self.selected]);
+      }
+    });
+
+    this.scrollEl.addEventListener("wheel", (Event e) => {
+      int max = self.maxScroll();
+      if (max <= 0) {
+        return;
+      }
+      e.preventDefault();
+      WheelEvent w = asWheel(e);
+      self.setScrollTop(self.scrollTop + (w.deltaY as JsValue as int));
+    });
+
+    this.rowsEl.addEventListener("mousedown", (Event e) => {
+      if (self.editingWhenRow >= 0) {
+        JsValue t0 = (e as JsValue).target;
+        if (t0.closest(".when-input").truthy()) {
+          return;
+        }
+        self.cancelEditWhen();
+      }
+      int idx = self.rowIndexFromTarget((e as JsValue).target);
+      if (idx >= 0) {
+        self.selected = idx;
+        self.renderRows();
+        self.listEl.focus();
+      }
+    });
+
+    this.rowsEl.addEventListener("click", (Event e) => {
+      JsValue t = (e as JsValue).target;
+      int idx = self.rowIndexFromTarget(t);
+      if (idx < 0) {
+        return;
+      }
+      if (t.closest(".row-edit-btn").truthy()) {
+        e.preventDefault();
+        e.stopPropagation();
+        self.openModalForFiltered(idx);
+      }
+    });
+
+    this.rowsEl.addEventListener("dblclick", (Event e) => {
+      JsValue t = (e as JsValue).target;
+      if (t.closest(".when-input").truthy()) {
+        return;
+      }
+      int idx = self.rowIndexFromTarget(t);
+      if (idx >= 0) {
+        e.preventDefault();
+        self.openModalForFiltered(idx);
+      }
+    });
+
+    this.rowsEl.addEventListener("contextmenu", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      int idx = self.rowIndexFromTarget((e as JsValue).target);
+      if (idx < 0 || idx >= self.filtered.length) {
+        return;
+      }
+      self.selected = idx;
+      self.renderRows();
+      MouseEvent m = asMouse(e);
+      self.showRowContextMenu(idx, m.clientX as JsValue as int, m.clientY as JsValue as int);
+    });
+
+    // Window capture listener intercepts keystrokes BEFORE document's installKeyboardDispatcher
+    this.captureHandler = (Event ev) => {
+      self.onCaptureKeydown(asKey(ev));
+    };
+    (globalThis.window as JsValue).addEventListener("keydown", this.captureHandler as JsValue, true);
+
+    this.rebuild();
+  }
+
+  HTMLElement addHeaderAction(HTMLElement ul, string cls, string title, func()->void onClick) {
+    HTMLElement li = append(ul, el("li", "action-item"));
+    li.setAttribute("role", "presentation");
+    HTMLElement a = append(li, el("a", "action-label " + cls));
+    a.setAttribute("role", "button");
+    a.tabIndex = 0;
+    a.title = title;
+    a.setAttribute("aria-label", title);
+    a.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onClick();
+    });
+    return a;
+  }
+
+  void addHeaderCol(HTMLElement tr, string idx, string text) {
+    HTMLElement th = div(tr, "monaco-table-th");
+    th.setAttribute("data-col-index", idx);
+    th.setAttribute("role", "columnheader");
+    th.textContent = text;
+  }
+
+  void dispose() {
+    this.disposed = true;
+    (globalThis.window as JsValue).removeEventListener("keydown", this.captureHandler as JsValue, true);
+    if (activeEditor == this) {
+      activeEditor = null;
+    }
+  }
+
+  void focus() {
+    this.searchInput.focus();
+  }
+
+  void setQuery(string q) {
+    this.searchInput.value = q;
+    this.updateClearBtn();
+    this.applyFilter();
+  }
+
+  void updateClearBtn() {
+    bool empty = this.searchInput.value.length == 0;
+    toggleClass(this.clearBtn, "disabled", empty);
+  }
+
+  void setRecordSearch(bool on) {
+    this.recordSearchKeys = on;
+    this.searchRecordedChords = [];
+    toggleClass(this.recordBtn, "checked", on);
+    toggleClass(this.recordingBadge, "disabled", !on);
+    this.recordBtn.setAttribute("aria-pressed", if (on) { "true" } else { "false" });
+    this.searchInput.setAttribute("placeholder", if (on) { "Recording Keys. Press Escape to exit" } else { "Type to search in keybindings" });
+    if (on) {
+      this.searchInput.focus();
+    }
+  }
+
+  void layout(int width, int height) {
+    int headerH = this.header.offsetHeight;
+    if (headerH <= 0) {
+      headerH = 38;
+    }
+    int avail = height - 11 - headerH - HEADER_HEIGHT;
+    if (avail < 60) {
+      avail = 60;
+    }
+    this.listHeight = avail;
+    this.vbar.style.height = `${avail}px`;
+    this.renderRows();
+  }
+
+  // ---- model building ------------------------------------------------------------------
+
+  bool isRemovedByUser(string cmdId, string key, string when) {
+    string neg = "-" + cmdId;
+    for (UserRule r of userRules) {
+      if (r.command == neg) {
+        bool keyMatch = r.key.length == 0 || r.key == key;
+        bool whenMatch = r.when.length == 0 || r.when == when;
+        if (keyMatch && whenMatch) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  void rebuild() {
+    this.rowCommand = [];
+    this.rowTitle = [];
+    this.rowKey = [];
+    this.rowKeyLabel = [];
+    this.rowWhen = [];
+    this.rowSource = [];
+    this.rowPrecedence = [];
+    this.rowUserIdx = [];
+
+    Map<string, bool> boundCommands = new Map();
+    Map<string, bool> seenDefaults = new Map();
+    int prec = 1;
+
+    // 1. Default keybindings (not user-applied and not removed by -command rule)
+    for (Keybinding kb of keybindings) {
+      if (isUserBinding(kb)) {
+        continue;
+      }
+      if (kb.command.startsWith("-")) {
+        continue;
+      }
+      if (this.isRemovedByUser(kb.command, kb.key, kb.when)) {
+        continue;
+      }
+      string dedupKey = kb.command + "\t" + kb.key + "\t" + kb.when;
+      if (seenDefaults.has(dedupKey)) {
+        continue;
+      }
+      seenDefaults.set(dedupKey, true);
+      boundCommands.set(kb.command, true);
+      this.pushEntry(kb.command, kb.key, kb.when, BindingSource.Default, prec, -1);
+      prec = prec + 1;
+    }
+
+    // 2. Active user keybindings (higher precedence than defaults)
+    for (int ui = 0; ui < userRules.length; ui++) {
+      UserRule r = userRules[ui];
+      if (r.command.startsWith("-")) {
+        continue;
+      }
+      boundCommands.set(r.command, true);
+      this.pushEntry(r.command, normalizeKey(r.key), r.when, BindingSource.User, 100000 + ui, ui);
+    }
+
+    // 3. All registered commands without any active keybinding
+    for (Command c of commandList) {
+      if (c.id.length == 0 || boundCommands.has(c.id)) {
+        continue;
+      }
+      if (!c.palette && c.title.length == 0) {
+        continue;
+      }
+      this.pushEntry(c.id, "", "", BindingSource.Default, 0, -1);
+    }
+
+    this.applyFilter();
+  }
+
+  void pushEntry(string cmd, string key, string when, BindingSource src, int prec, int userIdx) {
+    this.rowCommand.push(cmd);
+    this.rowTitle.push(commandTitleOf(cmd));
+    this.rowKey.push(key);
+    this.rowKeyLabel.push(if (key.length > 0) { labelForKey(key) } else { "" });
+    this.rowWhen.push(when);
+    this.rowSource.push(src);
+    this.rowPrecedence.push(prec);
+    this.rowUserIdx.push(userIdx);
+  }
+
+  // ---- search & sort -------------------------------------------------------------------
+
+  void applyFilter() {
+    string raw = this.searchInput.value.trim();
+    string lower = raw.toLowerCase();
+    int sourceFilter = 0; // 0 = any, 1 = user, 2 = default
+    string keyFilter = "";
+    string textFilter = lower;
+
+    if (textFilter.includes("@source:user")) {
+      sourceFilter = 1;
+      textFilter = textFilter.split("@source:user").join("").trim();
+    } else if (textFilter.includes("@source:default")) {
+      sourceFilter = 2;
+      textFilter = textFilter.split("@source:default").join("").trim();
+    }
+
+    int kbIdx = textFilter.indexOf("@keybinding:");
+    if (kbIdx >= 0) {
+      string after = textFilter.slice(kbIdx + 12).trim();
+      if (after.startsWith("\"")) {
+        int endQ = after.indexOf("\"", 1);
+        if (endQ > 1) {
+          keyFilter = normalizeKey(after.slice(1, endQ));
+          textFilter = (textFilter.slice(0, kbIdx) + " " + after.slice(endQ + 1)).trim();
+        } else {
+          keyFilter = normalizeKey(after.slice(1));
+          textFilter = textFilter.slice(0, kbIdx).trim();
+        }
+      } else {
+        int sp = after.indexOf(" ");
+        if (sp > 0) {
+          keyFilter = normalizeKey(after.slice(0, sp));
+          textFilter = (textFilter.slice(0, kbIdx) + " " + after.slice(sp + 1)).trim();
+        } else {
+          keyFilter = normalizeKey(after);
+          textFilter = textFilter.slice(0, kbIdx).trim();
+        }
+      }
+    } else if (textFilter.startsWith("\"") && textFilter.endsWith("\"") && textFilter.length >= 2) {
+      keyFilter = normalizeKey(textFilter.slice(1, textFilter.length - 1));
+      textFilter = "";
+    }
+
+    int[] matches = [];
+    int n = this.rowCommand.length;
+    for (int i = 0; i < n; i++) {
+      if (sourceFilter == 1 && this.rowSource[i] != BindingSource.User) {
+        continue;
+      }
+      if (sourceFilter == 2 && this.rowSource[i] != BindingSource.Default) {
+        continue;
+      }
+      if (keyFilter.length > 0) {
+        string rk = this.rowKey[i];
+        string rl = this.rowKeyLabel[i].toLowerCase();
+        if (rk.length == 0 || (!rk.includes(keyFilter) && !rl.includes(keyFilter))) {
+          continue;
+        }
+      }
+      if (textFilter.length > 0) {
+        string title = this.rowTitle[i];
+        string cmd = this.rowCommand[i];
+        string rk = this.rowKey[i];
+        string rl = this.rowKeyLabel[i];
+        string wh = this.rowWhen[i];
+        bool ok = title.toLowerCase().includes(textFilter)
+          || cmd.toLowerCase().includes(textFilter)
+          || rk.includes(textFilter)
+          || rl.toLowerCase().includes(textFilter)
+          || wh.toLowerCase().includes(textFilter)
+          || matchesFuzzy(textFilter, title, true) != null
+          || matchesFuzzy(textFilter, cmd, true) != null;
+        if (!ok) {
+          continue;
+        }
+      }
+      matches.push(i);
+    }
+
+    KeybindingsEditorView self = this;
+    if (this.sortOrder == SortOrder.Precedence) {
+      this.filtered = sortBy(matches, (int a, int b) => {
+        int pa = self.rowPrecedence[a];
+        int pb = self.rowPrecedence[b];
+        if (pa != pb) {
+          return pb - pa;
+        }
+        return compareStrings(self.rowTitle[a].toLowerCase(), self.rowTitle[b].toLowerCase());
+      });
+    } else {
+      this.filtered = sortBy(matches, (int a, int b) => {
+        bool ha = self.rowKey[a].length > 0;
+        bool hb = self.rowKey[b].length > 0;
+        if (ha != hb) {
+          return if (ha) { -1 } else { 1 };
+        }
+        return compareStrings(self.rowTitle[a].toLowerCase(), self.rowTitle[b].toLowerCase());
+      });
+    }
+
+    if (this.selected >= this.filtered.length) {
+      this.selected = this.filtered.length - 1;
+    }
+    this.scrollTop = 0;
+    this.editingWhenRow = -1;
+    this.emptyEl.style.display = if (this.filtered.length == 0) { "" } else { "none" };
+    this.renderRows();
+  }
+
+  // ---- virtualized rendering -----------------------------------------------------------
+
+  int maxScroll() {
+    int m = this.filtered.length * ROW_HEIGHT - this.listHeight;
+    return if (m < 0) { 0 } else { m };
+  }
+
+  void setScrollTop(int y) {
+    int m = this.maxScroll();
+    int ny = if (y > m) { m } else { y };
+    if (ny < 0) {
+      ny = 0;
+    }
+    this.scrollTop = ny;
+    this.vbar.className = "visible scrollbar vertical";
+    KeybindingsEditorView self = this;
+    clearTimeout(this.fadeTimer);
+    this.fadeTimer = setTimeout(() => {
+      self.vbar.className = "invisible scrollbar vertical fade";
+    }, SCROLLBAR_HIDE_MS);
+    this.renderRows();
+  }
+
+  void selectRow(int idx, bool focusList) {
+    if (this.filtered.length == 0) {
+      return;
+    }
+    int target = idx;
+    if (target < 0) {
+      target = 0;
+    }
+    if (target >= this.filtered.length) {
+      target = this.filtered.length - 1;
+    }
+    this.selected = target;
+    int top = target * ROW_HEIGHT;
+    if (top < this.scrollTop) {
+      this.scrollTop = top;
+    } else if (top + ROW_HEIGHT > this.scrollTop + this.listHeight) {
+      this.scrollTop = top + ROW_HEIGHT - this.listHeight;
+    }
+    if (focusList) {
+      this.listEl.focus();
+    }
+    this.renderRows();
+  }
+
+  int rowIndexFromTarget(JsValue t) {
+    if (!t.truthy() || !t.closest.truthy()) {
+      return -1;
+    }
+    JsValue row = t.closest(".monaco-list-row");
+    if (!row.truthy()) {
+      return -1;
+    }
+    string attr = toStr(row.getAttribute("data-index"));
+    if (attr.length == 0 || attr == "null") {
+      return -1;
+    }
+    return globalThis.parseInt(attr, 10) as JsValue as int;
+  }
+
+  void updateScrollbar() {
+    int contentH = this.filtered.length * ROW_HEIGHT;
+    if (contentH > this.listHeight && this.listHeight > 0) {
+      int size = (this.listHeight * this.listHeight) / contentH;
+      if (size < 20) {
+        size = 20;
+      }
+      int pos = (this.scrollTop * (this.listHeight - size)) / (contentH - this.listHeight);
+      this.vslider.style.height = `${size}px`;
+      this.vslider.style.transform = `translate3d(0px, ${pos}px, 0px)`;
+    } else {
+      this.vslider.style.height = "0px";
+    }
+  }
+
+  void renderRows() {
+    int total = this.filtered.length;
+    this.rowsEl.style.height = `${total * ROW_HEIGHT}px`;
+    this.rowsEl.style.top = `${-this.scrollTop}px`;
+    this.updateScrollbar();
+
+    if (total == 0) {
+      for (KbRowTemplate tpl of this.pool) {
+        tpl.row.remove();
+        tpl.boundIndex = -1;
+      }
+      return;
+    }
+
+    int first = this.scrollTop / ROW_HEIGHT;
+    int last = (this.scrollTop + this.listHeight) / ROW_HEIGHT + 1;
+    if (last >= total) {
+      last = total - 1;
+    }
+    int need = last - first + 1;
+    while (this.pool.length < need) {
+      KbRowTemplate t = new KbRowTemplate(this.rowsEl);
+      t.row.remove();
+      this.pool.push(t);
+    }
+
+    for (int k = 0; k < this.pool.length; k++) {
+      KbRowTemplate tpl = this.pool[k];
+      if (k >= need) {
+        if (tpl.boundIndex >= 0) {
+          tpl.row.remove();
+          tpl.boundIndex = -1;
+        }
+        continue;
+      }
+      int visIdx = first + k;
+      int entryIdx = this.filtered[visIdx];
+      tpl.boundIndex = visIdx;
+      tpl.row.style.top = `${visIdx * ROW_HEIGHT}px`;
+      tpl.row.setAttribute("data-index", "" + visIdx);
+      tpl.row.setAttribute("data-parity", if (visIdx % 2 == 0) { "even" } else { "odd" });
+      bool isSel = visIdx == this.selected;
+      toggleClass(tpl.row, "selected", isSel);
+      toggleClass(tpl.row, "focused", isSel);
+
+      string cmd = this.rowCommand[entryIdx];
+      string title = this.rowTitle[entryIdx];
+      string key = this.rowKey[entryIdx];
+      string when = this.rowWhen[entryIdx];
+      BindingSource src = this.rowSource[entryIdx];
+
+      tpl.editBtn.className = if (key.length > 0) { "row-edit-btn codicon codicon-edit" } else { "row-edit-btn codicon codicon-add" };
+      tpl.editBtn.title = if (key.length > 0) { "Change Keybinding" } else { "Add Keybinding" };
+      tpl.cmdLabel.textContent = title;
+      tpl.cmdLabel.title = title + " (" + cmd + ")";
+      string qLower = this.searchInput.value.trim().toLowerCase();
+      bool showId = title != cmd && qLower.length > 0 && !title.toLowerCase().includes(qLower) && cmd.toLowerCase().includes(qLower);
+      if (showId) {
+        tpl.cmdIdLabel.textContent = cmd;
+        tpl.cmdIdLabel.style.display = "";
+      } else {
+        tpl.cmdIdLabel.textContent = "";
+        tpl.cmdIdLabel.style.display = "none";
+      }
+
+      renderKeyPills(tpl.keyCell, key);
+
+      if (this.editingWhenRow == visIdx) {
+        this.mountWhenInput(tpl.whenWrap, tpl.whenLabel, entryIdx);
+      } else {
+        HTMLElement? existingInp = tpl.whenWrap.querySelector(".when-input");
+        if (existingInp != null) {
+          existingInp.remove();
+        }
+        tpl.whenLabel.style.display = "";
+        tpl.whenLabel.textContent = if (when.length > 0) { when } else { "—" };
+        tpl.whenLabel.title = when;
+      }
+
+      tpl.sourceCell.textContent = match (src) {
+        BindingSource.Default => "Default",
+        BindingSource.User => "User"
+      };
+
+      if ((tpl.row as JsValue).parentNode != (this.rowsEl as JsValue)) {
+        append(this.rowsEl, tpl.row);
+      }
+    }
+  }
+
+  // ---- key recording modal & capture ---------------------------------------------------
+
+  void openModalForFiltered(int visIdx) {
+    if (visIdx < 0 || visIdx >= this.filtered.length) {
+      return;
+    }
+    this.selected = visIdx;
+    this.modalRow = this.filtered[visIdx];
+    this.modalState = ModalState.Recording;
+    this.recordedChords = [];
+    this.modalInput.value = "";
+    clearNode(this.modalOutput);
+    clearNode(this.modalExisting);
+    this.overlay.classList.add("visible");
+    KeybindingsEditorView self = this;
+    setTimeout(() => { self.modalInput.focus(); }, 0);
+  }
+
+  void closeModal() {
+    this.modalState = ModalState.Closed;
+    this.modalRow = -1;
+    this.recordedChords = [];
+    this.overlay.classList.remove("visible");
+    this.listEl.focus();
+  }
+
+  int countConflicts(string normKey) {
+    int count = 0;
+    for (int i = 0; i < this.rowKey.length; i++) {
+      if (this.rowKey[i] == normKey) {
+        count = count + 1;
+      }
+    }
+    return count;
+  }
+
+  void paintRecordedModal() {
+    string joined = this.recordedChords.join(" ");
+    this.modalInput.value = joined;
+    clearNode(this.modalOutput);
+    clearNode(this.modalExisting);
+    if (this.recordedChords.length > 0) {
+      renderKeyPills(this.modalOutput, this.recordedChords[0]);
+      if (this.recordedChords.length > 1) {
+        span(this.modalOutput, "", "chord to");
+        renderKeyPills(this.modalOutput, this.recordedChords[1]);
+      }
+      int conflicts = this.countConflicts(joined);
+      if (conflicts > 0) {
+        string txt = if (conflicts == 1) { "1 existing command has this keybinding" } else { `${conflicts} existing commands have this keybinding` };
+        HTMLElement link = span(this.modalExisting, "existingText", txt);
+        KeybindingsEditorView self = this;
+        string q = "\"" + joined + "\"";
+        link.addEventListener("mousedown", (Event e) => { e.preventDefault(); });
+        link.addEventListener("click", (Event e) => {
+          self.closeModal();
+          self.setQuery(q);
+        });
+      }
+    }
+  }
+
+  void onCaptureKeydown(KeyboardEvent e) {
+    if (this.disposed) {
+      return;
+    }
+    if (this.modalState == ModalState.Recording) {
+      e.preventDefault();
+      e.stopPropagation();
+      (e as JsValue).stopImmediatePropagation();
+      string name = eventKeyName(e);
+      if (isModifierKeyName(name)) {
+        return;
+      }
+      if (name == "escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (this.recordedChords.length > 0) {
+          this.recordedChords = [];
+          this.paintRecordedModal();
+        } else {
+          this.closeModal();
+        }
+        return;
+      }
+      if (name == "enter" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (this.recordedChords.length > 0 && this.modalRow >= 0) {
+          string newKey = normalizeKey(this.recordedChords.join(" "));
+          int entryIdx = this.modalRow;
+          this.closeModal();
+          this.changeBindingAt(entryIdx, newKey);
+        } else {
+          this.closeModal();
+        }
+        return;
+      }
+      string chord = eventChord(e);
+      if (this.recordedChords.length >= 2) {
+        this.recordedChords = [chord];
+      } else {
+        this.recordedChords.push(chord);
+      }
+      this.paintRecordedModal();
+      return;
+    }
+
+    if (this.recordSearchKeys && (document as JsValue).activeElement == (this.searchInput as JsValue)) {
+      e.preventDefault();
+      e.stopPropagation();
+      (e as JsValue).stopImmediatePropagation();
+      string name = eventKeyName(e);
+      if (isModifierKeyName(name)) {
+        return;
+      }
+      if (name == "escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        this.setRecordSearch(false);
+        return;
+      }
+      string chord = eventChord(e);
+      if (this.searchRecordedChords.length >= 2) {
+        this.searchRecordedChords = [chord];
+      } else {
+        this.searchRecordedChords.push(chord);
+      }
+      this.searchInput.value = "\"" + this.searchRecordedChords.join(" ") + "\"";
+      this.updateClearBtn();
+      this.applyFilter();
+    }
+  }
+
+  // ---- mutations (change / remove / when / reset) --------------------------------------
+
+  void changeBindingAt(int entryIdx, string newKey) {
+    if (entryIdx < 0 || entryIdx >= this.rowCommand.length) {
+      return;
+    }
+    string cmd = this.rowCommand[entryIdx];
+    string oldKey = this.rowKey[entryIdx];
+    string when = this.rowWhen[entryIdx];
+    BindingSource src = this.rowSource[entryIdx];
+    int uIdx = this.rowUserIdx[entryIdx];
+
+    if (src == BindingSource.User && uIdx >= 0 && uIdx < userRules.length) {
+      userRules[uIdx].key = newKey;
+    } else {
+      if (oldKey.length > 0) {
+        userRules.push(new UserRule(oldKey, "-" + cmd, when));
+      }
+      userRules.push(new UserRule(newKey, cmd, when));
+    }
+    persistUserKeybindings();
+    this.rebuild();
+  }
+
+  void removeBindingAt(int entryIdx) {
+    if (entryIdx < 0 || entryIdx >= this.rowCommand.length) {
+      return;
+    }
+    string cmd = this.rowCommand[entryIdx];
+    string oldKey = this.rowKey[entryIdx];
+    string when = this.rowWhen[entryIdx];
+    if (oldKey.length == 0) {
+      return;
+    }
+    BindingSource src = this.rowSource[entryIdx];
+    int uIdx = this.rowUserIdx[entryIdx];
+    if (src == BindingSource.User && uIdx >= 0 && uIdx < userRules.length) {
+      userRules.splice(uIdx, 1);
+    } else {
+      userRules.push(new UserRule(oldKey, "-" + cmd, when));
+    }
+    persistUserKeybindings();
+    this.rebuild();
+  }
+
+  void updateWhenAt(int entryIdx, string newWhen) {
+    if (entryIdx < 0 || entryIdx >= this.rowCommand.length) {
+      return;
+    }
+    string cmd = this.rowCommand[entryIdx];
+    string oldKey = this.rowKey[entryIdx];
+    string oldWhen = this.rowWhen[entryIdx];
+    if (oldKey.length == 0 || oldWhen == newWhen) {
+      return;
+    }
+    BindingSource src = this.rowSource[entryIdx];
+    int uIdx = this.rowUserIdx[entryIdx];
+    if (src == BindingSource.User && uIdx >= 0 && uIdx < userRules.length) {
+      userRules[uIdx].when = newWhen;
+    } else {
+      userRules.push(new UserRule(oldKey, "-" + cmd, oldWhen));
+      userRules.push(new UserRule(oldKey, cmd, newWhen));
+    }
+    persistUserKeybindings();
+    this.rebuild();
+  }
+
+  void resetBindingAt(int entryIdx) {
+    if (entryIdx < 0 || entryIdx >= this.rowCommand.length) {
+      return;
+    }
+    string cmd = this.rowCommand[entryIdx];
+    string neg = "-" + cmd;
+    UserRule[] kept = [];
+    bool changed = false;
+    for (UserRule r of userRules) {
+      if (r.command == cmd || r.command == neg) {
+        changed = true;
+      } else {
+        kept.push(r);
+      }
+    }
+    if (changed) {
+      userRules = kept;
+      persistUserKeybindings();
+      this.rebuild();
+    }
+  }
+
+  // ---- inline When editor --------------------------------------------------------------
+
+  void startEditWhen(int visIdx) {
+    if (visIdx < 0 || visIdx >= this.filtered.length) {
+      return;
+    }
+    int entryIdx = this.filtered[visIdx];
+    if (this.rowKey[entryIdx].length == 0) {
+      notifyInfo("Assign a keybinding first before setting a When expression.");
+      return;
+    }
+    this.editingWhenRow = visIdx;
+    this.renderRows();
+  }
+
+  void cancelEditWhen() {
+    if (this.editingWhenRow >= 0) {
+      this.editingWhenRow = -1;
+      this.renderRows();
+    }
+  }
+
+  void mountWhenInput(HTMLElement wrap, HTMLElement label, int entryIdx) {
+    label.style.display = "none";
+    HTMLElement? existing = wrap.querySelector(".when-input");
+    if (existing != null) {
+      return;
+    }
+    HTMLInputElement inp = asInput(append(wrap, el("input", "when-input")));
+    inp.setAttribute("type", "text");
+    inp.value = this.rowWhen[entryIdx];
+    KeybindingsEditorView self = this;
+    inp.addEventListener("keydown", (Event e) => {
+      e.stopPropagation();
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter") {
+        e.preventDefault();
+        string val = inp.value.trim();
+        self.editingWhenRow = -1;
+        self.updateWhenAt(entryIdx, val);
+      } else if (k.key == "Escape") {
+        e.preventDefault();
+        self.cancelEditWhen();
+      }
+    });
+    setTimeout(() => {
+      inp.focus();
+      inp.select();
+    }, 0);
+  }
+
+  // ---- context menu --------------------------------------------------------------------
+
+  void showRowContextMenu(int visIdx, int cx, int cy) {
+    int entryIdx = this.filtered[visIdx];
+    string cmd = this.rowCommand[entryIdx];
+    string title = this.rowTitle[entryIdx];
+    string key = this.rowKey[entryIdx];
+    string when = this.rowWhen[entryIdx];
+    BindingSource src = this.rowSource[entryIdx];
+    KeybindingsEditorView self = this;
+
+    MenuEntry change = menuItem("Change Keybinding", () => { self.openModalForFiltered(visIdx); });
+    MenuEntry remove = menuItem("Remove Keybinding", () => { self.removeBindingAt(entryIdx); });
+    remove.enabled = key.length > 0;
+    MenuEntry changeWhen = menuItem("Change When Expression", () => { self.startEditWhen(visIdx); });
+    changeWhen.enabled = key.length > 0;
+    MenuEntry reset = menuItem("Reset Keybinding", () => { self.resetBindingAt(entryIdx); });
+    reset.enabled = src == BindingSource.User || this.hasUserOverrideFor(cmd);
+
+    MenuEntry[] items = [
+      change,
+      remove,
+      changeWhen,
+      reset,
+      menuSeparator(),
+      menuItem("Copy", () => {
+        JsValue obj = if (when.length > 0) { object { key: key, command: cmd, when: when } } else { object { key: key, command: cmd } };
+        navigator.clipboard.writeText(jsonPretty(obj));
+      }),
+      menuItem("Copy Command ID", () => { navigator.clipboard.writeText(cmd); }),
+      menuItem("Copy Command Title", () => { navigator.clipboard.writeText(title); })
+    ];
+    showContextMenu(items, cx, cy);
+  }
+
+  bool hasUserOverrideFor(string cmd) {
+    string neg = "-" + cmd;
+    for (UserRule r of userRules) {
+      if (r.command == cmd || r.command == neg) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+// ---- commands & entry points -------------------------------------------------------------
+
+async void openKeybindingsJson() {
+  string path = await ensureKeybindingsPath();
+  if (path.length > 0) {
+    openFile(path, pinnedOptions());
+  }
+}
+
+void openKeybindingsUI(JsValue arg) {
+  string q = if (arg is string) { toStr(arg) } else { "" };
+  KeybindingsEditorView? existing = activeEditor;
+  if (existing != null) {
+    CustomEditorInput focusInput = new CustomEditorInput("workbench.editor.keybindings", "global", "Keyboard Shortcuts", (HTMLElement p) => {});
+    focusInput.icon = "keyboard";
+    openCustomEditor(focusInput, pinnedOptions());
+    existing.rebuild();
+    if (q.length > 0) {
+      existing.setQuery(q);
+    }
+    existing.focus();
+    return;
+  }
+  CustomEditorInput input = new CustomEditorInput("workbench.editor.keybindings", "global", "Keyboard Shortcuts", (HTMLElement parent) => {
+    KeybindingsEditorView v = new KeybindingsEditorView(parent);
+    activeEditor = v;
+    if (q.length > 0) {
+      v.setQuery(q);
+    }
+  });
+  input.icon = "keyboard";
+  input.layout = (int w, int h) => {
+    KeybindingsEditorView? v = activeEditor;
+    if (v != null) {
+      v.layout(w, h);
+    }
+  };
+  input.onFocus = () => {
+    KeybindingsEditorView? v = activeEditor;
+    if (v != null) {
+      v.rebuild();
+      v.focus();
+    }
+  };
+  input.onDispose = () => {
+    KeybindingsEditorView? v = activeEditor;
+    if (v != null) {
+      v.dispose();
+    }
+  };
+  openCustomEditor(input, pinnedOptions());
+}
+
+export void registerKeybindingsEditor() {
+  registerCommand("workbench.action.openGlobalKeybindings", "Open Keyboard Shortcuts", "Preferences", (JsValue a) => {
+    openKeybindingsUI(a);
+  });
+  registerCommand("workbench.action.openGlobalKeybindingsFile", "Open Keyboard Shortcuts (JSON)", "Preferences", (JsValue a) => {
+    openKeybindingsJson();
+  });
+  registerCommand("workbench.action.keybindingsReference", "Keyboard Shortcuts Reference", "Help", (JsValue a) => {
+    openKeybindingsUI(null as JsValue);
+  });
+  registerKeybinding("cmd+k cmd+s", "workbench.action.openGlobalKeybindings", "");
+  registerKeybinding("cmd+k cmd+r", "workbench.action.keybindingsReference", "");
+
+  loadUserKeybindings();
+  onHost("fs.changed", (JsValue e) => {
+    if (userKeybindingsFile.length > 0 && toStr(e["path"]) == userKeybindingsFile) {
+      loadUserKeybindings();
+    }
+  });
+}

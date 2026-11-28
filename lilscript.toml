@@ -1,3 +1,9 @@
 # Code - LilScript: the app. Libraries it shares with other programs are packages of their own.
 [dependencies]
 vscode-base = { path = "../vscode-baselil", version = "^1.149", abi = 1 }
+node-pty = { path = "../node-ptylil", version = "^1.2.0-beta.18", abi = 1 }
+parcel-watcher = { path = "../parcel-watcherlil", version = "^2.5", abi = 1 }
+jsonc-parser = { path = "../jsonc-parserlil", version = "^3.3", abi = 1 }
+minimist = { path = "../minimistlil", version = "^1.2", abi = 1 }
+yauzl = { path = "../yauzllil", version = "^3.4", abi = 1 }
+vscode-textmate = { path = "../vscode-textmatelil", version = "^9.3", abi = 1 }

@@ -1,8 +1,71 @@
 // File service (vs/platform/files/node): directory listing, reads, writes, trash, copy and a
-// recursive watcher that tells the renderer about changes.
+// recursive watcher (@itslil/parcel-watcher) that tells the renderer about changes.
 
-import { ipcMain, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, lstatSync, readdirSync, renameSync, cpSync, rmSync, watch, join, shell, Stats, BrowserWindow, Window } from "./node";
+import { ipcMain, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, lstatSync, readdirSync, renameSync, cpSync, rmSync, join, shell, Stats } from "./node";
+import { subscribe } from "parcel-watcher";
 import { newObject, setProp, toStr } from "vscode-base/src/common/js";
+
+string[] WATCH_IGNORE = [".git", "node_modules", "**/.git/**", "**/node_modules/**"];
+
+class WatchSub {
+  string key;
+  JsValue subscription;
+  bool closed;
+
+  init(string key) {
+    this.key = key;
+    this.subscription = null as JsValue;
+    this.closed = false;
+  }
+}
+
+Map<string, WatchSub> watchers = new Map();
+
+void closeWatchSub(WatchSub entry) {
+  if (entry.closed) {
+    return;
+  }
+  entry.closed = true;
+  watchers.delete(entry.key);
+  if (entry.subscription.truthy()) {
+    JsValue sub = entry.subscription;
+    entry.subscription = null as JsValue;
+    try {
+      sub.unsubscribe();
+    } catch (auto e) {
+    }
+  }
+}
+
+async void startWatch(string root, JsValue sender, WatchSub entry) {
+  JsValue cb = (JsValue err, JsValue events) => {
+    if (err.truthy() || !events.truthy()) {
+      return;
+    }
+    if (entry.closed || sender.isDestroyed().truthy()) {
+      closeWatchSub(entry);
+      return;
+    }
+    int n = events.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue ev = events[i];
+      sender.send("fs.changed", object { root: root, path: ev.path, kind: ev.type });
+    }
+  };
+  try {
+    JsValue sub = await subscribe(root, cb, object { ignore: WATCH_IGNORE });
+    if (entry.closed || sender.isDestroyed().truthy()) {
+      try {
+        sub.unsubscribe();
+      } catch (auto e) {
+      }
+    } else {
+      entry.subscription = sub;
+    }
+  } catch (auto e) {
+    closeWatchSub(entry);
+  }
+}
 
 JsValue statObject(string name, string path) {
   JsValue o = newObject();
@@ -36,8 +99,6 @@ JsValue[] readDirectory(string path) {
   return out;
 }
 
-Map<string, JsValue> watchers = new Map();
-
 export void registerFileService() {
   ipcMain.handle("fs.readDir", (JsValue event, JsValue arg) => {
     try {
@@ -56,7 +117,15 @@ export void registerFileService() {
     return statObject(parts[parts.length - 1], p);
   });
   ipcMain.handle("fs.readFile", (JsValue event, JsValue arg) => {
-    return readFileSync(arg as string, "utf8") as JsValue;
+    string p = arg as string;
+    if (!existsSync(p)) {
+      return "" as JsValue;
+    }
+    try {
+      return readFileSync(p, "utf8") as JsValue;
+    } catch (auto e) {
+      return "" as JsValue;
+    }
   });
   ipcMain.handle("fs.writeFile", (JsValue event, JsValue arg) => {
     writeFileSync(arg.path as string, arg.content as string, "utf8");
@@ -83,21 +152,22 @@ export void registerFileService() {
   });
   ipcMain.on("fs.watch", (JsValue event, JsValue arg) => {
     string root = arg as string;
-    JsValue sender = event.sender;
-    if (watchers.has(root)) {
+    if (root.length == 0 || !existsSync(root)) {
       return;
     }
-    try {
-      JsValue w = watch(root, object { recursive: true }, (string kind, string file) => {
-        if (file.startsWith(".git/") || file.includes("/.git/") || file.startsWith("node_modules/")) {
-          return;
-        }
-        if (!sender.isDestroyed().truthy()) {
-          sender.send("fs.changed", object { root: root, path: join(root, file), kind: kind });
-        }
-      });
-      watchers.set(root, w);
-    } catch (auto e) {
+    JsValue sender = event.sender;
+    if (sender.isDestroyed().truthy()) {
+      return;
     }
+    string key = toStr(sender.id) + ":" + root;
+    if (watchers.has(key)) {
+      return;
+    }
+    WatchSub entry = new WatchSub(key);
+    watchers.set(key, entry);
+    sender.once("destroyed", () => {
+      closeWatchSub(entry);
+    });
+    startWatch(root, sender, entry);
   });
 }

@@ -5,12 +5,21 @@ import { Menu, app, ipcMain, BrowserWindow, setTimeout } from "./node";
 
 extern JsValue globalThis;
 
+enum MenuItemKind {
+  Separator,
+  Submenu,
+  Role,
+  Command
+}
+
 class Item {
+  MenuItemKind kind;
   string label;
-  string command;      // "" = separator; "role:xyz" = Electron role
+  string command;
   string accelerator;
   Item[] submenu;
-  init(string label, string command, string accelerator) {
+  init(MenuItemKind kind, string label, string command, string accelerator) {
+    this.kind = kind;
     this.label = label;
     this.command = command;
     this.accelerator = accelerator;
@@ -19,44 +28,48 @@ class Item {
 }
 
 Item sep() {
-  return new Item("", "", "");
+  return new Item(MenuItemKind.Separator, "", "", "");
 }
 
 Item cmd(string label, string command, string accel) {
-  return new Item(label, command, accel);
+  return new Item(MenuItemKind.Command, label, command, accel);
 }
 
 Item role(string label, string r, string accel) {
-  return new Item(label, "role:" + r, accel);
+  return new Item(MenuItemKind.Role, label, r, accel);
 }
 
 Item sub(string label, Item[] items) {
-  Item i = new Item(label, "submenu", "");
+  Item i = new Item(MenuItemKind.Submenu, label, "", "");
   i.submenu = items;
   return i;
+}
+
+JsValue buildRoleItem(Item it) {
+  if (it.label.length > 0) {
+    return object { label: it.label, role: it.command };
+  }
+  return object { role: it.command };
+}
+
+JsValue buildCommandItem(Item it, func(string)->void send) {
+  string c = it.command;
+  if (it.accelerator.length > 0) {
+    return object { label: it.label, accelerator: it.accelerator, click: () => { send(c); } };
+  }
+  return object { label: it.label, click: () => { send(c); } };
 }
 
 JsValue toTemplate(Item[] items, func(string)->void send) {
   JsValue[] out = [];
   for (Item it of items) {
-    if (it.command == "") {
-      out.push(object { type: "separator" });
-    } else if (it.command == "submenu") {
-      out.push(object { label: it.label, submenu: toTemplate(it.submenu, send) });
-    } else if (it.command.startsWith("role:")) {
-      if (it.label.length > 0) {
-        out.push(object { label: it.label, role: it.command.slice(5) });
-      } else {
-        out.push(object { role: it.command.slice(5) });
-      }
-    } else {
-      string c = it.command;
-      if (it.accelerator.length > 0) {
-        out.push(object { label: it.label, accelerator: it.accelerator, click: () => { send(c); } });
-      } else {
-        out.push(object { label: it.label, click: () => { send(c); } });
-      }
-    }
+    JsValue entry = match (it.kind) {
+      MenuItemKind.Separator => object { type: "separator" },
+      MenuItemKind.Submenu => object { label: it.label, submenu: toTemplate(it.submenu, send) },
+      MenuItemKind.Role => buildRoleItem(it),
+      MenuItemKind.Command => buildCommandItem(it, send)
+    };
+    out.push(entry);
   }
   return out as JsValue;
 }

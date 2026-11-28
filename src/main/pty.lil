@@ -1,5 +1,451 @@
-// placeholder: implemented by its owner
-import { ipcMain } from "./node";
+// Main process PTY service (vs/platform/terminal/node/ptyService.ts):
+// Spawns real pseudo-terminals via @itslil/node-pty's native `pty-helper` binary
+// (same protocol as ~/node-ptylil/src/index.lil, avoiding the extern `process` contract
+// collision between node-ptylil/src/index.lil and src/main/node.lil) and bridges IPC.
+
+import { ipcMain, spawn, existsSync, join, basename, homedir, process, setTimeout, clearTimeout, ChildProcess, __dirname } from "./node";
+
+extern JsValue globalThis;
+
+enum ShellKind { Zsh, Bash, Sh, Fish, Custom }
+enum PtyState { Running, Exited, Killed }
+
+const int DESTROY_SOCKET_TIMEOUT_MS = 200;
+
+ShellKind classifyShell(string path) {
+  string base = basename(path).toLowerCase();
+  if (base == "zsh") { return ShellKind.Zsh; }
+  if (base == "bash") { return ShellKind.Bash; }
+  if (base == "sh") { return ShellKind.Sh; }
+  if (base == "fish") { return ShellKind.Fish; }
+  return ShellKind.Custom;
+}
+
+string[] defaultArgsFor(ShellKind kind) {
+  return match (kind) {
+    ShellKind.Zsh => ["-l"],
+    ShellKind.Bash => ["-l"],
+    _ => []
+  };
+}
+
+class PtyInstance {
+  int id;
+  ChildProcess child;
+  JsValue control;
+  JsValue sender;
+  int senderId;
+  string shell;
+  string name;
+  ShellKind kind;
+  int cols;
+  int rows;
+  PtyState state = PtyState.Running;
+  bool exited = false;
+  bool outputEnded = false;
+  bool emittedExit = false;
+  int exitCode = 0;
+  int exitSignal = 0;
+  int drainTimer = -1;
+  string controlBuf = "";
+
+  init(int id, ChildProcess child, JsValue control, JsValue sender, int senderId, string shell, string name, ShellKind kind, int cols, int rows) {
+    this.id = id;
+    this.child = child;
+    this.control = control;
+    this.sender = sender;
+    this.senderId = senderId;
+    this.shell = shell;
+    this.name = name;
+    this.kind = kind;
+    this.cols = cols;
+    this.rows = rows;
+  }
+
+  void write(JsValue data) {
+    if (this.state != PtyState.Running) {
+      return;
+    }
+    JsValue stdin = this.child.stdin;
+    if (!stdin.truthy() || (stdin.destroyed.truthy())) {
+      return;
+    }
+    if (typeof data == "string") {
+      stdin.write(globalThis.Buffer.from(data, "utf8"));
+    } else {
+      stdin.write(globalThis.Buffer.from(data));
+    }
+  }
+
+  void resize(int cols, int rows) {
+    if (this.state != PtyState.Running) {
+      return;
+    }
+    this.cols = cols;
+    this.rows = rows;
+    if (this.control.truthy() && !this.control.destroyed.truthy()) {
+      this.control.write(`R ${cols} ${rows} 0 0\n`);
+    }
+  }
+
+  void destroyStreams() {
+    if (this.child.stdin.truthy()) { this.child.stdin.destroy(); }
+    if (this.child.stdout.truthy()) { this.child.stdout.destroy(); }
+    if (this.child.stderr.truthy()) { this.child.stderr.destroy(); }
+    if (this.control.truthy()) { this.control.destroy(); }
+  }
+
+  void kill() {
+    this.state = PtyState.Killed;
+    if (this.drainTimer >= 0) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = -1;
+    }
+    try {
+      if (this.child.pid > 0) {
+        globalThis.process.kill(this.child.pid, "SIGHUP");
+      }
+    } catch (JsValue e) {
+    }
+    this.destroyStreams();
+  }
+
+  void onControlText(string text) {
+    this.controlBuf = this.controlBuf + text;
+    int nl = this.controlBuf.indexOf("\n");
+    while (nl >= 0) {
+      string line = this.controlBuf.slice(0, nl);
+      this.controlBuf = this.controlBuf.slice(nl + 1);
+      if (line.startsWith("P ")) {
+        string procName = line.slice(2).trim();
+        if (procName.length > 0 && procName != "pty-helper" && procName != "kernel_task") {
+          this.name = procName;
+        }
+      }
+      nl = this.controlBuf.indexOf("\n");
+    }
+  }
+
+  void maybeEmitExit(func(int)->void onDone) {
+    if (this.emittedExit || this.state == PtyState.Killed || !this.exited || !this.outputEnded) {
+      return;
+    }
+    this.emittedExit = true;
+    this.state = PtyState.Exited;
+    if (this.drainTimer >= 0) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = -1;
+    }
+    this.destroyStreams();
+    onDone(this.id);
+    if (!(this.sender.isDestroyed() as bool)) {
+      this.sender.send("terminal.exit", object { id: this.id, exitCode: this.exitCode, signal: this.exitSignal });
+    }
+  }
+}
+
+Map<int, PtyInstance> ptys = new Map();
+Map<int, bool> trackedSenders = new Map();
+int nextPtyId = 1;
+
+string resolveHelperPath() {
+  JsValue envOverride = process.env.NODE_PTY_LIL_HELPER;
+  if (envOverride is string) {
+    string s = envOverride;
+    if (s.length > 0 && existsSync(s)) {
+      return s;
+    }
+  }
+  string bundled = join(__dirname, "bin/pty-helper");
+  if (existsSync(bundled)) {
+    return bundled;
+  }
+  string devFallback = join(homedir(), "node-ptylil/prebuilds/darwin-arm64/pty-helper");
+  if (existsSync(devFallback)) {
+    return devFallback;
+  }
+  return "";
+}
+
+string defaultShellPath() {
+  JsValue envShell = process.env.SHELL;
+  if (envShell is string) {
+    string s = envShell;
+    if (s.length > 0 && existsSync(s)) {
+      return s;
+    }
+  }
+  if (existsSync("/bin/zsh")) { return "/bin/zsh"; }
+  if (existsSync("/bin/bash")) { return "/bin/bash"; }
+  return "/bin/sh";
+}
+
+JsValue detectProfiles() {
+  string defShell = defaultShellPath();
+  string[] candidates = ["/bin/zsh", "/bin/bash", "/bin/sh"];
+  if (!candidates.includes(defShell) && existsSync(defShell)) {
+    candidates.push(defShell);
+  }
+  string[] extra = ["/opt/homebrew/bin/zsh", "/opt/homebrew/bin/bash", "/opt/homebrew/bin/fish", "/usr/local/bin/fish"];
+  for (string p of extra) {
+    if (!candidates.includes(p) && existsSync(p)) {
+      candidates.push(p);
+    }
+  }
+  JsValue[] out = [];
+  for (string path of candidates) {
+    if (!existsSync(path)) {
+      continue;
+    }
+    ShellKind kind = classifyShell(path);
+    string name = basename(path);
+    string[] args = defaultArgsFor(kind);
+    out.push(object {
+      name: name,
+      path: path,
+      args: args as JsValue,
+      isDefault: path == defShell
+    });
+  }
+  return out as JsValue;
+}
+
+void trackSenderCleanup(JsValue sender, int senderId) {
+  if (trackedSenders.has(senderId)) {
+    return;
+  }
+  trackedSenders.set(senderId, true);
+  sender.once("destroyed", () => {
+    trackedSenders.delete(senderId);
+    int[] toKill = [];
+    for (int id, PtyInstance inst of ptys) {
+      if (inst.senderId == senderId) {
+        toKill.push(id);
+      }
+    }
+    for (int id of toKill) {
+      killPty(id);
+    }
+  });
+}
+
+void killPty(int id) {
+  PtyInstance? inst = ptys.get(id);
+  if (inst == null) {
+    return;
+  }
+  ptys.delete(id);
+  inst.kill();
+}
+
+int clampInt(JsValue v, int fallback, int minVal, int maxVal) {
+  int n = fallback;
+  if (typeof v == "number") {
+    n = (v as float).floor().toInt();
+  }
+  if (n < minVal) { return minVal; }
+  if (n > maxVal) { return maxVal; }
+  return n;
+}
+
+JsValue createPty(JsValue event, JsValue arg) {
+  string helper = resolveHelperPath();
+  if (helper.length == 0) {
+    throw JS.construct(globalThis.Error, "pty-helper binary not found (set NODE_PTY_LIL_HELPER or build ~/node-ptylil)");
+  }
+  JS.set(process.env, "NODE_PTY_LIL_HELPER", helper);
+
+  JsValue opts = if (arg.truthy()) { arg } else { object {} };
+
+  int id = nextPtyId;
+  if (typeof opts.id == "number") {
+    int reqId = (opts.id as float).floor().toInt();
+    if (reqId > 0 && !ptys.has(reqId)) {
+      id = reqId;
+    }
+  }
+  if (id >= nextPtyId) {
+    nextPtyId = id + 1;
+  }
+
+  string shell = defaultShellPath();
+  JsValue shellOpt = opts.shell;
+  if (shellOpt is string) {
+    string s = shellOpt;
+    if (s.length > 0 && existsSync(s)) {
+      shell = s;
+    }
+  }
+  ShellKind kind = classifyShell(shell);
+  string name = basename(shell);
+
+  string[] shellArgs = defaultArgsFor(kind);
+  if (opts.args.truthy() && JS.invoke(globalThis.Array, "isArray", opts.args).truthy()) {
+    shellArgs = [];
+    int an = opts.args.length as JsValue as int;
+    for (int i = 0; i < an; i++) {
+      shellArgs.push("" + opts.args[i]);
+    }
+  }
+
+  string cwd = homedir();
+  JsValue cwdOpt = opts.cwd;
+  if (cwdOpt is string) {
+    string c = cwdOpt;
+    if (c.length > 0 && existsSync(c)) {
+      cwd = c;
+    }
+  }
+
+  int cols = clampInt(opts.cols, 80, 2, 1000);
+  int rows = clampInt(opts.rows, 24, 1, 500);
+
+  JsValue env = globalThis.Object.assign(object {}, process.env);
+  for (string drop of ["TMUX", "TMUX_PANE", "STY", "WINDOW", "WINDOWID", "TERMCAP", "COLUMNS", "LINES"]) {
+    JS.delete(env, drop);
+  }
+  if (opts.env.truthy() && typeof opts.env == "object") {
+    globalThis.Object.assign(env, opts.env);
+  }
+  JS.set(env, "PWD", cwd);
+  JS.set(env, "TERM", "xterm-256color");
+  JS.set(env, "COLORTERM", "truecolor");
+  JS.set(env, "TERM_PROGRAM", "vscode");
+  JS.set(env, "TERM_PROGRAM_VERSION", "1.149.0");
+  if (!JS.get(env, "LANG").truthy()) {
+    JS.set(env, "LANG", "en_US.UTF-8");
+  }
+
+  // pty-helper <cols> <rows> <utf8 0|1> <cwd> <file> [args...]
+  string[] helperArgs = [`${cols}`, `${rows}`, "1", cwd, shell];
+  for (string a of shellArgs) {
+    helperArgs.push(a);
+  }
+
+  ChildProcess child = spawn(helper, helperArgs as JsValue, object {
+    env: env,
+    detached: true,
+    stdio: ["pipe", "pipe", "pipe", "pipe"] as JsValue,
+    windowsHide: true
+  });
+
+  JsValue childJs = child as JsValue;
+  JsValue stdout = child.stdout;
+  JsValue stdin = child.stdin;
+  JsValue stderr = child.stderr;
+  JsValue control = childJs.stdio[3];
+
+  stdout.setEncoding("utf8");
+  control.setEncoding("utf8");
+  stderr.setEncoding("utf8");
+
+  JsValue sender = event.sender;
+  int senderId = sender.id as JsValue as int;
+  PtyInstance inst = new PtyInstance(id, child, control, sender, senderId, shell, name, kind, cols, rows);
+  ptys.set(id, inst);
+  trackSenderCleanup(sender, senderId);
+
+  stdout.on("data", (JsValue chunk) => {
+    if (inst.state != PtyState.Running) {
+      return;
+    }
+    if (!(sender.isDestroyed() as bool)) {
+      sender.send("terminal.data", object { id: id, data: chunk });
+    }
+  });
+  func(int)->void cleanupDone = (int doneId) => {
+    ptys.delete(doneId);
+  };
+
+  stdout.on("end", () => {
+    inst.outputEnded = true;
+    inst.maybeEmitExit(cleanupDone);
+  });
+  stdout.on("close", () => {
+    inst.outputEnded = true;
+    inst.maybeEmitExit(cleanupDone);
+  });
+  stdout.on("error", (JsValue _e) => {});
+  stdin.on("error", (JsValue _e) => {});
+  control.on("error", (JsValue _e) => {});
+  stderr.on("data", (JsValue _e) => {});
+  control.on("data", (JsValue text) => {
+    if (text is string) {
+      inst.onControlText(text);
+    }
+  });
+
+  childJs.on("error", (JsValue _e) => {
+    inst.exited = true;
+    inst.exitCode = 1;
+    inst.outputEnded = true;
+    inst.maybeEmitExit(cleanupDone);
+  });
+
+  childJs.on("exit", (JsValue code, JsValue sig) => {
+    inst.exited = true;
+    if (typeof code == "number") {
+      inst.exitCode = (code as float).floor().toInt();
+    }
+    if (typeof sig == "number") {
+      inst.exitSignal = (sig as float).floor().toInt();
+    }
+    if (!inst.outputEnded) {
+      inst.drainTimer = setTimeout(() => {
+        inst.drainTimer = -1;
+        inst.outputEnded = true;
+        inst.maybeEmitExit(cleanupDone);
+      }, DESTROY_SOCKET_TIMEOUT_MS);
+    }
+    inst.maybeEmitExit(cleanupDone);
+  });
+
+  return object {
+    id: id,
+    pid: child.pid,
+    name: name,
+    shell: shell
+  };
+}
 
 export void registerTerminal() {
+  ipcMain.handle("terminal.profiles", (JsValue event, JsValue arg) => {
+    return detectProfiles();
+  });
+
+  ipcMain.handle("terminal.create", (JsValue event, JsValue arg) => {
+    return createPty(event, arg);
+  });
+
+  ipcMain.on("terminal.write", (JsValue event, JsValue arg) => {
+    if (!arg.truthy()) {
+      return;
+    }
+    int id = arg.id as JsValue as int;
+    PtyInstance? inst = ptys.get(id);
+    if (inst != null) {
+      inst.write(arg.data);
+    }
+  });
+
+  ipcMain.on("terminal.resize", (JsValue event, JsValue arg) => {
+    if (!arg.truthy()) {
+      return;
+    }
+    int id = arg.id as JsValue as int;
+    PtyInstance? inst = ptys.get(id);
+    if (inst != null) {
+      int cols = clampInt(arg.cols, inst.cols, 2, 1000);
+      int rows = clampInt(arg.rows, inst.rows, 1, 500);
+      inst.resize(cols, rows);
+    }
+  });
+
+  ipcMain.on("terminal.kill", (JsValue event, JsValue arg) => {
+    if (!arg.truthy()) {
+      return;
+    }
+    int id = arg.id as JsValue as int;
+    killPty(id);
+  });
 }

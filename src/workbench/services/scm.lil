@@ -34,13 +34,50 @@ export int BOTH_ADDED = 16;
 export int BOTH_DELETED = 17;
 export int BOTH_MODIFIED = 18;
 
+export enum ResourceGroup {
+  Merge,
+  Index,
+  WorkingTree,
+  Untracked
+}
+
+export enum ScmOp {
+  None,
+  Stage,
+  Unstage,
+  Discard,
+  Commit,
+  Fetch,
+  Pull,
+  Push,
+  Sync,
+  Checkout,
+  Branch
+}
+
+export string scmOpName(ScmOp op) {
+  return match (op) {
+    ScmOp.None => "",
+    ScmOp.Stage => "Stage",
+    ScmOp.Unstage => "Unstage",
+    ScmOp.Discard => "Discard",
+    ScmOp.Commit => "Commit",
+    ScmOp.Fetch => "Fetch",
+    ScmOp.Pull => "Pull",
+    ScmOp.Push => "Push",
+    ScmOp.Sync => "Sync",
+    ScmOp.Checkout => "Checkout",
+    ScmOp.Branch => "Branch"
+  };
+}
+
 export class Resource {
-  string group;          // "merge" | "index" | "workingTree" | "untracked"
+  ResourceGroup group;
   string path;           // absolute
   string relPath;        // relative to the repository root
   string origPath = "";  // renames: where it came from (absolute)
   int status;
-  init(string group, string path, string relPath, int status) {
+  init(ResourceGroup group, string path, string relPath, int status) {
     this.group = group;
     this.path = path;
     this.relPath = relPath;
@@ -122,7 +159,7 @@ export class Repository {
   int behind = 0;
   bool hasUpstreamInfo = false;
   bool refreshing = false;
-  string operation = "";     // "Sync", "Commit", ... while one runs
+  ScmOp operation = ScmOp.None;
   Resource[] merge = [];
   Resource[] index = [];
   Resource[] workingTree = [];
@@ -275,7 +312,7 @@ void parseStatus(Repository repo, string out) {
     }
     if (kind == "?") {
       string rel = e.slice(2);
-      untracked.push(new Resource("workingTree", absolute(repo, rel), rel, UNTRACKED));
+      untracked.push(new Resource(ResourceGroup.WorkingTree, absolute(repo, rel), rel, UNTRACKED));
       continue;
     }
     if (kind == "!") {
@@ -303,12 +340,12 @@ void parseStatus(Repository repo, string out) {
     string abs = absolute(repo, rel);
     int conflict = conflictStatus(x + y);
     if (conflict >= 0) {
-      merge.push(new Resource("merge", abs, rel, conflict));
+      merge.push(new Resource(ResourceGroup.Merge, abs, rel, conflict));
       continue;
     }
     int ix = indexStatus(x);
     if (ix >= 0) {
-      Resource r = new Resource("index", abs, rel, ix);
+      Resource r = new Resource(ResourceGroup.Index, abs, rel, ix);
       if (orig.length > 0) {
         r.origPath = absolute(repo, orig);
       }
@@ -316,7 +353,7 @@ void parseStatus(Repository repo, string out) {
     }
     int wt = workingTreeStatus(y);
     if (wt >= 0) {
-      Resource r = new Resource("workingTree", abs, rel, wt);
+      Resource r = new Resource(ResourceGroup.WorkingTree, abs, rel, wt);
       if (orig.length > 0 && wt == INTENT_TO_RENAME) {
         r.origPath = absolute(repo, orig);
       }
@@ -442,15 +479,15 @@ export Resource? resourceFor(string path) {
 export string lastError = "";
 export Signal onDidFail = new Signal();
 
-async bool runOp(string name, string[] args) {
+async bool runOp(ScmOp op, string[] args) {
   Repository? r = repository;
   if (r == null) {
     return false;
   }
-  r.operation = name;
+  r.operation = op;
   onDidChangeStatus.fire();
   GitResult res = await git(r.root, args);
-  r.operation = "";
+  r.operation = ScmOp.None;
   await refresh();
   if (res.code != 0) {
     lastError = if (res.stderr.length > 0) { res.stderr } else { res.stdout };
@@ -474,7 +511,7 @@ export Task<bool> stage(Resource[] list) {
   for (string p of relPaths(list)) {
     args.push(p);
   }
-  return runOp("Stage", args);
+  return runOp(ScmOp.Stage, args);
 }
 
 export Task<bool> unstage(Resource[] list) {
@@ -483,7 +520,7 @@ export Task<bool> unstage(Resource[] list) {
   for (string p of relPaths(list)) {
     args.push(p);
   }
-  return runOp("Unstage", args);
+  return runOp(ScmOp.Unstage, args);
 }
 
 // Discard: tracked files are checked out from the index; untracked files are deleted
@@ -506,7 +543,7 @@ export async bool discard(Resource[] list) {
     for (string p of relPaths(tracked)) {
       args.push(p);
     }
-    return await runOp("Discard", args);
+    return await runOp(ScmOp.Discard, args);
   }
   await refresh();
   return true;
@@ -520,7 +557,7 @@ export async bool commit(string message, bool amend) {
     return false;
   }
   if (r.index.length == 0 && r.count() > 0) {
-    bool ok = await runOp("Stage", ["add", "-A", "--", "."]);
+    bool ok = await runOp(ScmOp.Stage, ["add", "-A", "--", "."]);
     if (!ok) {
       return false;
     }
@@ -529,10 +566,10 @@ export async bool commit(string message, bool amend) {
   if (amend) {
     args.push("--amend");
   }
-  r.operation = "Commit";
+  r.operation = ScmOp.Commit;
   onDidChangeStatus.fire();
   GitResult res = await gitWithInput(r.root, args, message);
-  r.operation = "";
+  r.operation = ScmOp.None;
   if (res.code != 0) {
     lastError = if (res.stderr.length > 0) { res.stderr } else { res.stdout };
     await refresh();
@@ -545,19 +582,19 @@ export async bool commit(string message, bool amend) {
 }
 
 export Task<bool> fetch() {
-  return runOp("Fetch", ["fetch"]);
+  return runOp(ScmOp.Fetch, ["fetch"]);
 }
 
 export Task<bool> pull() {
-  return runOp("Pull", ["pull", "--no-rebase"]);
+  return runOp(ScmOp.Pull, ["pull", "--no-rebase"]);
 }
 
 export Task<bool> push() {
   Repository? r = repository;
   if (r != null && r.upstream.length == 0 && r.head.length > 0) {
-    return runOp("Push", ["push", "-u", "origin", r.head]);
+    return runOp(ScmOp.Push, ["push", "-u", "origin", r.head]);
   }
-  return runOp("Push", ["push"]);
+  return runOp(ScmOp.Push, ["push"]);
 }
 
 export async bool sync() {
@@ -569,11 +606,11 @@ export async bool sync() {
 }
 
 export Task<bool> checkout(string branch) {
-  return runOp("Checkout", ["checkout", "-q", branch]);
+  return runOp(ScmOp.Checkout, ["checkout", "-q", branch]);
 }
 
 export Task<bool> createBranch(string name) {
-  return runOp("Branch", ["checkout", "-q", "-b", name]);
+  return runOp(ScmOp.Branch, ["checkout", "-q", "-b", name]);
 }
 
 export async string[] localBranches() {

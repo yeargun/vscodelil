@@ -1,5 +1,1585 @@
-// Terminal panel (vs/workbench/contrib/terminal).
-// Placeholder until its owner implements it.
+// Integrated Terminal panel & Tasks (vs/workbench/contrib/terminal + tasks):
+// Multi-group + horizontal split terminals backed by @itslil/xterm and @itslil/node-pty,
+// exact VS Code panel DOM, theme sync, title bar single-tab pill + profile launcher, and tasks.json.
+
+import { HTMLElement, HTMLTextAreaElement, Event, MouseEvent, el, append, div, span, toggleClass, asMouse, document, window } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, showContextMenu, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
+import { basename } from "vscode-base/src/common/strings";
+import { registerView, ViewPane, actionViewItems } from "../../views";
+import { panel } from "../../parts/parts";
+import { panelPart, isVisible, setPanelVisible, onDidChangePartVisibility } from "../../layout";
+import { registerCommand, registerKeybinding, setContextBool } from "../../../platform/commands";
+import { registerSetting, registerEnumSetting, getString, getBool, getNumber, updateValue, onDidChangeConfiguration } from "../../../platform/configuration";
+import { onDidColorThemeChange, ColorTheme } from "../../../platform/theme";
+import { invoke, sendHost, onHost, readFile, writeFile, mkdir, stat } from "../../../base/host";
+import { XtermTerminal, createXterm, xtermReady, isXtermReady } from "../../../lib/xterm";
+import { CodeEditor, TextModel, Selection } from "../../../lib/monaco";
+import { workspace } from "../../services/workspace";
+import { activeFile, activeCodeEditor, openFile, pinnedOptions } from "../../services/editorService";
+import { QuickPickItem, QuickPickOptions, InputBoxOptions, showQuickPick, showInputBox } from "../../services/quickInput";
+import { notifyInfo, notifyWarning, notifyError } from "../../services/notification";
+
+extern JsValue globalThis;
+
+const string CONTAINER_ID = "terminal";
+const string VIEW_ID = "terminal";
+const string SINGLE_TAB_ACTION_ID = "workbench.action.terminal.singleTab";
+const string NEW_DROPDOWN_ACTION_ID = "workbench.action.terminal.newWithProfileDropdown";
+const int TABS_SIDEBAR_WIDTH = 160;
+
+enum TermState { Starting, Running, Exited, Disposed }
+
+class ShellProfile {
+  string name;
+  string path;
+  string[] args;
+  bool isDefault;
+  init(string name, string path, string[] args, bool isDefault) {
+    this.name = name;
+    this.path = path;
+    this.args = args;
+    this.isDefault = isDefault;
+  }
+}
+
+class TaskEntry {
+  string label;
+  string command;
+  string[] args;
+  string cwd;
+  bool isBuild;
+  bool isDefaultBuild;
+  init(string label, string command, string[] args, string cwd, bool isBuild, bool isDefaultBuild) {
+    this.label = label;
+    this.command = command;
+    this.args = args;
+    this.cwd = cwd;
+    this.isBuild = isBuild;
+    this.isDefaultBuild = isDefaultBuild;
+  }
+}
+
+class TerminalInstance {
+  int id;
+  int groupId;
+  string name;
+  bool customName = false;
+  string shell;
+  TermState state = TermState.Starting;
+  XtermTerminal xterm;
+  HTMLElement splitPaneEl;
+  HTMLElement wrapperEl;
+  HTMLElement hostEl;
+  int lastCols = 0;
+  int lastRows = 0;
+  string[] pendingWrites = [];
+
+  init(int id, int groupId, string name, string shell, XtermTerminal xterm, HTMLElement splitPaneEl, HTMLElement wrapperEl, HTMLElement hostEl) {
+    this.id = id;
+    this.groupId = groupId;
+    this.name = name;
+    this.shell = shell;
+    this.xterm = xterm;
+    this.splitPaneEl = splitPaneEl;
+    this.wrapperEl = wrapperEl;
+    this.hostEl = hostEl;
+  }
+}
+
+class TerminalGroup {
+  int id;
+  HTMLElement element;
+  TerminalInstance[] panes = [];
+  int activePaneIdx = 0;
+  init(int id, HTMLElement element) {
+    this.id = id;
+    this.element = element;
+  }
+  TerminalInstance? activePane() {
+    if (this.activePaneIdx >= 0 && this.activePaneIdx < this.panes.length) {
+      return this.panes[this.activePaneIdx];
+    }
+    if (this.panes.length > 0) {
+      return this.panes[0];
+    }
+    return null;
+  }
+}
+
+// ---- Theme reading from computed --vscode-terminal-* CSS variables ----
+
+string cssVar(JsValue cs, string name, string fallback) {
+  string v = (cs.getPropertyValue(name) as string).trim();
+  if (v.length > 0) {
+    return v;
+  }
+  return fallback;
+}
+
+string cssVar2(JsValue cs, string name1, string name2, string fallback) {
+  string v = (cs.getPropertyValue(name1) as string).trim();
+  if (v.length > 0) {
+    return v;
+  }
+  return cssVar(cs, name2, fallback);
+}
+
+JsValue readTerminalTheme(HTMLElement refEl) {
+  JsValue cs = window.getComputedStyle(refEl);
+  string bg = cssVar2(cs, "--vscode-terminal-background", "--vscode-panel-background", "#191a1b");
+  string fg = cssVar2(cs, "--vscode-terminal-foreground", "--vscode-foreground", "#cccccc");
+  string cursor = cssVar(cs, "--vscode-terminal-cursor-foreground", fg);
+  string cursorAccent = cssVar(cs, "--vscode-terminal-cursor-background", bg);
+  string sel = cssVar(cs, "--vscode-terminal-selectionBackground", "rgba(57, 148, 188, 0.25)");
+  string selInactive = cssVar(cs, "--vscode-terminal-inactiveSelectionBackground", "#3a3d41");
+  string slider = cssVar(cs, "--vscode-scrollbarSlider-background", "rgba(121, 121, 121, 0.4)");
+
+  return object {
+    background: bg,
+    foreground: fg,
+    cursor: cursor,
+    cursorAccent: cursorAccent,
+    selectionBackground: sel,
+    selectionInactiveBackground: selInactive,
+    scrollbarSliderBackground: slider,
+    black: cssVar(cs, "--vscode-terminal-ansiBlack", "#000000"),
+    red: cssVar(cs, "--vscode-terminal-ansiRed", "#cd3131"),
+    green: cssVar(cs, "--vscode-terminal-ansiGreen", "#0dbc79"),
+    yellow: cssVar(cs, "--vscode-terminal-ansiYellow", "#e5e510"),
+    blue: cssVar(cs, "--vscode-terminal-ansiBlue", "#2472c8"),
+    magenta: cssVar(cs, "--vscode-terminal-ansiMagenta", "#bc3fbc"),
+    cyan: cssVar(cs, "--vscode-terminal-ansiCyan", "#11a8cd"),
+    white: cssVar(cs, "--vscode-terminal-ansiWhite", "#e5e5e5"),
+    brightBlack: cssVar(cs, "--vscode-terminal-ansiBrightBlack", "#666666"),
+    brightRed: cssVar(cs, "--vscode-terminal-ansiBrightRed", "#f14c4c"),
+    brightGreen: cssVar(cs, "--vscode-terminal-ansiBrightGreen", "#23d18b"),
+    brightYellow: cssVar(cs, "--vscode-terminal-ansiBrightYellow", "#f5f543"),
+    brightBlue: cssVar(cs, "--vscode-terminal-ansiBrightBlue", "#3b8eea"),
+    brightMagenta: cssVar(cs, "--vscode-terminal-ansiBrightMagenta", "#d670d6"),
+    brightCyan: cssVar(cs, "--vscode-terminal-ansiBrightCyan", "#29b8db"),
+    brightWhite: cssVar(cs, "--vscode-terminal-ansiBrightWhite", "#e5e5e5")
+  };
+}
+
+// ---- Terminal View Controller ----
+
+class TerminalView {
+  ViewPane pane;
+  HTMLElement outerContainer;
+  HTMLElement groupsContainer;
+  HTMLElement tabsSidebar;
+
+  TerminalGroup[] groups = [];
+  Map<int, TerminalInstance> byId = new Map();
+  int activeGroupIdx = -1;
+  int nextId = 1;
+  int nextGroupId = 1;
+  int width = 0;
+  int height = 0;
+  bool visible = true;
+  bool creatingInitial = false;
+  ShellProfile[] profiles = [];
+
+  init(ViewPane pane) {
+    this.pane = pane;
+    HTMLElement body = pane.body;
+    body.classList.add("shell-integration");
+    body.classList.add("integrated-terminal");
+
+    this.outerContainer = div(body, "terminal-outer-container");
+    this.groupsContainer = div(this.outerContainer, "terminal-groups-container");
+    this.tabsSidebar = div(this.outerContainer, "terminal-tabs-sidebar hidden");
+
+    TerminalView self = this;
+
+    // Register custom title bar action view items (single-terminal pill & + v dropdown).
+    actionViewItems.set(SINGLE_TAB_ACTION_ID, (HTMLElement li) => {
+      self.renderSingleTabAction(li);
+    });
+    actionViewItems.set(NEW_DROPDOWN_ACTION_ID, (HTMLElement li) => {
+      self.renderNewDropdownAction(li);
+    });
+
+    pane.onLayout((int w, int h) => {
+      self.layout(w, h);
+    });
+    pane.onVisibility((bool v) => {
+      self.visible = v;
+      if (v) {
+        self.onPanelShown();
+      }
+    });
+
+    onDidColorThemeChange.event((ColorTheme _t) => {
+      globalThis.requestAnimationFrame(() => {
+        self.applyThemeToAll();
+      });
+    });
+
+    onDidChangeConfiguration.event((string key) => {
+      if (key == "*" || key.startsWith("terminal.integrated.")) {
+        self.applyConfigToAll();
+      }
+    });
+
+    onDidChangePartVisibility.on(() => {
+      if (isVisible(panelPart) && panel.activeId == CONTAINER_ID) {
+        self.onPanelShown();
+      }
+    });
+
+    this.updateTitleActions();
+    this.loadProfiles();
+    this.onPanelShown();
+  }
+
+  async void onPanelShown() {
+    if (this.groups.length == 0) {
+      if (this.creatingInitial) {
+        return;
+      }
+      this.creatingInitial = true;
+      if (!isXtermReady()) {
+        await xtermReady();
+      }
+      this.creatingInitial = false;
+      if (this.groups.length == 0) {
+        this.createTerminalGroup("", [], "", "");
+      }
+    } else {
+      this.layoutActiveGroup();
+      this.focusActive();
+    }
+  }
+
+  async void loadProfiles() {
+    try {
+      JsValue list = await invoke("terminal.profiles", null as JsValue);
+      if (list.truthy()) {
+        ShellProfile[] loaded = [];
+        int n = list.length as JsValue as int;
+        for (int i = 0; i < n; i++) {
+          JsValue p = list[i];
+          string[] args = [];
+          if (p.args.truthy()) {
+            int an = p.args.length as JsValue as int;
+            for (int j = 0; j < an; j++) {
+              args.push(p.args[j] as string);
+            }
+          }
+          loaded.push(new ShellProfile(p.name as string, p.path as string, args, p.isDefault.truthy()));
+        }
+        this.profiles = loaded;
+      }
+    } catch (JsValue e) {
+    }
+  }
+
+  int totalTerminalCount() {
+    int count = 0;
+    for (TerminalGroup g of this.groups) {
+      count = count + g.panes.length;
+    }
+    return count;
+  }
+
+  TerminalGroup? activeGroup() {
+    if (this.activeGroupIdx >= 0 && this.activeGroupIdx < this.groups.length) {
+      return this.groups[this.activeGroupIdx];
+    }
+    return null;
+  }
+
+  TerminalInstance? activeInstance() {
+    TerminalGroup? g = this.activeGroup();
+    if (g != null) {
+      return g.activePane();
+    }
+    return null;
+  }
+
+  string preferredShellPath() {
+    string cfg = getString("terminal.integrated.defaultProfile.osx").trim();
+    if (cfg.length > 0) {
+      for (ShellProfile p of this.profiles) {
+        if (p.name == cfg || p.path == cfg) {
+          return p.path;
+        }
+      }
+      if (cfg.startsWith("/")) {
+        return cfg;
+      }
+    }
+    for (ShellProfile p of this.profiles) {
+      if (p.isDefault) {
+        return p.path;
+      }
+    }
+    return "";
+  }
+
+  JsValue terminalOptions() {
+    string fontFamily = getString("terminal.integrated.fontFamily");
+    if (fontFamily.length == 0) {
+      fontFamily = "Menlo, Monaco, \"Courier New\", monospace";
+    }
+    float fontSize = getNumber("terminal.integrated.fontSize");
+    if (fontSize < 6.0) {
+      fontSize = 12.0;
+    }
+    float lineHeight = getNumber("terminal.integrated.lineHeight");
+    if (lineHeight < 1.0) {
+      lineHeight = 1.0;
+    }
+    string cursorStyle = getString("terminal.integrated.cursorStyle");
+    if (cursorStyle != "block" && cursorStyle != "bar" && cursorStyle != "underline") {
+      cursorStyle = "block";
+    }
+    bool cursorBlink = getBool("terminal.integrated.cursorBlinking");
+    int scrollback = getNumber("terminal.integrated.scrollback").floor().toInt();
+    if (scrollback < 0) {
+      scrollback = 1000;
+    }
+    JsValue theme = readTerminalTheme(this.outerContainer);
+    return object {
+      cols: 80,
+      rows: 24,
+      fontFamily: fontFamily,
+      fontSize: fontSize,
+      lineHeight: lineHeight,
+      cursorStyle: cursorStyle,
+      cursorBlink: cursorBlink,
+      scrollback: scrollback,
+      theme: theme
+    };
+  }
+
+  TerminalInstance createTerminalGroup(string shellOverride, string[] argsOverride, string cwdOverride, string nameOverride) {
+    int gid = this.nextGroupId;
+    this.nextGroupId = this.nextGroupId + 1;
+    HTMLElement groupEl = div(this.groupsContainer, "terminal-group");
+    TerminalGroup group = new TerminalGroup(gid, groupEl);
+    this.groups.push(group);
+    this.activeGroupIdx = this.groups.length - 1;
+    TerminalInstance inst = this.createInstanceInGroup(group, shellOverride, argsOverride, cwdOverride, nameOverride);
+    this.syncVisibilityAndTabs();
+    return inst;
+  }
+
+  TerminalInstance? splitActiveTerminal(string shellOverride, string[] argsOverride, string cwdOverride) {
+    TerminalGroup? g = this.activeGroup();
+    if (g == null) {
+      return this.createTerminalGroup(shellOverride, argsOverride, cwdOverride, "");
+    }
+    TerminalInstance inst = this.createInstanceInGroup(g, shellOverride, argsOverride, cwdOverride, "");
+    this.syncVisibilityAndTabs();
+    return inst;
+  }
+
+  TerminalInstance createInstanceInGroup(TerminalGroup group, string shellOverride, string[] argsOverride, string cwdOverride, string nameOverride) {
+    int id = this.nextId;
+    this.nextId = this.nextId + 1;
+
+    string shell = if (shellOverride.length > 0) { shellOverride } else { this.preferredShellPath() };
+    string initialName = if (nameOverride.length > 0) {
+      nameOverride
+    } else {
+      if (shell.length > 0) { basename(shell) } else { "zsh" }
+    };
+
+    HTMLElement splitPaneEl = div(group.element, "terminal-split-pane");
+    HTMLElement wrapperEl = div(splitPaneEl, "terminal-wrapper");
+    HTMLElement hostEl = div(wrapperEl, "terminal-xterm-host");
+
+    XtermTerminal xterm = createXterm(this.terminalOptions());
+    xterm.open(hostEl);
+
+    TerminalInstance inst = new TerminalInstance(id, group.id, initialName, shell, xterm, splitPaneEl, wrapperEl, hostEl);
+    if (nameOverride.length > 0) {
+      inst.customName = true;
+    }
+    group.panes.push(inst);
+    group.activePaneIdx = group.panes.length - 1;
+    this.byId.set(id, inst);
+
+    TerminalView self = this;
+
+    // Wire xterm user input -> main process PTY.
+    xterm.onData((string data) => {
+      self.sendInput(inst, data);
+    });
+
+    // Update terminal name when shell sends OSC 0/2 title change.
+    xterm.onTitleChange((string title) => {
+      if (!inst.customName && title.length > 0) {
+        string shortTitle = shortenTitle(title);
+        if (shortTitle.length > 0 && shortTitle != inst.name) {
+          inst.name = shortTitle;
+          self.updateTabsUI();
+          self.updateTitleActions();
+        }
+      }
+    });
+
+    // Focus/blur tracking for `terminalFocus` context key and active split highlight.
+    HTMLTextAreaElement? ta = xterm.textarea;
+    if (ta != null) {
+      ta.addEventListener("focus", (Event _e) => {
+        self.markInstanceActive(inst);
+        setContextBool("terminalFocus", true);
+      });
+      ta.addEventListener("blur", (Event _e) => {
+        globalThis.setTimeout(() => {
+          if (!self.isAnyTerminalFocused()) {
+            setContextBool("terminalFocus", false);
+          }
+        }, 0);
+      });
+    }
+
+    // Right-click context menu on terminal.
+    wrapperEl.addEventListener("contextmenu", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      MouseEvent m = asMouse(e);
+      self.showTerminalContextMenu(inst, m.clientX as JsValue as int, m.clientY as JsValue as int);
+    });
+
+    wrapperEl.addEventListener("mousedown", (Event _e) => {
+      self.markInstanceActive(inst);
+    });
+
+    // Fit before spawning so initial PTY cols/rows match the panel.
+    this.layoutActiveGroup();
+    int initCols = if (xterm.cols >= 2) { xterm.cols } else { 80 };
+    int initRows = if (xterm.rows >= 1) { xterm.rows } else { 24 };
+    inst.lastCols = initCols;
+    inst.lastRows = initRows;
+
+    string cwd = if (cwdOverride.length > 0) { cwdOverride } else { workspace.folder };
+    this.spawnPtyFor(inst, shell, argsOverride, cwd, initCols, initRows);
+
+    // Focus once mounted.
+    globalThis.requestAnimationFrame(() => {
+      if (inst.state != TermState.Disposed) {
+        self.layoutActiveGroup();
+        inst.xterm.focus();
+      }
+    });
+
+    return inst;
+  }
+
+  async void spawnPtyFor(TerminalInstance inst, string shell, string[] argsOverride, string cwd, int cols, int rows) {
+    try {
+      JsValue req = object {
+        id: inst.id,
+        shell: shell,
+        cwd: cwd,
+        cols: cols,
+        rows: rows
+      };
+      if (argsOverride.length > 0) {
+        JS.set(req, "args", argsOverride as JsValue);
+      }
+      JsValue info = await invoke("terminal.create", req);
+      if (inst.state == TermState.Disposed) {
+        sendHost("terminal.kill", object { id: inst.id });
+        return;
+      }
+      inst.state = TermState.Running;
+      if (!inst.customName && info.truthy() && info.name is string) {
+        inst.name = info.name as string;
+      }
+      if (info.truthy() && info.shell is string) {
+        inst.shell = info.shell as string;
+      }
+      // Flush any input queued while PTY was starting.
+      if (inst.pendingWrites.length > 0) {
+        for (string data of inst.pendingWrites) {
+          sendHost("terminal.write", object { id: inst.id, data: data });
+        }
+        inst.pendingWrites = [];
+      }
+      // Send latest fitted size in case layout changed while awaiting spawn.
+      if (inst.xterm.cols != cols || inst.xterm.rows != rows) {
+        inst.lastCols = inst.xterm.cols;
+        inst.lastRows = inst.xterm.rows;
+        sendHost("terminal.resize", object { id: inst.id, cols: inst.lastCols, rows: inst.lastRows });
+      }
+      this.updateTabsUI();
+      this.updateTitleActions();
+    } catch (JsValue e) {
+      inst.state = TermState.Exited;
+      inst.xterm.writeln("\r\n[Failed to start terminal process]");
+    }
+  }
+
+  void sendInput(TerminalInstance inst, string data) {
+    if (inst.state == TermState.Disposed || inst.state == TermState.Exited) {
+      return;
+    }
+    if (inst.state == TermState.Starting) {
+      inst.pendingWrites.push(data);
+      return;
+    }
+    sendHost("terminal.write", object { id: inst.id, data: data });
+  }
+
+  void handlePtyData(int id, string data) {
+    TerminalInstance? inst = this.byId.get(id);
+    if (inst != null && inst.state != TermState.Disposed) {
+      inst.xterm.write(data);
+    }
+  }
+
+  void handlePtyExit(int id, int exitCode) {
+    TerminalInstance? inst = this.byId.get(id);
+    if (inst == null || inst.state == TermState.Disposed) {
+      return;
+    }
+    inst.state = TermState.Exited;
+    if (exitCode == 0) {
+      // Clean shell exit (e.g., user typed `exit`): close the terminal pane like VS Code.
+      this.removeInstance(inst, false);
+    } else {
+      inst.xterm.writeln(`\r\n[Process exited with code ${exitCode}]`);
+    }
+  }
+
+  bool isAnyTerminalFocused() {
+    HTMLElement? active = document.activeElement;
+    if (active == null) {
+      return false;
+    }
+    for (int _id, TerminalInstance inst of this.byId) {
+      HTMLTextAreaElement? ta = inst.xterm.textarea;
+      if (ta != null && JS.strictEqual(ta as JsValue, active as JsValue)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void markInstanceActive(TerminalInstance inst) {
+    for (int gi = 0; gi < this.groups.length; gi++) {
+      TerminalGroup g = this.groups[gi];
+      for (int pi = 0; pi < g.panes.length; pi++) {
+        bool isTarget = g.panes[pi].id == inst.id;
+        toggleClass(g.panes[pi].wrapperEl, "active", isTarget);
+        if (isTarget) {
+          this.activeGroupIdx = gi;
+          g.activePaneIdx = pi;
+        }
+      }
+    }
+    this.syncVisibilityAndTabs();
+  }
+
+  void focusActive() {
+    TerminalInstance? inst = this.activeInstance();
+    if (inst != null && inst.state != TermState.Disposed) {
+      inst.xterm.focus();
+    }
+  }
+
+  void killActive() {
+    TerminalInstance? inst = this.activeInstance();
+    if (inst != null) {
+      this.removeInstance(inst, true);
+    }
+  }
+
+  void removeInstance(TerminalInstance inst, bool killProcess) {
+    if (inst.state == TermState.Disposed) {
+      return;
+    }
+    inst.state = TermState.Disposed;
+    this.byId.delete(inst.id);
+    if (killProcess) {
+      sendHost("terminal.kill", object { id: inst.id });
+    }
+    inst.xterm.dispose();
+    inst.splitPaneEl.remove();
+
+    for (int gi = 0; gi < this.groups.length; gi++) {
+      TerminalGroup g = this.groups[gi];
+      int pi = g.panes.indexOf(inst);
+      if (pi >= 0) {
+        g.panes.splice(pi, 1);
+        if (g.panes.length == 0) {
+          g.element.remove();
+          this.groups.splice(gi, 1);
+          if (this.activeGroupIdx >= this.groups.length) {
+            this.activeGroupIdx = this.groups.length - 1;
+          }
+        } else if (g.activePaneIdx >= g.panes.length) {
+          g.activePaneIdx = g.panes.length - 1;
+        }
+        break;
+      }
+    }
+
+    if (this.groups.length == 0) {
+      setContextBool("terminalFocus", false);
+      this.syncVisibilityAndTabs();
+      setPanelVisible(false);
+    } else {
+      this.syncVisibilityAndTabs();
+      this.focusActive();
+    }
+  }
+
+  void clearActive() {
+    TerminalInstance? inst = this.activeInstance();
+    if (inst != null) {
+      inst.xterm.clear();
+    }
+  }
+
+  void focusRelative(int delta) {
+    TerminalInstance[] flat = [];
+    for (TerminalGroup g of this.groups) {
+      for (TerminalInstance p of g.panes) {
+        flat.push(p);
+      }
+    }
+    if (flat.length == 0) {
+      return;
+    }
+    TerminalInstance? cur = this.activeInstance();
+    int idx = if (cur != null) { flat.indexOf(cur) } else { 0 };
+    int next = (idx + delta) % flat.length;
+    if (next < 0) {
+      next = next + flat.length;
+    }
+    this.markInstanceActive(flat[next]);
+    flat[next].xterm.focus();
+  }
+
+  void renameActive() {
+    TerminalInstance? inst = this.activeInstance();
+    if (inst == null) {
+      return;
+    }
+    TerminalInstance target = inst;
+    TerminalView self = this;
+    InputBoxOptions o = new InputBoxOptions();
+    o.prompt = "Enter terminal name";
+    o.placeholder = target.name;
+    o.value = target.name;
+    showInputBox(o, (string v) => {
+      string trimmed = v.trim();
+      if (trimmed.length > 0) {
+        target.name = trimmed;
+        target.customName = true;
+        self.updateTabsUI();
+        self.updateTitleActions();
+      }
+      self.focusActive();
+    });
+  }
+
+  void applyThemeToAll() {
+    JsValue theme = readTerminalTheme(this.outerContainer);
+    for (int _id, TerminalInstance inst of this.byId) {
+      inst.xterm.setTheme(theme);
+    }
+  }
+
+  void applyConfigToAll() {
+    string fontFamily = getString("terminal.integrated.fontFamily");
+    if (fontFamily.length == 0) {
+      fontFamily = "Menlo, Monaco, \"Courier New\", monospace";
+    }
+    float fontSize = getNumber("terminal.integrated.fontSize");
+    if (fontSize < 6.0) { fontSize = 12.0; }
+    float lineHeight = getNumber("terminal.integrated.lineHeight");
+    if (lineHeight < 1.0) { lineHeight = 1.0; }
+    string cursorStyle = getString("terminal.integrated.cursorStyle");
+    if (cursorStyle != "block" && cursorStyle != "bar" && cursorStyle != "underline") {
+      cursorStyle = "block";
+    }
+    bool cursorBlink = getBool("terminal.integrated.cursorBlinking");
+
+    for (int _id, TerminalInstance inst of this.byId) {
+      inst.xterm.setOption("fontFamily", fontFamily as JsValue);
+      inst.xterm.setOption("fontSize", fontSize as JsValue);
+      inst.xterm.setOption("lineHeight", lineHeight as JsValue);
+      inst.xterm.setOption("cursorStyle", cursorStyle as JsValue);
+      inst.xterm.setOption("cursorBlink", cursorBlink as JsValue);
+    }
+    this.layoutActiveGroup();
+  }
+
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    this.outerContainer.style.width = `${width}px`;
+    this.outerContainer.style.height = `${height}px`;
+    this.layoutActiveGroup();
+  }
+
+  void layoutActiveGroup() {
+    int total = this.totalTerminalCount();
+    bool showTabs = total >= 2;
+    toggleClass(this.tabsSidebar, "hidden", !showTabs);
+
+    int availW = this.width;
+    int availH = this.height;
+    if (availW <= 0 || availH <= 0) {
+      availW = this.outerContainer.clientWidth;
+      availH = this.outerContainer.clientHeight;
+    }
+    if (availW <= 0 || availH <= 0) {
+      return;
+    }
+    int groupsW = if (showTabs && availW > TABS_SIDEBAR_WIDTH + 100) { availW - TABS_SIDEBAR_WIDTH } else { availW };
+
+    TerminalGroup? g = this.activeGroup();
+    if (g == null || g.panes.length == 0) {
+      return;
+    }
+    int n = g.panes.length;
+    int paneW = (groupsW - (n - 1)) / n;
+    if (paneW < 40) {
+      paneW = 40;
+    }
+    for (TerminalInstance inst of g.panes) {
+      inst.xterm.fit(paneW, availH);
+      int c = inst.xterm.cols;
+      int r = inst.xterm.rows;
+      if (c != inst.lastCols || r != inst.lastRows) {
+        inst.lastCols = c;
+        inst.lastRows = r;
+        if (inst.state == TermState.Running) {
+          sendHost("terminal.resize", object { id: inst.id, cols: c, rows: r });
+        }
+      }
+    }
+  }
+
+  void syncVisibilityAndTabs() {
+    int total = this.totalTerminalCount();
+    setContextBool("terminalIsOpen", total > 0);
+    for (int gi = 0; gi < this.groups.length; gi++) {
+      TerminalGroup g = this.groups[gi];
+      bool active = gi == this.activeGroupIdx;
+      toggleClass(g.element, "hidden", !active);
+      for (int pi = 0; pi < g.panes.length; pi++) {
+        toggleClass(g.panes[pi].wrapperEl, "active", active && pi == g.activePaneIdx);
+      }
+    }
+    this.updateTabsUI();
+    this.updateTitleActions();
+    this.layoutActiveGroup();
+  }
+
+  void updateTabsUI() {
+    int total = this.totalTerminalCount();
+    bool showTabs = total >= 2;
+    toggleClass(this.tabsSidebar, "hidden", !showTabs);
+    if (!showTabs) {
+      this.tabsSidebar.innerHTML = "";
+      return;
+    }
+    this.tabsSidebar.innerHTML = "";
+    TerminalView self = this;
+    for (int gi = 0; gi < this.groups.length; gi++) {
+      TerminalGroup g = this.groups[gi];
+      for (int pi = 0; pi < g.panes.length; pi++) {
+        TerminalInstance inst = g.panes[pi];
+        bool isActive = gi == this.activeGroupIdx && pi == g.activePaneIdx;
+        string cls = "terminal-tabs-entry";
+        if (isActive) { cls = cls + " is-active"; }
+        if (pi > 0) { cls = cls + " split-child"; }
+        HTMLElement row = div(this.tabsSidebar, cls);
+        row.setAttribute("role", "treeitem");
+        row.setAttribute("aria-label", inst.name);
+        row.title = inst.name;
+
+        span(row, "codicon codicon-terminal", "");
+        span(row, "terminal-tab-label", inst.name);
+
+        HTMLElement actions = div(row, "terminal-tab-actions");
+        HTMLElement splitBtn = append(actions, el("a", "terminal-tab-action-btn codicon codicon-split-horizontal"));
+        splitBtn.setAttribute("role", "button");
+        splitBtn.title = "Split Terminal";
+        splitBtn.addEventListener("click", (Event e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          self.markInstanceActive(inst);
+          self.splitActiveTerminal("", [], "");
+        });
+
+        HTMLElement killBtn = append(actions, el("a", "terminal-tab-action-btn codicon codicon-trash"));
+        killBtn.setAttribute("role", "button");
+        killBtn.title = "Kill Terminal";
+        killBtn.addEventListener("click", (Event e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          self.removeInstance(inst, true);
+        });
+
+        row.addEventListener("click", (Event _e) => {
+          self.markInstanceActive(inst);
+          inst.xterm.focus();
+        });
+        row.addEventListener("contextmenu", (Event e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          MouseEvent m = asMouse(e);
+          self.showTerminalContextMenu(inst, m.clientX as JsValue as int, m.clientY as JsValue as int);
+        });
+      }
+    }
+  }
+
+  // ---- Title Bar Actions (matching 09-terminal.png + 09-terminal.html) ----
+
+  void updateTitleActions() {
+    TerminalView self = this;
+    Action[] actions = [];
+    int total = this.totalTerminalCount();
+
+    if (total == 1) {
+      Action singleTab = new Action(SINGLE_TAB_ACTION_ID, "Terminal", "", () => { self.focusActive(); });
+      singleTab.cls = "menu-entry";
+      actions.push(singleTab);
+    }
+
+    Action newDrop = new Action(NEW_DROPDOWN_ACTION_ID, "New Terminal", "", () => { self.createTerminalGroup("", [], "", ""); });
+    newDrop.cls = "monaco-dropdown-with-primary";
+    actions.push(newDrop);
+
+    Action split = new Action("workbench.action.terminal.split", "Split Terminal", "split-horizontal", () => { self.splitActiveTerminal("", [], ""); });
+    split.keybinding = "⌘\\";
+    actions.push(split);
+
+    Action kill = new Action("workbench.action.terminal.kill", "Kill Terminal", "trash", () => { self.killActive(); });
+    kill.cls = "menu-entry";
+    actions.push(kill);
+
+    MenuEntry[] menu = [
+      menuItem("Clear", () => { self.clearActive(); }),
+      menuItem("Rename...", () => { self.renameActive(); }),
+      menuSeparator(),
+      menuItem("Select Default Profile...", () => { showDefaultShellPicker(); }),
+      menuSeparator(),
+      menuItem("Run Task...", () => { runTaskCommand(); }),
+      menuItem("Run Build Task...", () => { runBuildTaskCommand(); }),
+      menuItem("Configure Tasks...", () => { configureTaskRunnerCommand(); })
+    ];
+
+    this.pane.setActions(actions, menu);
+  }
+
+  void renderSingleTabAction(HTMLElement li) {
+    TerminalInstance? inst = this.activeInstance();
+    string label = if (inst != null) { inst.name } else { "zsh" };
+    li.setAttribute("role", "presentation");
+    li.setAttribute("draggable", "true");
+    HTMLElement a = append(li, el("a", "action-label single-terminal-tab"));
+    a.setAttribute("role", "button");
+    a.setAttribute("aria-label", "Focus Terminal");
+    a.tabIndex = 0;
+    span(a, "codicon codicon-terminal", "");
+    span(a, "", label);
+    TerminalView self = this;
+    a.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      MouseEvent m = asMouse(e);
+      if (m.altKey) {
+        self.splitActiveTerminal("", [], "");
+      } else {
+        self.focusActive();
+      }
+    });
+  }
+
+  void renderNewDropdownAction(HTMLElement li) {
+    li.setAttribute("role", "presentation");
+    TerminalView self = this;
+
+    HTMLElement primaryWrap = div(li, "action-container menu-entry");
+    primaryWrap.setAttribute("role", "button");
+    primaryWrap.setAttribute("aria-disabled", "false");
+    primaryWrap.tabIndex = -1;
+    HTMLElement plus = append(primaryWrap, el("a", "action-label codicon codicon-plus"));
+    plus.setAttribute("role", "button");
+    plus.setAttribute("aria-label", "New Terminal (⌃⇧`)");
+    plus.title = "New Terminal (⌃⇧`)";
+    primaryWrap.addEventListener("mousedown", (Event e) => { e.preventDefault(); });
+    primaryWrap.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      MouseEvent m = asMouse(e);
+      if (m.altKey) {
+        self.splitActiveTerminal("", [], "");
+      } else {
+        self.createTerminalGroup("", [], "", "");
+      }
+    });
+
+    HTMLElement dropWrap = div(li, "dropdown-action-container");
+    HTMLElement dd = div(dropWrap, "monaco-dropdown");
+    HTMLElement ddLabel = div(dd, "dropdown-label");
+    HTMLElement chevron = append(ddLabel, el("a", "action-label codicon codicon-chevron-down"));
+    chevron.setAttribute("role", "button");
+    chevron.setAttribute("aria-haspopup", "true");
+    chevron.setAttribute("aria-expanded", "false");
+    chevron.setAttribute("aria-label", "Launch Profile...");
+    chevron.title = "Launch Profile...";
+    chevron.tabIndex = -1;
+    ddLabel.addEventListener("mousedown", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      int x = chevron.getBoundingClientRect().left as JsValue as int;
+      int y = chevron.getBoundingClientRect().bottom as JsValue as int;
+      self.showProfileDropdownMenu(x, y);
+    });
+  }
+
+  void showProfileDropdownMenu(int x, int y) {
+    TerminalView self = this;
+    MenuEntry[] items = [];
+    if (this.profiles.length > 0) {
+      for (ShellProfile p of this.profiles) {
+        ShellProfile prof = p;
+        string suffix = if (prof.isDefault) { " (Default)" } else { "" };
+        items.push(menuItem(prof.name + suffix, () => {
+          self.createTerminalGroup(prof.path, prof.args, "", prof.name);
+        }));
+      }
+    } else {
+      items.push(menuItem("zsh", () => { self.createTerminalGroup("/bin/zsh", ["-l"], "", "zsh"); }));
+      items.push(menuItem("bash", () => { self.createTerminalGroup("/bin/bash", ["-l"], "", "bash"); }));
+      items.push(menuItem("sh", () => { self.createTerminalGroup("/bin/sh", [], "", "sh"); }));
+    }
+    items.push(menuSeparator());
+    items.push(menuItem("Split Terminal", () => { self.splitActiveTerminal("", [], ""); }));
+    items.push(menuItem("Select Default Profile...", () => { showDefaultShellPicker(); }));
+    items.push(menuSeparator());
+    items.push(menuItem("Run Task...", () => { runTaskCommand(); }));
+    showContextMenu(items, x, y);
+  }
+
+  void showTerminalContextMenu(TerminalInstance inst, int x, int y) {
+    TerminalView self = this;
+    MenuEntry copyEntry = menuItem("Copy", () => {
+      if (inst.xterm.hasSelection()) {
+        string sel = inst.xterm.getSelection();
+        try {
+          globalThis.navigator.clipboard.writeText(sel);
+        } catch (JsValue _e) {
+        }
+      }
+    });
+    copyEntry.enabled = inst.xterm.hasSelection();
+    MenuEntry pasteEntry = menuItem("Paste", () => {
+      try {
+        JsValue p = globalThis.navigator.clipboard.readText();
+        p.then((JsValue txt) => {
+          if (txt is string) {
+            inst.xterm.paste(txt);
+          }
+        });
+      } catch (JsValue _e) {
+      }
+    });
+    MenuEntry[] items = [
+      copyEntry,
+      pasteEntry,
+      menuItem("Select All", () => { inst.xterm.selectAll(); }),
+      menuSeparator(),
+      menuItem("Clear", () => { inst.xterm.clear(); }),
+      menuItem("Split Terminal", () => {
+        self.markInstanceActive(inst);
+        self.splitActiveTerminal("", [], "");
+      }),
+      menuItem("Rename...", () => {
+        self.markInstanceActive(inst);
+        self.renameActive();
+      }),
+      menuSeparator(),
+      menuItem("Kill Terminal", () => { self.removeInstance(inst, true); })
+    ];
+    showContextMenu(items, x, y);
+  }
+}
+
+string shortenTitle(string raw) {
+  string t = raw.trim();
+  if (t.length == 0) {
+    return "";
+  }
+  // Extract process or basename when title is "user@host: /path" or "/bin/zsh"
+  int colon = t.lastIndexOf(":");
+  if (colon >= 0 && colon + 1 < t.length) {
+    string after = t.slice(colon + 1).trim();
+    if (after.length > 0 && after.length <= 24) {
+      return after;
+    }
+  }
+  if (t.length > 24) {
+    return t.slice(0, 24);
+  }
+  return t;
+}
+
+// ---- Singleton view & host helpers ----
+
+TerminalView? activeView = null;
+
+TerminalView? ensureTerminalPanelOpen() {
+  setPanelVisible(true);
+  panel.open(CONTAINER_ID);
+  return activeView;
+}
+
+async TerminalInstance? ensureActiveTerminal() {
+  if (!isXtermReady()) {
+    await xtermReady();
+  }
+  TerminalView? v = ensureTerminalPanelOpen();
+  if (v == null) {
+    return null;
+  }
+  TerminalInstance? inst = v.activeInstance();
+  if (inst == null) {
+    return v.createTerminalGroup("", [], "", "");
+  }
+  return inst;
+}
+
+// ---- Shell profile selection ----
+
+async void showDefaultShellPicker() {
+  JsValue list = await invoke("terminal.profiles", null as JsValue);
+  QuickPickItem[] items = [];
+  if (list.truthy()) {
+    int n = list.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue p = list[i];
+      string name = p.name as string;
+      string path = p.path as string;
+      QuickPickItem item = new QuickPickItem(name, path as JsValue);
+      item.description = path;
+      item.icon = "terminal";
+      items.push(item);
+    }
+  }
+  if (items.length == 0) {
+    notifyWarning("No shell profiles detected.");
+    return;
+  }
+  QuickPickOptions o = new QuickPickOptions();
+  o.placeholder = "Select your default terminal profile";
+  showQuickPick(items, o, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    string chosenName = picked[0].label;
+    string chosenPath = picked[0].data as string;
+    updateValue("terminal.integrated.defaultProfile.osx", chosenName as JsValue);
+    TerminalView? v = activeView;
+    if (v != null) {
+      for (ShellProfile sp of v.profiles) {
+        sp.isDefault = sp.path == chosenPath;
+      }
+    }
+    notifyInfo("Default terminal profile set to " + chosenName);
+  });
+}
+
+// ---- Run Active File / Run Selected Text ----
+
+string shellQuote(string s) {
+  return "'" + s.split("'").join("'\\''") + "'";
+}
+
+string commandForFile(string path) {
+  string low = path.toLowerCase();
+  string q = shellQuote(path);
+  if (low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs")) {
+    return "node " + q;
+  }
+  if (low.endsWith(".py")) {
+    return "python3 " + q;
+  }
+  if (low.endsWith(".sh")) {
+    return "sh " + q;
+  }
+  if (low.endsWith(".zsh")) {
+    return "zsh " + q;
+  }
+  if (low.endsWith(".rb")) {
+    return "ruby " + q;
+  }
+  if (low.endsWith(".go")) {
+    return "go run " + q;
+  }
+  if (low.endsWith(".ts")) {
+    return "npx tsx " + q;
+  }
+  return q;
+}
+
+async void runActiveFileCommand() {
+  string file = activeFile();
+  if (file.length == 0) {
+    notifyWarning("No active file to run in terminal.");
+    return;
+  }
+  TerminalInstance? inst = await ensureActiveTerminal();
+  TerminalView? v = activeView;
+  if (inst != null && v != null) {
+    string cmd = commandForFile(file);
+    v.sendInput(inst, cmd + "\r");
+    inst.xterm.focus();
+  }
+}
+
+async void runSelectedTextCommand() {
+  CodeEditor? ceOpt = activeCodeEditor();
+  if (ceOpt == null) {
+    notifyWarning("No active text editor.");
+    return;
+  }
+  CodeEditor ce = ceOpt;
+  TextModel? mOpt = ce.getModel();
+  if (mOpt == null) {
+    return;
+  }
+  TextModel model = mOpt;
+  Selection? selOpt = ce.getSelection();
+  string text = "";
+  if (selOpt != null) {
+    Selection sel = selOpt;
+    int sLine = sel.startLineNumber;
+    int eLine = sel.endLineNumber;
+    int sCol = sel.startColumn;
+    int eCol = sel.endColumn;
+    if (sLine == eLine && sCol == eCol) {
+      text = model.getLineContent(sLine);
+    } else if (sLine == eLine) {
+      text = model.getLineContent(sLine).slice(sCol - 1, eCol - 1);
+    } else {
+      string[] lines = [];
+      for (int ln = sLine; ln <= eLine; ln++) {
+        string lc = model.getLineContent(ln);
+        if (ln == sLine) {
+          lines.push(lc.slice(sCol - 1));
+        } else if (ln == eLine) {
+          lines.push(lc.slice(0, eCol - 1));
+        } else {
+          lines.push(lc);
+        }
+      }
+      text = lines.join("\n");
+    }
+  }
+  if (text.trim().length == 0) {
+    notifyWarning("No text selected to run in terminal.");
+    return;
+  }
+  TerminalInstance? inst = await ensureActiveTerminal();
+  TerminalView? v = activeView;
+  if (inst != null && v != null) {
+    v.sendInput(inst, text.split("\r\n").join("\r").split("\n").join("\r") + "\r");
+    inst.xterm.focus();
+  }
+}
+
+// ---- Tasks (.vscode/tasks.json) ----
+
+string stripJsonc(string src) {
+  string out = "";
+  int i = 0;
+  int n = src.length;
+  bool inStr = false;
+  while (i < n) {
+    string c = src.charAt(i);
+    if (inStr) {
+      out = out + c;
+      if (c == "\\" && i + 1 < n) {
+        out = out + src.charAt(i + 1);
+        i = i + 2;
+        continue;
+      }
+      if (c == "\"") {
+        inStr = false;
+      }
+      i = i + 1;
+      continue;
+    }
+    if (c == "\"") {
+      inStr = true;
+      out = out + c;
+      i = i + 1;
+      continue;
+    }
+    if (c == "/" && i + 1 < n && src.charAt(i + 1) == "/") {
+      i = i + 2;
+      while (i < n && src.charAt(i) != "\n") {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (c == "/" && i + 1 < n && src.charAt(i + 1) == "*") {
+      i = i + 2;
+      while (i + 1 < n && !(src.charAt(i) == "*" && src.charAt(i + 1) == "/")) {
+        i = i + 1;
+      }
+      i = i + 2;
+      continue;
+    }
+    out = out + c;
+    i = i + 1;
+  }
+  return out.replace(new Regex(",(\\s*[}\\]])", "g"), "$1");
+}
+
+string expandTaskVars(string s) {
+  string res = s.split("${workspaceFolder}").join(workspace.folder);
+  res = res.split("${workspaceFolderBasename}").join(workspace.name);
+  string file = activeFile();
+  if (file.length > 0) {
+    res = res.split("${file}").join(file);
+    res = res.split("${fileBasename}").join(basename(file));
+    if (workspace.folder.length > 0 && file.startsWith(workspace.folder + "/")) {
+      res = res.split("${relativeFile}").join(file.slice(workspace.folder.length + 1));
+    }
+  }
+  return res;
+}
+
+async TaskEntry[] loadWorkspaceTasks() {
+  TaskEntry[] out = [];
+  if (workspace.folder.length == 0) {
+    return out;
+  }
+  string tasksPath = workspace.folder + "/.vscode/tasks.json";
+  try {
+    auto st = await stat(tasksPath);
+    if (st == null) {
+      return out;
+    }
+    string raw = await readFile(tasksPath);
+    JsValue doc = JSON.parse(stripJsonc(raw));
+    if (!doc.truthy() || !doc.tasks.truthy()) {
+      return out;
+    }
+    int n = doc.tasks.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue t = doc.tasks[i];
+      string label = if (t.label is string) { t.label as string } else { if (t.command is string) { t.command as string } else { "Task " + (i + 1) } };
+      string cmd = if (t.command is string) { t.command as string } else { "" };
+      string[] args = [];
+      if (t.args.truthy()) {
+        int an = t.args.length as JsValue as int;
+        for (int j = 0; j < an; j++) {
+          args.push("" + t.args[j]);
+        }
+      }
+      string cwd = workspace.folder;
+      if (t.options.truthy() && t.options.cwd is string) {
+        cwd = expandTaskVars(t.options.cwd as string);
+      }
+      bool isBuild = false;
+      bool isDefaultBuild = false;
+      if (t.group is string && (t.group as string) == "build") {
+        isBuild = true;
+      } else if (t.group.truthy() && typeof t.group == "object") {
+        if (t.group.kind is string && (t.group.kind as string) == "build") {
+          isBuild = true;
+          isDefaultBuild = t.group.isDefault.truthy();
+        }
+      }
+      if (cmd.length > 0) {
+        out.push(new TaskEntry(label, cmd, args, cwd, isBuild, isDefaultBuild));
+      }
+    }
+  } catch (JsValue e) {
+    notifyError("Failed to parse .vscode/tasks.json");
+  }
+  return out;
+}
+
+async void executeTask(TaskEntry task) {
+  if (!isXtermReady()) {
+    await xtermReady();
+  }
+  TerminalView? v = ensureTerminalPanelOpen();
+  if (v == null) {
+    return;
+  }
+  string fullCmd = expandTaskVars(task.command);
+  for (string a of task.args) {
+    fullCmd = fullCmd + " " + expandTaskVars(a);
+  }
+  TerminalInstance inst = v.createTerminalGroup("", [], task.cwd, "Task - " + task.label);
+  v.sendInput(inst, fullCmd + "\r");
+  inst.xterm.focus();
+}
+
+async void runTaskCommand() {
+  TaskEntry[] tasks = await loadWorkspaceTasks();
+  if (tasks.length == 0) {
+    QuickPickItem cfg = new QuickPickItem("Configure Task...", "configure" as JsValue);
+    cfg.description = "Create .vscode/tasks.json";
+    cfg.icon = "gear";
+    QuickPickOptions o = new QuickPickOptions();
+    o.placeholder = "No tasks found in .vscode/tasks.json";
+    showQuickPick([cfg], o, (QuickPickItem[] picked) => {
+      if (picked.length > 0) {
+        configureTaskRunnerCommand();
+      }
+    });
+    return;
+  }
+  QuickPickItem[] items = [];
+  for (int i = 0; i < tasks.length; i++) {
+    TaskEntry t = tasks[i];
+    QuickPickItem it = new QuickPickItem(t.label, i as JsValue);
+    it.description = t.command + if (t.args.length > 0) { " " + t.args.join(" ") } else { "" };
+    it.icon = "tools";
+    items.push(it);
+  }
+  QuickPickOptions o = new QuickPickOptions();
+  o.placeholder = "Select the task to run";
+  showQuickPick(items, o, (QuickPickItem[] picked) => {
+    if (picked.length > 0) {
+      int idx = picked[0].data as JsValue as int;
+      if (idx >= 0 && idx < tasks.length) {
+        executeTask(tasks[idx]);
+      }
+    }
+  });
+}
+
+async void runBuildTaskCommand() {
+  TaskEntry[] tasks = await loadWorkspaceTasks();
+  TaskEntry[] builds = [];
+  for (TaskEntry t of tasks) {
+    if (t.isDefaultBuild) {
+      executeTask(t);
+      return;
+    }
+    if (t.isBuild) {
+      builds.push(t);
+    }
+  }
+  if (builds.length == 1) {
+    executeTask(builds[0]);
+    return;
+  }
+  if (builds.length > 1) {
+    QuickPickItem[] items = [];
+    for (int i = 0; i < builds.length; i++) {
+      QuickPickItem it = new QuickPickItem(builds[i].label, i as JsValue);
+      it.description = builds[i].command;
+      items.push(it);
+    }
+    QuickPickOptions o = new QuickPickOptions();
+    o.placeholder = "Select the build task to run";
+    showQuickPick(items, o, (QuickPickItem[] picked) => {
+      if (picked.length > 0) {
+        int idx = picked[0].data as JsValue as int;
+        if (idx >= 0 && idx < builds.length) {
+          executeTask(builds[idx]);
+        }
+      }
+    });
+    return;
+  }
+  QuickPickItem cfg = new QuickPickItem("Configure Build Task...", "configure" as JsValue);
+  cfg.description = "No build task to run found. Create .vscode/tasks.json";
+  QuickPickOptions o = new QuickPickOptions();
+  o.placeholder = "No build task to run found";
+  showQuickPick([cfg], o, (QuickPickItem[] picked) => {
+    if (picked.length > 0) {
+      configureTaskRunnerCommand();
+    }
+  });
+}
+
+const string DEFAULT_TASKS_TEMPLATE = "{\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n    {\n      \"label\": \"echo\",\n      \"type\": \"shell\",\n      \"command\": \"echo Hello\",\n      \"group\": {\n        \"kind\": \"build\",\n        \"isDefault\": true\n      }\n    }\n  ]\n}\n";
+
+async void configureTaskRunnerCommand() {
+  if (workspace.folder.length == 0) {
+    notifyWarning("Open a folder first to configure workspace tasks.");
+    return;
+  }
+  string dotVscode = workspace.folder + "/.vscode";
+  string tasksPath = dotVscode + "/tasks.json";
+  auto st = await stat(tasksPath);
+  if (st == null) {
+    await mkdir(dotVscode);
+    await writeFile(tasksPath, DEFAULT_TASKS_TEMPLATE);
+  }
+  openFile(tasksPath, pinnedOptions());
+}
+
+async void openUserTasksCommand() {
+  string dir = if (workspace.userData.length > 0) { workspace.userData + "/User" } else { workspace.folder + "/.vscode" };
+  string path = dir + "/tasks.json";
+  auto st = await stat(path);
+  if (st == null) {
+    await mkdir(dir);
+    await writeFile(path, DEFAULT_TASKS_TEMPLATE);
+  }
+  openFile(path, pinnedOptions());
+}
+
+async void toggleTerminalCmd() {
+  if (isVisible(panelPart) && panel.activeId == CONTAINER_ID) {
+    setPanelVisible(false);
+    return;
+  }
+  await ensureActiveTerminal();
+  TerminalView? v = activeView;
+  if (v != null) {
+    v.focusActive();
+  }
+}
+
+async void newTerminalCmd() {
+  if (!isXtermReady()) {
+    await xtermReady();
+  }
+  TerminalView? v = ensureTerminalPanelOpen();
+  if (v != null) {
+    v.createTerminalGroup("", [], "", "");
+  }
+}
+
+async void splitTerminalCmd() {
+  if (!isXtermReady()) {
+    await xtermReady();
+  }
+  TerminalView? v = ensureTerminalPanelOpen();
+  if (v != null) {
+    v.splitActiveTerminal("", [], "");
+  }
+}
+
+// ---- Registration ----
 
 export void registerTerminal() {
+  // Eagerly load @itslil/xterm ESM module in the background at workbench startup.
+  xtermReady();
+
+  // Terminal configuration settings.
+  registerSetting("terminal.integrated.fontFamily", "string", "Menlo, Monaco, \"Courier New\", monospace" as JsValue, "Controls the font family of the terminal.", "Features > Terminal");
+  registerSetting("terminal.integrated.fontSize", "number", 12 as JsValue, "Controls the font size in pixels of the terminal.", "Features > Terminal");
+  registerSetting("terminal.integrated.lineHeight", "number", 1.0 as JsValue, "Controls the line height of the terminal.", "Features > Terminal");
+  registerEnumSetting("terminal.integrated.cursorStyle", "block", ["block", "bar", "underline"], ["Solid block cursor", "Vertical bar cursor", "Horizontal underline cursor"], "Controls the style of terminal cursor.", "Features > Terminal");
+  registerSetting("terminal.integrated.cursorBlinking", "boolean", false as JsValue, "Controls whether the terminal cursor blinks.", "Features > Terminal");
+  registerSetting("terminal.integrated.scrollback", "number", 1000 as JsValue, "Controls the maximum amount of lines the terminal keeps in its buffer.", "Features > Terminal");
+  registerSetting("terminal.integrated.defaultProfile.osx", "string", "" as JsValue, "The default profile used on macOS.", "Features > Terminal");
+
+  // Listen to main process PTY events once globally.
+  onHost("terminal.data", (JsValue msg) => {
+    TerminalView? v = activeView;
+    if (v != null && msg.truthy()) {
+      v.handlePtyData(msg.id as JsValue as int, msg.data as string);
+    }
+  });
+  onHost("terminal.exit", (JsValue msg) => {
+    TerminalView? v = activeView;
+    if (v != null && msg.truthy()) {
+      int code = if (typeof msg.exitCode == "number") { (msg.exitCode as float).floor().toInt() } else { 0 };
+      v.handlePtyExit(msg.id as JsValue as int, code);
+    }
+  });
+
+  // Register Terminal view inside the "terminal" panel container.
+  registerView(VIEW_ID, "Terminal", CONTAINER_ID, "terminal-view-icon", 0, (ViewPane pane) => {
+    activeView = new TerminalView(pane);
+  });
+
+  // Terminal commands & keybindings.
+  registerCommand("workbench.action.terminal.toggleTerminal", "Toggle Terminal", "View", (JsValue _a) => {
+    toggleTerminalCmd();
+  });
+  registerKeybinding("ctrl+`", "workbench.action.terminal.toggleTerminal", "");
+
+  registerCommand("workbench.action.terminal.new", "Create New Terminal", "Terminal", (JsValue _a) => {
+    newTerminalCmd();
+  });
+  registerKeybinding("ctrl+shift+`", "workbench.action.terminal.new", "");
+
+  registerCommand("workbench.action.terminal.split", "Split Terminal", "Terminal", (JsValue _a) => {
+    splitTerminalCmd();
+  });
+  registerKeybinding("cmd+\\", "workbench.action.terminal.split", "terminalFocus");
+
+  registerCommand("workbench.action.terminal.kill", "Kill the Active Terminal Instance", "Terminal", (JsValue _a) => {
+    TerminalView? v = activeView;
+    if (v != null) {
+      v.killActive();
+    }
+  });
+
+  registerCommand("workbench.action.terminal.clear", "Clear", "Terminal", (JsValue _a) => {
+    TerminalView? v = activeView;
+    if (v != null) {
+      v.clearActive();
+    }
+  });
+  registerKeybinding("cmd+k", "workbench.action.terminal.clear", "terminalFocus");
+
+  registerCommand("workbench.action.terminal.rename", "Rename...", "Terminal", (JsValue _a) => {
+    TerminalView? v = activeView;
+    if (v != null) {
+      v.renameActive();
+    }
+  });
+
+  registerCommand("workbench.action.terminal.focusNext", "Focus Next Terminal in Terminal Group", "Terminal", (JsValue _a) => {
+    TerminalView? v = activeView;
+    if (v != null) {
+      v.focusRelative(1);
+    }
+  });
+
+  registerCommand("workbench.action.terminal.focusPrevious", "Focus Previous Terminal in Terminal Group", "Terminal", (JsValue _a) => {
+    TerminalView? v = activeView;
+    if (v != null) {
+      v.focusRelative(-1);
+    }
+  });
+
+  registerCommand("workbench.action.terminal.runActiveFile", "Run Active File In Active Terminal", "Terminal", (JsValue _a) => {
+    runActiveFileCommand();
+  });
+
+  registerCommand("workbench.action.terminal.runSelectedText", "Run Selected Text In Active Terminal", "Terminal", (JsValue _a) => {
+    runSelectedTextCommand();
+  });
+
+  registerCommand("workbench.action.terminal.selectDefaultShell", "Select Default Profile", "Terminal", (JsValue _a) => {
+    showDefaultShellPicker();
+  });
+
+  // Task commands & keybindings.
+  registerCommand("workbench.action.tasks.runTask", "Run Task", "Tasks", (JsValue _a) => {
+    runTaskCommand();
+  });
+
+  registerCommand("workbench.action.tasks.build", "Run Build Task", "Tasks", (JsValue _a) => {
+    runBuildTaskCommand();
+  });
+  registerKeybinding("shift+cmd+b", "workbench.action.tasks.build", "");
+
+  registerCommand("workbench.action.tasks.configureTaskRunner", "Configure Task", "Tasks", (JsValue _a) => {
+    configureTaskRunnerCommand();
+  });
+
+  registerCommand("workbench.action.tasks.openUserTasks", "Open User Tasks", "Tasks", (JsValue _a) => {
+    openUserTasksCommand();
+  });
 }

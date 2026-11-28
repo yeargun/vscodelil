@@ -2,7 +2,53 @@ version = 1
 compiler_abi = 1
 
 [root_dependencies]
+jsonc-parser = "^3.3"
+minimist = "^1.2"
+node-pty = "^1.2.0-beta.18"
+parcel-watcher = "^2.5"
 vscode-base = "^1.149"
+vscode-textmate = "^9.3"
+yauzl = "^3.4"
+
+[[packages]]
+name = "jsonc-parser"
+version = "3.3.1"
+abi = 1
+source = "../jsonc-parserlil"
+entry = "src/index.lil"
+checksum = "sha256:655f8122d2f175accdb7464aaac9a39288b9fc08ad1438d48aa26f07d78ece75"
+
+[packages.dependencies]
+
+[[packages]]
+name = "minimist"
+version = "1.2.8"
+abi = 1
+source = "../minimistlil"
+entry = "src/index.lil"
+checksum = "sha256:d59c584a6dac5355185ae5f50030a4a82492610e4ad8d67b3115f696392b19e6"
+
+[packages.dependencies]
+
+[[packages]]
+name = "node-pty"
+version = "1.2.0-beta.18"
+abi = 1
+source = "../node-ptylil"
+entry = "src/index.lil"
+checksum = "sha256:65723ce30884e20d907d1ad900095596276ae740e3f960288210fbbd11269f13"
+
+[packages.dependencies]
+
+[[packages]]
+name = "parcel-watcher"
+version = "2.5.6"
+abi = 1
+source = "../parcel-watcherlil"
+entry = "src/index.lil"
+checksum = "sha256:7b0076d5a47c6919c18a0ea1060cfea10ea7eaa0093ab5d779c69a93f8964f93"
+
+[packages.dependencies]
 
 [[packages]]
 name = "vscode-base"
@@ -10,6 +56,26 @@ version = "1.149.0"
 abi = 1
 source = "../vscode-baselil"
 entry = "src/index.lil"
-checksum = "sha256:a61b08851f0a0dd758c062c7a53c33bb4fdb35978ab962235811e409da7770a1"
+checksum = "sha256:418f84b13ec23e04b9eeb0a28f26a71ccfb7d4cd7e25b631c2ade8780b403f33"
+
+[packages.dependencies]
+
+[[packages]]
+name = "vscode-textmate"
+version = "9.3.2"
+abi = 1
+source = "../vscode-textmatelil"
+entry = "src/index.lil"
+checksum = "sha256:47ae37a48334a5ac695c3b074c2ad7b887690537f7640e8b9bcc744dd81d45c9"
+
+[packages.dependencies]
+
+[[packages]]
+name = "yauzl"
+version = "3.4.0"
+abi = 1
+source = "../yauzllil"
+entry = "src/index.lil"
+checksum = "sha256:4c9e1dd892a72a811e5ff91e3ef2f1bb3f9050a2acaf0adf233f5d97dc3afc03"
 
 [packages.dependencies]

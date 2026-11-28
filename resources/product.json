@@ -1,0 +1,134 @@
+{
+  "nameShort": "Code - LilScript",
+  "nameLong": "Code - LilScript",
+  "applicationName": "code-lilscript",
+  "dataFolderName": ".vscode-lilscript",
+  "version": "1.149.0",
+  "licenseName": "MIT",
+  "licenseUrl": "https://github.com/microsoft/vscode/blob/main/LICENSE.txt",
+  "darwinBundleIdentifier": "com.itslil.code",
+  "urlProtocol": "code-lilscript",
+  "extensionsGallery": {
+    "nlsBaseUrl": "https://www.vscode-unpkg.net/_lp/",
+    "serviceUrl": "https://marketplace.visualstudio.com/_apis/public/gallery",
+    "itemUrl": "https://marketplace.visualstudio.com/items",
+    "publisherUrl": "https://marketplace.visualstudio.com/publishers",
+    "resourceUrlTemplate": "https://{publisher}.vscode-unpkg.net/{publisher}/{name}/{version}/{path}",
+    "extensionUrlTemplate": "https://www.vscode-unpkg.net/_gallery/{publisher}/{name}/latest",
+    "controlUrl": "https://main.vscode-cdn.net/extensions/marketplace.json"
+  },
+  "configBasedExtensionTips": {
+    "git": {
+      "configPath": ".git/config",
+      "configName": "Git",
+      "recommendations": {
+        "eamodio.gitlens": {
+          "name": "GitLens"
+        }
+      }
+    },
+    "devContainer": {
+      "configPath": ".devcontainer/devcontainer.json",
+      "configName": "Dev Container",
+      "recommendations": {
+        "ms-vscode-remote.remote-containers": {
+          "name": "Dev Containers",
+          "important": true
+        }
+      }
+    }
+  },
+  "extensionRecommendations": {
+    "ms-python.python": {
+      "onFileOpen": [
+        {
+          "pathGlob": "{**/*.py,**/pyproject.toml,**/requirements.txt}",
+          "important": true
+        }
+      ]
+    },
+    "rust-lang.rust-analyzer": {
+      "onFileOpen": [
+        {
+          "pathGlob": "{**/*.rs,**/Cargo.toml}",
+          "important": true
+        }
+      ]
+    },
+    "golang.go": {
+      "onFileOpen": [
+        {
+          "pathGlob": "{**/*.go,**/go.mod}",
+          "important": true
+        }
+      ]
+    },
+    "ms-vscode.cpptools-extension-pack": {
+      "onFileOpen": [
+        {
+          "pathGlob": "{**/*.c,**/*.cpp,**/*.h,**/*.hpp,**/CMakeLists.txt}",
+          "important": true
+        }
+      ]
+    },
+    "dbaeumer.vscode-eslint": {
+      "onFileOpen": [
+        {
+          "pathGlob": "{**/.eslintrc,**/.eslintrc.json,**/eslint.config.js,**/eslint.config.mjs}",
+          "important": false
+        }
+      ]
+    },
+    "esbenp.prettier-vscode": {
+      "onFileOpen": [
+        {
+          "pathGlob": "{**/.prettierrc,**/.prettierrc.json}",
+          "important": false
+        }
+      ]
+    }
+  },
+  "exeBasedExtensionTips": {
+    "docker": {
+      "friendlyName": "Docker",
+      "recommendations": {
+        "ms-azuretools.vscode-docker": {
+          "name": "Docker"
+        }
+      }
+    },
+    "kubectl": {
+      "friendlyName": "Kubernetes",
+      "recommendations": {
+        "ms-kubernetes-tools.vscode-kubernetes-tools": {
+          "name": "Kubernetes"
+        }
+      }
+    },
+    "git": {
+      "friendlyName": "Git",
+      "recommendations": {
+        "eamodio.gitlens": {
+          "name": "GitLens"
+        }
+      }
+    }
+  },
+  "languageExtensionTips": [
+    "ms-python.python",
+    "ms-vscode.cpptools-extension-pack",
+    "ms-dotnettools.csdevkit",
+    "ms-toolsai.jupyter",
+    "vscjava.vscode-java-pack",
+    "ecmel.vscode-html-css",
+    "vue.volar",
+    "bmewburn.vscode-intelephense-client",
+    "dsznajder.es7-react-js-snippets",
+    "golang.go",
+    "ms-vscode.powershell",
+    "dart-code.dart-code",
+    "rust-lang.rust-analyzer",
+    "Shopify.ruby-lsp"
+  ],
+  "extensionProperties": {}
+}

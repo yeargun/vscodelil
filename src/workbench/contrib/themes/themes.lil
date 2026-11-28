@@ -1,5 +1,429 @@
-// Color theme picker and theme commands (vs/workbench/contrib/themes).
-// Placeholder until its owner implements it.
+// Color theme, File Icon theme, and Product Icon theme pickers & commands
+// (vs/workbench/contrib/themes/browser/themes.contribution.ts).
+
+import { HTMLElement, el, document } from "vscode-base/src/browser/dom";
+import { sortBy, compareStrings } from "vscode-base/src/common/strings";
+import { ColorTheme, ThemeKind, colorThemes, currentTheme, findTheme, applyTheme } from "../../../platform/theme";
+import { schemaByKey, registerEnumSetting, getValue, getString, updateValue, onDidChangeConfiguration } from "../../../platform/configuration";
+import { registerCommand, registerKeybinding } from "../../../platform/commands";
+import { QuickPickItem, QuickPickOptions, showQuickPick } from "../../services/quickInput";
+import { workbench } from "../../layout";
+
+export enum IconThemeKind { None, Minimal, Seti }
+export enum ProductIconThemeKind { Default }
+
+struct IconThemeOption {
+  IconThemeKind kind;
+  string settingId;
+  string label;
+  string description;
+}
+
+struct ProductIconThemeOption {
+  ProductIconThemeKind kind;
+  string settingId;
+  string label;
+}
+
+struct ThemePickRef {
+  int themeIndex;
+  string label;
+  bool pinned;
+}
+
+IconThemeOption[] ICON_THEME_OPTIONS = [
+  IconThemeOption{IconThemeKind.None, "", "None", "Disable File Icons"},
+  IconThemeOption{IconThemeKind.Minimal, "vs-minimal", "Minimal (Visual Studio Code)", ""},
+  IconThemeOption{IconThemeKind.Seti, "vs-seti", "Seti (Visual Studio Code)", ""}
+];
+
+ProductIconThemeOption[] PRODUCT_ICON_OPTIONS = [
+  ProductIconThemeOption{ProductIconThemeKind.Default, "Default", "Default"}
+];
+
+string MINIMAL_ICON_CSS =
+  ".monaco-workbench.file-icons-minimal .show-file-icons .file-icon::before { font-family: 'codicon' !important; content: '\\ea7b' !important; font-size: 16px !important; color: var(--vscode-icon-foreground) !important; background-image: none !important; }\n" +
+  ".monaco-workbench.file-icons-minimal .show-file-icons .folder-icon::before, .monaco-workbench.file-icons-minimal .show-file-icons .rootfolder-icon::before { display: none !important; content: none !important; }\n";
+
+string NONE_ICON_CSS =
+  ".monaco-workbench:not(.file-icons-enabled) .show-file-icons .file-icon::before, .monaco-workbench:not(.file-icons-enabled) .show-file-icons .folder-icon::before, .monaco-workbench:not(.file-icons-enabled) .show-file-icons .rootfolder-icon::before { display: none !important; content: none !important; width: 0 !important; padding: 0 !important; }\n";
+
+IconThemeKind currentIconTheme = IconThemeKind.Seti;
+ProductIconThemeKind currentProductIconTheme = ProductIconThemeKind.Default;
+HTMLElement? iconStyleEl = null;
+bool registered = false;
+
+void setIconThemeCss(string css) {
+  if (css.length == 0) {
+    HTMLElement? existing = iconStyleEl;
+    if (existing != null) {
+      existing.textContent = "";
+    }
+    return;
+  }
+  HTMLElement? s = iconStyleEl;
+  if (s == null) {
+    HTMLElement created = el("style", "");
+    created.id = "vscode-icon-theme-style";
+    created.setAttribute("type", "text/css");
+    document.head.appendChild(created);
+    iconStyleEl = created;
+    s = created;
+  }
+  HTMLElement node = s as JsValue as HTMLElement;
+  node.textContent = css;
+}
+
+IconThemeKind iconThemeKindFromValue(JsValue v) {
+  if (JS.strictEqual(v, null as JsValue)) {
+    return IconThemeKind.None;
+  }
+  if (v is string) {
+    string s = v;
+    if (s.length == 0 || s == "null" || s == "none") {
+      return IconThemeKind.None;
+    }
+    if (s == "vs-minimal") {
+      return IconThemeKind.Minimal;
+    }
+    return IconThemeKind.Seti;
+  }
+  return IconThemeKind.Seti;
+}
+
+void applySetiIcons() {
+  workbench.classList.add("file-icons-enabled");
+  workbench.classList.remove("file-icons-minimal");
+  setIconThemeCss("");
+}
+
+void applyMinimalIcons() {
+  workbench.classList.add("file-icons-enabled");
+  workbench.classList.add("file-icons-minimal");
+  setIconThemeCss(MINIMAL_ICON_CSS);
+}
+
+void applyNoIcons() {
+  workbench.classList.remove("file-icons-enabled");
+  workbench.classList.remove("file-icons-minimal");
+  setIconThemeCss(NONE_ICON_CSS);
+}
+
+export void applyIconTheme(IconThemeKind kind) {
+  currentIconTheme = kind;
+  match (kind) {
+    IconThemeKind.Seti => applySetiIcons(),
+    IconThemeKind.Minimal => applyMinimalIcons(),
+    IconThemeKind.None => applyNoIcons()
+  };
+}
+
+void applyProductIconTheme(ProductIconThemeKind kind) {
+  currentProductIconTheme = kind;
+}
+
+void syncColorThemeFromConfig() {
+  string label = getString("workbench.colorTheme");
+  if (label.length == 0) {
+    return;
+  }
+  ColorTheme? found = findTheme(label);
+  if (found != null) {
+    ColorTheme t = found as JsValue as ColorTheme;
+    if (t != currentTheme()) {
+      applyTheme(t);
+    }
+  }
+}
+
+void syncIconThemeFromConfig() {
+  IconThemeKind kind = iconThemeKindFromValue(getValue("workbench.iconTheme"));
+  if (kind != currentIconTheme) {
+    applyIconTheme(kind);
+  }
+}
+
+void syncProductIconThemeFromConfig() {
+  applyProductIconTheme(ProductIconThemeKind.Default);
+}
+
+int compareThemeRefs(ThemePickRef a, ThemePickRef b) {
+  if (a.pinned && !b.pinned) {
+    return -1;
+  }
+  if (!a.pinned && b.pinned) {
+    return 1;
+  }
+  return compareStrings(a.label, b.label);
+}
+
+void appendThemeGroup(QuickPickItem[] out, ThemePickRef[] group, string separator) {
+  if (group.length == 0) {
+    return;
+  }
+  ThemePickRef[] ordered = sortBy(group, compareThemeRefs);
+  for (int i = 0; i < ordered.length; i++) {
+    ThemePickRef ref = ordered[i];
+    ColorTheme t = colorThemes[ref.themeIndex];
+    QuickPickItem item = new QuickPickItem(t.label, ref.themeIndex as JsValue);
+    item.id = t.themeClass;
+    if (i == 0) {
+      item.separator = separator;
+    }
+    if (t.label == "Dark 2026") {
+      item.description = "Default Dark";
+    } else if (t.label == "Light 2026") {
+      item.description = "Default Light";
+    }
+    out.push(item);
+  }
+}
+
+void openColorThemePicker() {
+  ColorTheme original = currentTheme();
+  ThemePickRef[] lightRefs = [];
+  ThemePickRef[] darkRefs = [];
+  ThemePickRef[] hcRefs = [];
+
+  for (int i = 0; i < colorThemes.length; i++) {
+    ColorTheme t = colorThemes[i];
+    bool isPinned = t.label == "Light 2026" || t.label == "Dark 2026";
+    ThemePickRef ref = ThemePickRef{i, t.label, isPinned};
+    match (t.kind) {
+      ThemeKind.Light => lightRefs.push(ref),
+      ThemeKind.Dark => darkRefs.push(ref),
+      ThemeKind.HcDark => hcRefs.push(ref),
+      ThemeKind.HcLight => hcRefs.push(ref)
+    };
+  }
+
+  QuickPickItem[] items = [];
+  appendThemeGroup(items, lightRefs, "light themes");
+  appendThemeGroup(items, darkRefs, "dark themes");
+  appendThemeGroup(items, hcRefs, "high contrast themes");
+
+  int activeIdx = 0;
+  for (int i = 0; i < items.length; i++) {
+    int themeIdx = items[i].data as JsValue as int;
+    if (themeIdx >= 0 && themeIdx < colorThemes.length && colorThemes[themeIdx] == original) {
+      activeIdx = i;
+      break;
+    }
+  }
+
+  bool accepted = false;
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select Color Theme (Up/Down Keys to Preview)";
+  opts.matchOnDescription = true;
+  opts.sortByLabel = false;
+  opts.activeIndex = activeIdx;
+  opts.onActive = (QuickPickItem item) => {
+    if (accepted) {
+      return;
+    }
+    int idx = item.data as JsValue as int;
+    if (idx >= 0 && idx < colorThemes.length) {
+      ColorTheme target = colorThemes[idx];
+      if (target != currentTheme()) {
+        applyTheme(target);
+      }
+    }
+  };
+  opts.onCancel = () => {
+    if (!accepted && currentTheme() != original) {
+      applyTheme(original);
+    }
+  };
+
+  showQuickPick(items, opts, (QuickPickItem[] chosen) => {
+    if (chosen.length == 0) {
+      return;
+    }
+    accepted = true;
+    int idx = chosen[0].data as JsValue as int;
+    if (idx >= 0 && idx < colorThemes.length) {
+      ColorTheme picked = colorThemes[idx];
+      applyTheme(picked);
+      updateValue("workbench.colorTheme", picked.label as JsValue);
+    }
+  });
+}
+
+void openFileIconThemePicker() {
+  IconThemeKind original = currentIconTheme;
+  QuickPickItem[] items = [];
+  int activeIdx = 0;
+  for (int i = 0; i < ICON_THEME_OPTIONS.length; i++) {
+    IconThemeOption opt = ICON_THEME_OPTIONS[i];
+    QuickPickItem item = new QuickPickItem(opt.label, i as JsValue);
+    item.description = opt.description;
+    if (i == 0) {
+      item.separator = "file icon themes";
+    }
+    if (opt.kind == original) {
+      activeIdx = i;
+    }
+    items.push(item);
+  }
+
+  bool accepted = false;
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select File Icon Theme (Up/Down Keys to Preview)";
+  opts.matchOnDescription = true;
+  opts.sortByLabel = false;
+  opts.activeIndex = activeIdx;
+  opts.onActive = (QuickPickItem item) => {
+    if (accepted) {
+      return;
+    }
+    int idx = item.data as JsValue as int;
+    if (idx >= 0 && idx < ICON_THEME_OPTIONS.length) {
+      IconThemeKind nextKind = ICON_THEME_OPTIONS[idx].kind;
+      if (nextKind != currentIconTheme) {
+        applyIconTheme(nextKind);
+      }
+    }
+  };
+  opts.onCancel = () => {
+    if (!accepted && currentIconTheme != original) {
+      applyIconTheme(original);
+    }
+  };
+
+  showQuickPick(items, opts, (QuickPickItem[] chosen) => {
+    if (chosen.length == 0) {
+      return;
+    }
+    accepted = true;
+    int idx = chosen[0].data as JsValue as int;
+    if (idx >= 0 && idx < ICON_THEME_OPTIONS.length) {
+      IconThemeOption picked = ICON_THEME_OPTIONS[idx];
+      applyIconTheme(picked.kind);
+      updateValue("workbench.iconTheme", picked.settingId as JsValue);
+    }
+  });
+}
+
+void openProductIconThemePicker() {
+  ProductIconThemeKind original = currentProductIconTheme;
+  QuickPickItem[] items = [];
+  int activeIdx = 0;
+  for (int i = 0; i < PRODUCT_ICON_OPTIONS.length; i++) {
+    ProductIconThemeOption opt = PRODUCT_ICON_OPTIONS[i];
+    QuickPickItem item = new QuickPickItem(opt.label, i as JsValue);
+    if (i == 0) {
+      item.separator = "product icon themes";
+    }
+    if (opt.kind == original) {
+      activeIdx = i;
+    }
+    items.push(item);
+  }
+
+  bool accepted = false;
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select Product Icon Theme (Up/Down Keys to Preview)";
+  opts.sortByLabel = false;
+  opts.activeIndex = activeIdx;
+  opts.onActive = (QuickPickItem item) => {
+    if (accepted) {
+      return;
+    }
+    int idx = item.data as JsValue as int;
+    if (idx >= 0 && idx < PRODUCT_ICON_OPTIONS.length) {
+      applyProductIconTheme(PRODUCT_ICON_OPTIONS[idx].kind);
+    }
+  };
+  opts.onCancel = () => {
+    if (!accepted) {
+      applyProductIconTheme(original);
+    }
+  };
+
+  showQuickPick(items, opts, (QuickPickItem[] chosen) => {
+    if (chosen.length == 0) {
+      return;
+    }
+    accepted = true;
+    int idx = chosen[0].data as JsValue as int;
+    if (idx >= 0 && idx < PRODUCT_ICON_OPTIONS.length) {
+      ProductIconThemeOption picked = PRODUCT_ICON_OPTIONS[idx];
+      applyProductIconTheme(picked.kind);
+      updateValue("workbench.productIconTheme", picked.settingId as JsValue);
+    }
+  });
+}
+
+void registerThemeSettings() {
+  if (schemaByKey.get("workbench.colorTheme") == null) {
+    string[] labels = [];
+    for (ColorTheme t of colorThemes) {
+      labels.push(t.label);
+    }
+    registerEnumSetting(
+      "workbench.colorTheme",
+      "Dark 2026",
+      labels,
+      [],
+      "Specifies the color theme used in the workbench.",
+      "Workbench > Appearance"
+    );
+  }
+  if (schemaByKey.get("workbench.iconTheme") == null) {
+    registerEnumSetting(
+      "workbench.iconTheme",
+      "vs-seti",
+      ["vs-seti", "vs-minimal", ""],
+      ["Seti (Visual Studio Code)", "Minimal (Visual Studio Code)", "Disable File Icons"],
+      "Specifies the file icon theme used in the workbench or 'null' to not show any file icons.",
+      "Workbench > Appearance"
+    );
+  }
+  if (schemaByKey.get("workbench.productIconTheme") == null) {
+    registerEnumSetting(
+      "workbench.productIconTheme",
+      "Default",
+      ["Default"],
+      ["Default"],
+      "Specifies the product icon theme used.",
+      "Workbench > Appearance"
+    );
+  }
+}
 
 export void registerThemes() {
+  if (registered) {
+    return;
+  }
+  registered = true;
+  registerThemeSettings();
+
+  // Sync file icon theme on startup (keeps default Seti untouched).
+  syncIconThemeFromConfig();
+  syncProductIconThemeFromConfig();
+
+  onDidChangeConfiguration.event((string key) => {
+    if (key == "workbench.colorTheme" || key == "*") {
+      syncColorThemeFromConfig();
+    }
+    if (key == "workbench.iconTheme" || key == "*") {
+      syncIconThemeFromConfig();
+    }
+    if (key == "workbench.productIconTheme" || key == "*") {
+      syncProductIconThemeFromConfig();
+    }
+  });
+
+  registerCommand("workbench.action.selectTheme", "Color Theme", "Preferences", (JsValue a) => {
+    openColorThemePicker();
+  });
+  registerKeybinding("cmd+k cmd+t", "workbench.action.selectTheme", "");
+
+  registerCommand("workbench.action.selectIconTheme", "File Icon Theme", "Preferences", (JsValue a) => {
+    openFileIconThemePicker();
+  });
+
+  registerCommand("workbench.action.selectProductIconTheme", "Product Icon Theme", "Preferences", (JsValue a) => {
+    openProductIconThemePicker();
+  });
 }

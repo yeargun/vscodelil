@@ -6,7 +6,7 @@
 // out/), renamed and given VS Code's icon, then signed ad hoc so macOS on Apple silicon runs
 // it. Nothing here is notarized: a downloaded copy opens with right-click > Open the first time.
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const root = resolve(dirname(new URL(import.meta.url).pathname), "..");
@@ -25,7 +25,9 @@ const run = (cmd, argv, opts = {}) => execFileSync(cmd, argv, { stdio: "inherit"
 const t0 = Date.now();
 
 if (!args.includes("--skip-build")) {
-  run("node", [join(root, "scripts/build.mjs"), "--profile", profile], { env: { ...process.env, VSCODELIL_OUT: out } });
+  const buildArgs = [join(root, "scripts/build.mjs"), "--profile", profile];
+  if (args.includes("--no-lock")) buildArgs.push("--no-lock");
+  run("node", buildArgs, { env: { ...process.env, VSCODELIL_OUT: out } });
 }
 if (!existsSync(join(out, "main.js"))) throw new Error(`no build in ${out}`);
 
@@ -61,6 +63,13 @@ writeFileSync(join(app, "package.json"), JSON.stringify(appPkg, null, 2) + "\n")
 cpSync(out, join(app, "out"), { recursive: true });
 
 // 3. Ad-hoc signature (Apple silicon refuses modified unsigned bundles).
+for (const binName of ["rg", "pty-helper"]) {
+  const binPath = join(app, "out/bin", binName);
+  if (existsSync(binPath)) {
+    chmodSync(binPath, 0o755);
+    run("codesign", ["--force", "--sign", "-", binPath]);
+  }
+}
 run("codesign", ["--force", "--deep", "--sign", "-", appPath]);
 run("codesign", ["--verify", "--deep", "--strict", appPath]);
 

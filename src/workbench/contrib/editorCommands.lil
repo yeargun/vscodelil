@@ -1,0 +1,1343 @@
+// All remaining workbench, editor, selection, view/layout, auto-save, untitled file,
+// workspace symbol, snippet, profile, debug, and help commands referenced by menus and shortcuts.
+
+import { HTMLElement, div, el, append, setTimeout, clearTimeout } from "vscode-base/src/browser/dom";
+import { basename, dirname } from "vscode-base/src/common/strings";
+import { jsonParse, jsonPretty, toStr, toArray } from "vscode-base/src/common/js";
+import { registerCommand, registerKeybinding, executeCommand, setContext, setContextBool } from "../../platform/commands";
+import { getString, getBool, getNumber, updateValue, onDidChangeConfiguration } from "../../platform/configuration";
+import { invoke, sendHost, readFile, writeFile, mkdir, readDir, FileStat, hostPlatform } from "../../base/host";
+import { workbench, sidebarPart, panelPart, auxiliarybarPart, statusbarPart, activitybarPart, editorPart, isVisible, setSideBarVisible, setPanelVisible, setAuxiliaryBarVisible, setStatusBarVisible, setActivityBarVisible, setAuxiliaryBarSize, windowWidth, layoutWorkbench } from "../layout";
+import { panel } from "../parts/parts";
+import { openContainer } from "../actions";
+import { ViewContainer, ViewDescriptor, ViewLocation, containersAt } from "../views";
+import { updateChecked } from "../parts/activitybar/activitybar";
+import { openFile, openCustomEditor, CustomEditorInput, OpenOptions, pinnedOptions, activeFile, activeCodeEditor, openFiles, onDidActiveEditorChange, onDidChangeDirty } from "../services/editorService";
+import { workspace } from "../services/workspace";
+import { QuickPickItem, QuickPickOptions, showQuickPick } from "../services/quickInput";
+import { Marker, allMarkers } from "../services/markers";
+import { notifyInfo, notifyWarning, notifyError } from "../services/notification";
+import { CodeEditor, TextModel, Position, Selection, languageForPath } from "../../lib/monaco";
+import { DocSymbol, scanSymbols } from "../parts/editor/symbols";
+
+extern JsValue globalThis;
+
+// ---- state & enums -----------------------------------------------------------------------
+
+enum AutoSaveMode { Off, AfterDelay }
+
+struct SelRange {
+  int startLine;
+  int startCol;
+  int endLine;
+  int endCol;
+}
+
+int untitledCounter = 0;
+int autoSaveTimer = 0;
+CodeEditor? hookedEditor = null;
+
+// Zen mode saved visibility
+bool zenActive = false;
+bool zenPrevSidebar = true;
+bool zenPrevPanel = false;
+bool zenPrevAux = true;
+bool zenPrevStatus = true;
+bool zenPrevActivity = true;
+
+// Layout toggles
+bool centeredActive = false;
+bool sidebarRight = false;
+bool auxMaximized = false;
+int auxPrevSize = 300;
+bool auxPrevSidebar = true;
+bool debugRunning = false;
+
+// Smart selection stack & breakpoints per file
+SelRange[] smartSelStack = [];
+string smartSelFile = "";
+Map<string, int[]> breakpointsByFile = new Map();
+
+// ---- helpers -----------------------------------------------------------------------------
+
+AutoSaveMode currentAutoSaveMode() {
+  string mode = getString("files.autoSave");
+  return if (mode == "afterDelay") { AutoSaveMode.AfterDelay } else { AutoSaveMode.Off };
+}
+
+void scheduleAutoSave() {
+  clearTimeout(autoSaveTimer);
+  if (currentAutoSaveMode() != AutoSaveMode.AfterDelay) {
+    return;
+  }
+  int delay = getNumber("files.autoSaveDelay") as JsValue as int;
+  if (delay <= 0) {
+    delay = 1000;
+  }
+  autoSaveTimer = setTimeout(() => {
+    if (currentAutoSaveMode() == AutoSaveMode.AfterDelay) {
+      executeCommand("workbench.action.files.saveAll", null as JsValue);
+    }
+  }, delay);
+}
+
+void attachActiveEditorListeners() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  // Apply persisted wordWrap setting to the editor
+  string ww = getString("editor.wordWrap");
+  if (ww == "on" || ww == "off") {
+    ed.updateOptions(object { wordWrap: ww });
+  }
+  if (hookedEditor == ed) {
+    return;
+  }
+  hookedEditor = ed;
+  ed.onDidChangeModelContent((JsValue e) => {
+    if (currentAutoSaveMode() == AutoSaveMode.AfterDelay) {
+      scheduleAutoSave();
+    }
+  });
+}
+
+void applyModelEdits(TextModel model, JsValue[] edits) {
+  JsValue mv = model as JsValue;
+  if (mv.applyEdits.truthy()) {
+    mv.applyEdits(edits as JsValue);
+  } else if (mv.pushEditOperations.truthy()) {
+    mv.pushEditOperations([] as JsValue, edits as JsValue, null as JsValue);
+  }
+}
+
+string wordUnderCursor(TextModel model, int lineNum, int col) {
+  string line = model.getLineContent(lineNum);
+  int c = col - 1;
+  if (c < 0) {
+    c = 0;
+  }
+  if (c > line.length) {
+    c = line.length;
+  }
+  Regex re = new Regex("[A-Za-z0-9_$]");
+  int s = c;
+  while (s > 0 && re.test(line.slice(s - 1, s))) {
+    s = s - 1;
+  }
+  int e = c;
+  while (e < line.length && re.test(line.slice(e, e + 1))) {
+    e = e + 1;
+  }
+  return line.slice(s, e);
+}
+
+int wordStartCol(string line, int col) {
+  int c = col - 1;
+  if (c < 0) {
+    c = 0;
+  }
+  if (c > line.length) {
+    c = line.length;
+  }
+  Regex re = new Regex("[A-Za-z0-9_$]");
+  int s = c;
+  while (s > 0 && re.test(line.slice(s - 1, s))) {
+    s = s - 1;
+  }
+  return s + 1;
+}
+
+int wordEndCol(string line, int col) {
+  int c = col - 1;
+  if (c < 0) {
+    c = 0;
+  }
+  if (c > line.length) {
+    c = line.length;
+  }
+  Regex re = new Regex("[A-Za-z0-9_$]");
+  int e = c;
+  while (e < line.length && re.test(line.slice(e, e + 1))) {
+    e = e + 1;
+  }
+  return e + 1;
+}
+
+void triggerOrFallback(string id) {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  ed.trigger("keyboard", id, null as JsValue);
+  ed.focus();
+}
+
+// ---- untitled files & workspace file ops -------------------------------------------------
+
+async void newUntitledFile() {
+  string base = if (workspace.userData.length > 0) { workspace.userData + "/untitled" } else { workspace.home + "/.vscodelil-untitled" };
+  await mkdir(base);
+  string[] open = openFiles();
+  string path = "";
+  while (path.length == 0) {
+    untitledCounter = untitledCounter + 1;
+    string cand = base + "/Untitled-" + untitledCounter;
+    if (open.indexOf(cand) < 0) {
+      path = cand;
+    }
+  }
+  await writeFile(path, "");
+  openFile(path, pinnedOptions());
+}
+
+async void closeFolderAction() {
+  if (workspace.folder.length == 0) {
+    notifyInfo("No folder is currently open.");
+    return;
+  }
+  await invoke("window.newWindow", null as JsValue);
+  sendHost("window.command", "close" as JsValue);
+}
+
+async void openWorkspaceAction() {
+  JsValue picked = await invoke("window.openFileDialog", null as JsValue);
+  if (!picked.truthy()) {
+    return;
+  }
+  JsValue[] paths = toArray(picked);
+  if (paths.length == 0) {
+    return;
+  }
+  string file = toStr(paths[0]);
+  if (file.endsWith(".code-workspace")) {
+    try {
+      string raw = await readFile(file);
+      JsValue parsed = jsonParse(raw);
+      JsValue[] folders = toArray(parsed.folders);
+      if (folders.length > 0 && folders[0].path is string) {
+        string fp = folders[0].path as string;
+        if (!fp.startsWith("/")) {
+          fp = dirname(file) + "/" + fp;
+        }
+        await invoke("window.openFolder", fp as JsValue);
+        return;
+      }
+    } catch (auto e) {
+      notifyError("Unable to open workspace file: " + file);
+      return;
+    }
+  }
+  openFile(file, pinnedOptions());
+}
+
+async void addRootFolderAction() {
+  JsValue folder = await invoke("window.openFolderDialog", null as JsValue);
+  if (folder is string) {
+    string f = folder as JsValue as string;
+    await invoke("window.openFolder", f as JsValue);
+    notifyInfo("Opened folder: " + basename(f));
+  }
+}
+
+async void saveWorkspaceAsAction() {
+  string defName = if (workspace.name.length > 0) { workspace.name + ".code-workspace" } else { "untitled.code-workspace" };
+  string defPath = if (workspace.folder.length > 0) { workspace.folder + "/" + defName } else { workspace.home + "/" + defName };
+  JsValue target = await invoke("window.saveDialog", defPath as JsValue);
+  if (!(target is string)) {
+    return;
+  }
+  string outPath = target as JsValue as string;
+  JsValue[] folders = [];
+  if (workspace.folder.length > 0) {
+    folders.push(object { path: workspace.folder });
+  }
+  string content = jsonPretty(object { folders: folders as JsValue, settings: object {} }) + "\n";
+  bool ok = await writeFile(outPath, content);
+  if (ok) {
+    notifyInfo("Saved workspace to " + basename(outPath));
+    openFile(outPath, pinnedOptions());
+  }
+}
+
+async void duplicateWorkspaceAction() {
+  if (workspace.folder.length > 0) {
+    await invoke("window.openFolder", workspace.folder as JsValue);
+  } else {
+    await invoke("window.newWindow", null as JsValue);
+  }
+}
+
+void openRecentPicker() {
+  QuickPickItem[] items = [];
+  if (workspace.folder.length > 0) {
+    QuickPickItem ws = new QuickPickItem(workspace.name, object { kind: "folder", path: workspace.folder });
+    ws.description = workspace.folder;
+    ws.icon = "folder";
+    ws.separator = "folders & workspaces";
+    items.push(ws);
+  }
+  string[] open = openFiles();
+  for (int i = 0; i < open.length; i++) {
+    string p = open[i];
+    QuickPickItem it = new QuickPickItem(basename(p), object { kind: "file", path: p });
+    it.description = dirname(p);
+    it.icon = "file";
+    if (i == 0) {
+      it.separator = "open editors";
+    }
+    items.push(it);
+  }
+  if (items.length == 0) {
+    items.push(new QuickPickItem("No recently opened files or folders", null as JsValue));
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select to open (recently opened)";
+  opts.matchOnDescription = true;
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0 || !picked[0].data.truthy()) {
+      return;
+    }
+    JsValue d = picked[0].data;
+    if (toStr(d.kind) == "folder") {
+      invoke("window.openFolder", d.path);
+    } else if (d.path is string) {
+      openFile(d.path as string, pinnedOptions());
+    }
+  });
+}
+
+// ---- editor & selection implementations --------------------------------------------------
+
+void selectAllAction() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  ed.trigger("keyboard", "selectAll", null as JsValue);
+  TextModel? m = ed.getModel();
+  if (m != null) {
+    int lastLine = m.getLineCount();
+    int lastCol = m.getLineContent(lastLine).length + 1;
+    ed.setSelection(object { startLineNumber: 1, startColumn: 1, endLineNumber: lastLine, endColumn: lastCol });
+  }
+  ed.focus();
+}
+
+void smartSelectExpand() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  TextModel? m = ed.getModel();
+  Selection? s = ed.getSelection();
+  if (m == null || s == null) {
+    return;
+  }
+  string f = activeFile();
+  if (f != smartSelFile) {
+    smartSelStack = [];
+    smartSelFile = f;
+  }
+  SelRange cur = SelRange{s.startLineNumber, s.startColumn, s.endLineNumber, s.endColumn};
+  smartSelStack.push(cur);
+
+  string line = m.getLineContent(cur.startLine);
+  int ws = wordStartCol(line, cur.startCol);
+  int we = wordEndCol(line, cur.startCol);
+  if (cur.startLine == cur.endLine && cur.startCol == cur.endCol && we > ws) {
+    ed.setSelection(object { startLineNumber: cur.startLine, startColumn: ws, endLineNumber: cur.startLine, endColumn: we });
+    return;
+  }
+  if (cur.startLine == cur.endLine && (cur.startCol > 1 || cur.endCol < line.length + 1)) {
+    ed.setSelection(object { startLineNumber: cur.startLine, startColumn: 1, endLineNumber: cur.startLine, endColumn: line.length + 1 });
+    return;
+  }
+  int lastLine = m.getLineCount();
+  int lastCol = m.getLineContent(lastLine).length + 1;
+  if (cur.startLine > 1 || cur.endLine < lastLine) {
+    ed.trigger("keyboard", "editor.action.smartSelect.expand", null as JsValue);
+    Selection? after = ed.getSelection();
+    if (after == null || (after.startLineNumber == cur.startLine && after.startColumn == cur.startCol && after.endLineNumber == cur.endLine && after.endColumn == cur.endCol)) {
+      ed.setSelection(object { startLineNumber: 1, startColumn: 1, endLineNumber: lastLine, endColumn: lastCol });
+    }
+  }
+}
+
+void smartSelectShrink() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  if (smartSelStack.length > 0 && activeFile() == smartSelFile) {
+    SelRange prev = smartSelStack.pop() as JsValue as SelRange;
+    ed.setSelection(object { startLineNumber: prev.startLine, startColumn: prev.startCol, endLineNumber: prev.endLine, endColumn: prev.endCol });
+    return;
+  }
+  ed.trigger("keyboard", "editor.action.smartSelect.shrink", null as JsValue);
+}
+
+void duplicateSelectionAction() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  TextModel? m = ed.getModel();
+  Selection? s = ed.getSelection();
+  if (m == null || s == null) {
+    return;
+  }
+  if (s.startLineNumber == s.endLineNumber && s.startColumn == s.endColumn) {
+    ed.trigger("keyboard", "editor.action.copyLinesDownAction", null as JsValue);
+    return;
+  }
+  JsValue mv = m as JsValue;
+  string selected = "";
+  if (mv.getValueInRange.truthy()) {
+    selected = toStr(mv.getValueInRange(object {
+      startLineNumber: s.startLineNumber,
+      startColumn: s.startColumn,
+      endLineNumber: s.endLineNumber,
+      endColumn: s.endColumn
+    }));
+  } else if (s.startLineNumber == s.endLineNumber) {
+    selected = m.getLineContent(s.startLineNumber).slice(s.startColumn - 1, s.endColumn - 1);
+  }
+  if (selected.length == 0) {
+    return;
+  }
+  JsValue[] edits = [object {
+    range: object {
+      startLineNumber: s.endLineNumber,
+      startColumn: s.endColumn,
+      endLineNumber: s.endLineNumber,
+      endColumn: s.endColumn
+    },
+    text: selected
+  }];
+  applyModelEdits(m, edits);
+  string[] parts = selected.split("\n");
+  int endL = s.endLineNumber + parts.length - 1;
+  int endC = if (parts.length == 1) { s.endColumn + selected.length } else { parts[parts.length - 1].length + 1 };
+  ed.setSelection(object { startLineNumber: s.endLineNumber, startColumn: s.endColumn, endLineNumber: endL, endColumn: endC });
+}
+
+void insertCursorAtLineEndsAction() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  TextModel? m = ed.getModel();
+  Selection? s = ed.getSelection();
+  if (m == null || s == null) {
+    return;
+  }
+  JsValue ev = ed as JsValue;
+  if (ev.setSelections.truthy()) {
+    JsValue[] sels = [];
+    for (int ln = s.startLineNumber; ln <= s.endLineNumber; ln++) {
+      int col = m.getLineContent(ln).length + 1;
+      sels.push(object { selectionStartLineNumber: ln, selectionStartColumn: col, positionLineNumber: ln, positionColumn: col });
+    }
+    ev.setSelections(sels as JsValue);
+  } else {
+    int col = m.getLineContent(s.endLineNumber).length + 1;
+    ed.setPosition(object { lineNumber: s.endLineNumber, column: col });
+  }
+  ed.focus();
+}
+
+void addSelectionPreviousMatchAction() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  TextModel? m = ed.getModel();
+  Selection? s = ed.getSelection();
+  if (m == null || s == null) {
+    return;
+  }
+  string needle = "";
+  if (s.startLineNumber == s.endLineNumber && s.startColumn != s.endColumn) {
+    needle = m.getLineContent(s.startLineNumber).slice(s.startColumn - 1, s.endColumn - 1);
+  } else {
+    needle = wordUnderCursor(m, s.startLineNumber, s.startColumn);
+  }
+  if (needle.length == 0) {
+    return;
+  }
+  // Search backwards from line/col before selection start
+  int lineCount = m.getLineCount();
+  int startLn = s.startLineNumber;
+  int beforeCol = s.startColumn - 1;
+  for (int step = 0; step <= lineCount; step++) {
+    int ln = startLn - step;
+    if (ln < 1) {
+      ln = ln + lineCount;
+    }
+    string text = m.getLineContent(ln);
+    int limit = if (step == 0) { beforeCol - needle.length } else { text.length };
+    if (limit >= 0) {
+      int found = text.lastIndexOf(needle, limit);
+      if (found >= 0) {
+        ed.setSelection(object { startLineNumber: ln, startColumn: found + 1, endLineNumber: ln, endColumn: found + 1 + needle.length });
+        ed.revealLineInCenterIfOutsideViewport(ln);
+        return;
+      }
+    }
+  }
+}
+
+void toggleWordWrapAction() {
+  string cur = getString("editor.wordWrap");
+  string next = if (cur == "on") { "off" } else { "on" };
+  updateValue("editor.wordWrap", next as JsValue);
+  CodeEditor? ce = activeCodeEditor();
+  if (ce != null) {
+    ce.updateOptions(object { wordWrap: next });
+  }
+  notifyInfo("Word Wrap: " + next);
+}
+
+// ---- Emmet abbreviation expander ---------------------------------------------------------
+
+string expandEmmetSegment(string seg) {
+  if (seg == "!") {
+    return "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>Document</title>\n</head>\n<body>\n  \n</body>\n</html>";
+  }
+  int repeat = 1;
+  string core = seg;
+  int star = core.lastIndexOf("*");
+  if (star > 0) {
+    int n = globalThis.parseInt(core.slice(star + 1), 10) as JsValue as int;
+    if (n > 0 && n <= 50) {
+      repeat = n;
+      core = core.slice(0, star);
+    }
+  }
+  string innerText = "";
+  int bOpen = core.indexOf("{");
+  int bClose = core.lastIndexOf("}");
+  if (bOpen >= 0 && bClose > bOpen) {
+    innerText = core.slice(bOpen + 1, bClose);
+    core = core.slice(0, bOpen);
+  }
+  string tag = "";
+  string id = "";
+  string[] classes = [];
+  int i = 0;
+  int mode = 0; // 0 = tag, 1 = id, 2 = class
+  string buf = "";
+  while (i <= core.length) {
+    string ch = if (i < core.length) { core.charAt(i) } else { "" };
+    if (i == core.length || ch == "#" || ch == ".") {
+      if (buf.length > 0) {
+        if (mode == 0) {
+          tag = buf;
+        } else if (mode == 1) {
+          id = buf;
+        } else {
+          classes.push(buf);
+        }
+      }
+      buf = "";
+      if (ch == "#") {
+        mode = 1;
+      } else if (ch == ".") {
+        mode = 2;
+      }
+    } else {
+      buf = buf + ch;
+    }
+    i = i + 1;
+  }
+  if (tag.length == 0) {
+    tag = "div";
+  }
+  string attrs = "";
+  if (id.length > 0) {
+    attrs = attrs + ` id="${id}"`;
+  }
+  if (classes.length > 0) {
+    attrs = attrs + ` class="${classes.join(" ")}"`;
+  }
+  bool selfClose = tag == "img" || tag == "br" || tag == "hr" || tag == "input" || tag == "meta" || tag == "link";
+  string single = if (selfClose) { `<${tag}${attrs}>` } else { `<${tag}${attrs}>${innerText}</${tag}>` };
+  if (repeat == 1) {
+    return single;
+  }
+  string[] copies = [];
+  for (int k = 0; k < repeat; k++) {
+    copies.push(single);
+  }
+  return copies.join("\n");
+}
+
+string expandEmmetExpr(string abbr) {
+  string[] parts = abbr.split(">");
+  if (parts.length == 1) {
+    return expandEmmetSegment(parts[0]);
+  }
+  string inner = expandEmmetSegment(parts[parts.length - 1]);
+  int i = parts.length - 2;
+  while (i >= 0) {
+    string outer = expandEmmetSegment(parts[i]);
+    int closeIdx = outer.lastIndexOf("</");
+    if (closeIdx >= 0) {
+      inner = outer.slice(0, closeIdx) + inner + outer.slice(closeIdx);
+    } else {
+      inner = outer + inner;
+    }
+    i = i - 1;
+  }
+  return inner;
+}
+
+void expandEmmetAction() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  TextModel? m = ed.getModel();
+  Position? pos = ed.getPosition();
+  if (m == null || pos == null) {
+    return;
+  }
+  string line = m.getLineContent(pos.lineNumber);
+  int endIdx = pos.column - 1;
+  if (endIdx <= 0) {
+    return;
+  }
+  int startIdx = endIdx;
+  while (startIdx > 0) {
+    string ch = line.charAt(startIdx - 1);
+    if (ch == " " || ch == "\t") {
+      break;
+    }
+    startIdx = startIdx - 1;
+  }
+  string abbr = line.slice(startIdx, endIdx);
+  if (abbr.length == 0) {
+    return;
+  }
+  string expanded = expandEmmetExpr(abbr);
+  JsValue[] edits = [object {
+    range: object {
+      startLineNumber: pos.lineNumber,
+      startColumn: startIdx + 1,
+      endLineNumber: pos.lineNumber,
+      endColumn: endIdx + 1
+    },
+    text: expanded
+  }];
+  applyModelEdits(m, edits);
+  int closeTag = expanded.indexOf("</");
+  if (closeTag > 0 && !expanded.includes("\n")) {
+    ed.setPosition(object { lineNumber: pos.lineNumber, column: startIdx + 1 + closeTag });
+  }
+  ed.focus();
+}
+
+// ---- navigation: definition, references, markers -----------------------------------------
+
+DocSymbol? findSymbolNamed(DocSymbol[] list, string name) {
+  for (DocSymbol s of list) {
+    if (s.name == name) {
+      return s;
+    }
+    DocSymbol? child = findSymbolNamed(s.children, name);
+    if (child != null) {
+      return child;
+    }
+  }
+  return null;
+}
+
+async void revealDefinitionAction() {
+  CodeEditor? ce = activeCodeEditor();
+  if (ce == null) {
+    return;
+  }
+  CodeEditor ed = ce as JsValue as CodeEditor;
+  TextModel? m = ed.getModel();
+  Position? pos = ed.getPosition();
+  if (m == null || pos == null) {
+    return;
+  }
+  string word = wordUnderCursor(m, pos.lineNumber, pos.column);
+  if (word.length == 0) {
+    ed.trigger("keyboard", "editor.action.revealDefinition", null as JsValue);
+    return;
+  }
+  // 1. Check active file symbols
+  DocSymbol[] localSyms = scanSymbols(m.getValue(), m.getLanguageId());
+  DocSymbol? hit = findSymbolNamed(localSyms, word);
+  if (hit != null && hit.startLine != pos.lineNumber) {
+    ed.setPosition(object { lineNumber: hit.startLine, column: 1 });
+    ed.revealLineInCenter(hit.startLine);
+    ed.focus();
+    return;
+  }
+  // 2. Check workspace files
+  if (workspace.folder.length > 0) {
+    try {
+      JsValue r = await invoke("quickOpen.files", object { folder: workspace.folder });
+      JsValue[] files = toArray(r.files);
+      int scanned = 0;
+      for (JsValue rf of files) {
+        if (scanned >= 80) {
+          break;
+        }
+        string rel = toStr(rf);
+        string abs = workspace.folder + "/" + rel;
+        string lang = languageForPath(abs);
+        if (lang == "plaintext" || lang == "json" || lang == "jsonc") {
+          continue;
+        }
+        scanned = scanned + 1;
+        string text = await readFile(abs);
+        if (!text.includes(word)) {
+          continue;
+        }
+        DocSymbol? remote = findSymbolNamed(scanSymbols(text, lang), word);
+        if (remote != null) {
+          OpenOptions opts = pinnedOptions();
+          opts.line = remote.startLine;
+          opts.column = 1;
+          openFile(abs, opts);
+          return;
+        }
+      }
+    } catch (auto e) {
+    }
+  }
+  ed.trigger("keyboard", "editor.action.revealDefinition", null as JsValue);
+}
+
+void goToReferencesAction() {
+  // Search view's findInFiles seeds directly from the editor's selection or word under cursor!
+  executeCommand("workbench.action.findInFiles", null as JsValue);
+}
+
+void navigateMarker(bool forward) {
+  Marker[] all = allMarkers();
+  if (all.length == 0) {
+    triggerOrFallback(if (forward) { "editor.action.marker.next" } else { "editor.action.marker.prev" });
+    return;
+  }
+  string curFile = activeFile();
+  int curLine = 1;
+  int curCol = 1;
+  CodeEditor? ce = activeCodeEditor();
+  if (ce != null) {
+    Position? p = ce.getPosition();
+    if (p != null) {
+      curLine = p.lineNumber;
+      curCol = p.column;
+    }
+  }
+  int best = -1;
+  if (forward) {
+    for (int i = 0; i < all.length; i++) {
+      Marker m = all[i];
+      if (m.resource == curFile && (m.line > curLine || (m.line == curLine && m.column > curCol))) {
+        best = i;
+        break;
+      }
+    }
+    if (best < 0) {
+      for (int i = 0; i < all.length; i++) {
+        if (all[i].resource > curFile) {
+          best = i;
+          break;
+        }
+      }
+    }
+    if (best < 0) {
+      best = 0;
+    }
+  } else {
+    int i = all.length - 1;
+    while (i >= 0) {
+      Marker m = all[i];
+      if (m.resource == curFile && (m.line < curLine || (m.line == curLine && m.column < curCol))) {
+        best = i;
+        break;
+      }
+      i = i - 1;
+    }
+    if (best < 0) {
+      int j = all.length - 1;
+      while (j >= 0) {
+        if (all[j].resource < curFile) {
+          best = j;
+          break;
+        }
+        j = j - 1;
+      }
+    }
+    if (best < 0) {
+      best = all.length - 1;
+    }
+  }
+  Marker target = all[best];
+  OpenOptions o = new OpenOptions();
+  o.preview = false;
+  o.line = target.line;
+  o.column = target.column;
+  openFile(target.resource, o);
+}
+
+// ---- view & layout commands --------------------------------------------------------------
+
+void openViewPicker() {
+  QuickPickItem[] items = [];
+  for (ViewLocation loc of [ViewLocation.Sidebar, ViewLocation.Panel, ViewLocation.AuxiliaryBar]) {
+    string groupLabel = match (loc) {
+      ViewLocation.Sidebar => "Primary Side Bar",
+      ViewLocation.Panel => "Panel",
+      ViewLocation.AuxiliaryBar => "Secondary Side Bar"
+    };
+    bool firstInLoc = true;
+    for (ViewContainer c of containersAt(loc)) {
+      if (c.views.length == 0) {
+        QuickPickItem it = new QuickPickItem(c.title, c.id as JsValue);
+        it.icon = c.icon;
+        if (firstInLoc) {
+          it.separator = groupLabel;
+          firstInLoc = false;
+        }
+        items.push(it);
+      } else {
+        for (ViewDescriptor v of c.views) {
+          QuickPickItem it = new QuickPickItem(v.name, c.id as JsValue);
+          it.description = c.title;
+          it.icon = v.icon;
+          if (firstInLoc) {
+            it.separator = groupLabel;
+            firstInLoc = false;
+          }
+          items.push(it);
+        }
+      }
+    }
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Type the name of a view to open";
+  opts.matchOnDescription = true;
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length > 0 && picked[0].data is string) {
+      openContainer(picked[0].data as JsValue as string);
+    }
+  });
+}
+
+void toggleZenModeAction() {
+  if (!zenActive) {
+    zenPrevSidebar = isVisible(sidebarPart);
+    zenPrevPanel = isVisible(panelPart);
+    zenPrevAux = isVisible(auxiliarybarPart);
+    zenPrevStatus = isVisible(statusbarPart);
+    zenPrevActivity = isVisible(activitybarPart);
+    zenActive = true;
+    setSideBarVisible(false);
+    setPanelVisible(false);
+    setAuxiliaryBarVisible(false);
+    setStatusBarVisible(false);
+    setActivityBarVisible(false);
+    workbench.classList.add("zen-mode");
+    setContextBool("inZenMode", true);
+    updateChecked();
+    layoutWorkbench();
+  } else {
+    zenActive = false;
+    workbench.classList.remove("zen-mode");
+    setContextBool("inZenMode", false);
+    setActivityBarVisible(zenPrevActivity);
+    setSideBarVisible(zenPrevSidebar);
+    setPanelVisible(zenPrevPanel);
+    setAuxiliaryBarVisible(zenPrevAux);
+    setStatusBarVisible(zenPrevStatus);
+    updateChecked();
+    layoutWorkbench();
+  }
+}
+
+void toggleCenteredLayoutAction() {
+  centeredActive = !centeredActive;
+  editorPart.element.classList.toggle("centered-layout", centeredActive);
+  workbench.classList.toggle("centered-layout", centeredActive);
+  setContextBool("centeredLayoutIsActive", centeredActive);
+  layoutWorkbench();
+}
+
+void toggleSidebarPositionAction() {
+  sidebarRight = !sidebarRight;
+  string loc = if (sidebarRight) { "right" } else { "left" };
+  workbench.classList.toggle("sidebar-right", sidebarRight);
+  sidebarPart.element.classList.toggle("left", !sidebarRight);
+  sidebarPart.element.classList.toggle("right", sidebarRight);
+  activitybarPart.element.classList.toggle("left", !sidebarRight);
+  activitybarPart.element.classList.toggle("right", sidebarRight);
+  updateValue("workbench.sideBar.location", loc as JsValue);
+  layoutWorkbench();
+}
+
+void toggleMenuBarAction() {
+  string cur = getString("window.menuBarVisibility");
+  string next = if (cur == "toggle") { "classic" } else { "toggle" };
+  updateValue("window.menuBarVisibility", next as JsValue);
+  notifyInfo("Menu Bar visibility set to: " + next);
+}
+
+void togglePanelContainer(string containerId) {
+  if (isVisible(panelPart) && panel.activeId == containerId) {
+    setPanelVisible(false);
+  } else {
+    openContainer(containerId);
+  }
+}
+
+void toggleMaximizedAuxAction() {
+  if (!auxMaximized) {
+    if (!isVisible(auxiliarybarPart)) {
+      setAuxiliaryBarVisible(true);
+    }
+    auxPrevSize = if (auxiliarybarPart.width > 170) { auxiliarybarPart.width } else { 300 };
+    auxPrevSidebar = isVisible(sidebarPart);
+    auxMaximized = true;
+    setSideBarVisible(false);
+    setAuxiliaryBarSize(if (windowWidth > 300) { windowWidth - 268 } else { 600 });
+    workbench.classList.add("auxiliarybar-maximized");
+    setContextBool("auxiliaryBarMaximized", true);
+  } else {
+    auxMaximized = false;
+    workbench.classList.remove("auxiliarybar-maximized");
+    setContextBool("auxiliaryBarMaximized", false);
+    setAuxiliaryBarSize(auxPrevSize);
+    setSideBarVisible(auxPrevSidebar);
+  }
+  updateChecked();
+  layoutWorkbench();
+}
+
+// ---- workspace symbols, snippets, profiles, debug, help ----------------------------------
+
+void collectSymbolItems(DocSymbol[] syms, string absPath, string relPath, QuickPickItem[] out) {
+  for (DocSymbol s of syms) {
+    QuickPickItem it = new QuickPickItem(s.name, object { path: absPath, line: s.startLine });
+    it.description = `${relPath}:${s.startLine}`;
+    it.detail = s.label();
+    it.icon = s.icon();
+    out.push(it);
+    if (s.children.length > 0) {
+      collectSymbolItems(s.children, absPath, relPath, out);
+    }
+  }
+}
+
+async void showAllSymbolsAction() {
+  QuickPickItem[] items = [];
+  if (workspace.folder.length > 0) {
+    try {
+      JsValue r = await invoke("quickOpen.files", object { folder: workspace.folder });
+      JsValue[] files = toArray(r.files);
+      int scanned = 0;
+      for (JsValue rf of files) {
+        if (scanned >= 80) {
+          break;
+        }
+        string rel = toStr(rf);
+        string abs = workspace.folder + "/" + rel;
+        string lang = languageForPath(abs);
+        if (lang == "plaintext" || lang == "json" || lang == "jsonc") {
+          continue;
+        }
+        scanned = scanned + 1;
+        string text = await readFile(abs);
+        DocSymbol[] syms = scanSymbols(text, lang);
+        collectSymbolItems(syms, abs, rel, items);
+      }
+    } catch (auto e) {
+    }
+  } else {
+    for (string abs of openFiles()) {
+      try {
+        string text = await readFile(abs);
+        collectSymbolItems(scanSymbols(text, languageForPath(abs)), abs, basename(abs), items);
+      } catch (auto e) {
+      }
+    }
+  }
+  if (items.length == 0) {
+    items.push(new QuickPickItem("No workspace symbols found", null as JsValue));
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Go to Symbol in Workspace";
+  opts.matchOnDescription = true;
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0 || !picked[0].data.truthy()) {
+      return;
+    }
+    JsValue d = picked[0].data;
+    OpenOptions oo = pinnedOptions();
+    oo.line = d.line as JsValue as int;
+    oo.column = 1;
+    openFile(d.path as string, oo);
+  });
+}
+
+async void openSnippetsAction() {
+  string dir = workspace.userData + "/User/snippets";
+  await mkdir(dir);
+  QuickPickItem[] items = [];
+  FileStat[] existing = await readDir(dir);
+  Map<string, bool> seen = new Map();
+  for (int i = 0; i < existing.length; i++) {
+    FileStat f = existing[i];
+    if (!f.isDirectory && (f.name.endsWith(".json") || f.name.endsWith(".code-snippets"))) {
+      QuickPickItem it = new QuickPickItem(f.name, f.path as JsValue);
+      it.description = "Existing Snippets";
+      it.icon = "symbol-snippet";
+      if (items.length == 0) {
+        it.separator = "existing snippets";
+      }
+      items.push(it);
+      seen.set(f.name, true);
+    }
+  }
+  string[] langs = ["typescript", "javascript", "python", "json", "html", "css", "markdown", "go", "rust", "cpp", "shellscript", "global"];
+  bool firstNew = true;
+  for (string lang of langs) {
+    string fname = if (lang == "global") { "global.code-snippets" } else { lang + ".json" };
+    if (seen.has(fname)) {
+      continue;
+    }
+    QuickPickItem it = new QuickPickItem(lang, (dir + "/" + fname) as JsValue);
+    it.description = fname;
+    it.icon = "symbol-snippet";
+    if (firstNew) {
+      it.separator = "new snippets file";
+      firstNew = false;
+    }
+    items.push(it);
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select Snippets File or Create Snippets";
+  opts.matchOnDescription = true;
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length > 0 && picked[0].data is string) {
+      openOrCreateSnippet(picked[0].data as JsValue as string);
+    }
+  });
+}
+
+async void openOrCreateSnippet(string path) {
+  JsValue st = await invoke("fs.stat", path as JsValue);
+  if (!st.truthy()) {
+    string tpl = "{\n\t// Place your snippets here. Each snippet is defined under a snippet name and has a prefix, body and description.\n\t// \"Print to console\": {\n\t// \t\"prefix\": \"log\",\n\t// \t\"body\": [\"console.log('$1');\"],\n\t// \t\"description\": \"Log output to console\"\n\t// }\n}\n";
+    await writeFile(path, tpl);
+  }
+  openFile(path, pinnedOptions());
+}
+
+async void exportProfileAction() {
+  JsValue settings = await invoke("settings.read", null as JsValue);
+  string kbPath = toStr(await invoke("settings.keybindingsPath", null as JsValue));
+  string kbRaw = "[]";
+  if (kbPath.length > 0) {
+    try {
+      kbRaw = await readFile(kbPath);
+    } catch (auto e) {
+    }
+  }
+  JsValue installed = await invoke("extensions.installed", null as JsValue);
+  JsValue profileObj = object {
+    name: "Default",
+    settings: settings,
+    keybindings: kbRaw,
+    extensions: installed
+  };
+  string defPath = workspace.home + "/Default.code-profile";
+  JsValue target = await invoke("window.saveDialog", defPath as JsValue);
+  if (target is string) {
+    string outPath = target as JsValue as string;
+    bool ok = await writeFile(outPath, jsonPretty(profileObj) + "\n");
+    if (ok) {
+      notifyInfo("Exported profile to " + basename(outPath));
+    }
+  }
+}
+
+void manageProfilesAction() {
+  QuickPickItem[] items = [
+    new QuickPickItem("Default (Current Profile)", "show" as JsValue),
+    new QuickPickItem("Export Profile...", "export" as JsValue),
+    new QuickPickItem("Open User Settings (JSON)", "settings" as JsValue),
+    new QuickPickItem("Open Keyboard Shortcuts (JSON)", "keybindings" as JsValue)
+  ];
+  items[0].icon = "account";
+  items[1].icon = "export";
+  items[2].icon = "settings-gear";
+  items[3].icon = "keyboard";
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Manage Profiles";
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    string act = toStr(picked[0].data);
+    if (act == "export") {
+      exportProfileAction();
+    } else if (act == "settings") {
+      executeCommand("workbench.action.openSettingsJson", null as JsValue);
+    } else if (act == "keybindings") {
+      executeCommand("workbench.action.openGlobalKeybindingsFile", null as JsValue);
+    } else {
+      notifyInfo("Active profile: Default (" + workspace.userData + ")");
+    }
+  });
+}
+
+async void addDebugConfigurationAction() {
+  if (workspace.folder.length == 0) {
+    notifyWarning("Open a folder first to create .vscode/launch.json.");
+    return;
+  }
+  string dir = workspace.folder + "/.vscode";
+  string path = dir + "/launch.json";
+  await mkdir(dir);
+  JsValue st = await invoke("fs.stat", path as JsValue);
+  if (!st.truthy()) {
+    string content = "{\n  \"version\": \"0.2.0\",\n  \"configurations\": [\n    {\n      \"type\": \"node\",\n      \"request\": \"launch\",\n      \"name\": \"Launch Program\",\n      \"skipFiles\": [\"<node_internals>/**\"],\n      \"program\": \"${file}\"\n    }\n  ]\n}\n";
+    await writeFile(path, content);
+  }
+  openFile(path, pinnedOptions());
+}
+
+void toggleBreakpointAction() {
+  string file = activeFile();
+  CodeEditor? ce = activeCodeEditor();
+  if (file.length == 0 || ce == null) {
+    notifyInfo("Open a file to toggle a breakpoint.");
+    return;
+  }
+  Position? pos = ce.getPosition();
+  int line = if (pos != null) { pos.lineNumber } else { 1 };
+  int[]? existing = breakpointsByFile.get(file);
+  int[] lines = if (existing != null) { existing as JsValue as int[] } else { [] };
+  int at = lines.indexOf(line);
+  if (at >= 0) {
+    lines.splice(at, 1);
+    breakpointsByFile.set(file, lines);
+    notifyInfo(`Breakpoint removed at ${basename(file)}:${line}`);
+  } else {
+    lines.push(line);
+    breakpointsByFile.set(file, lines);
+    notifyInfo(`Breakpoint added at ${basename(file)}:${line}`);
+  }
+}
+
+void openReleaseNotesEditor() {
+  CustomEditorInput input = new CustomEditorInput("workbench.editor.releaseNotes", "current", "Release Notes: " + workspace.version, (HTMLElement parent) => {
+    HTMLElement doc = div(parent, "vscodelil-doc-editor");
+    HTMLElement h1 = append(doc, el("h1", ""));
+    h1.textContent = "Code - LilScript " + workspace.version + " Release Notes";
+    HTMLElement p1 = append(doc, el("p", ""));
+    p1.textContent = "A native VS Code workbench implementation written in LilScript, powered by monacolil, @itslil/yauzl, and Electron.";
+    HTMLElement h2 = append(doc, el("h2", ""));
+    h2.textContent = "Highlights";
+    HTMLElement ul = append(doc, el("ul", ""));
+    for (string item of [
+      "Keyboard Shortcuts Editor with live 2-key chord recording and keybindings.json persistence",
+      "Real VSIX Extension install, uninstall, enable/disable, and local VSIX installation",
+      "Untitled text files and Auto Save with configurable delay",
+      "Full editor, selection, Zen Mode, Centered Layout, Workspace Symbols, and Snippets commands"
+    ]) {
+      HTMLElement li = append(ul, el("li", ""));
+      li.textContent = item;
+    }
+  });
+  input.icon = "book";
+  openCustomEditor(input, pinnedOptions());
+}
+
+void openProcessExplorerEditor() {
+  CustomEditorInput input = new CustomEditorInput("workbench.editor.processExplorer", "main", "Process Explorer", (HTMLElement parent) => {
+    HTMLElement doc = div(parent, "vscodelil-doc-editor");
+    HTMLElement h1 = append(doc, el("h1", ""));
+    h1.textContent = "Process Explorer";
+    HTMLElement tbl = append(doc, el("table", ""));
+    HTMLElement head = append(tbl, el("tr", ""));
+    for (string h of ["Process", "Detail"]) {
+      HTMLElement th = append(head, el("th", ""));
+      th.textContent = h;
+    }
+    string[][] rows = [
+      ["Workbench Renderer", "Code - LilScript " + workspace.version],
+      ["Platform", hostPlatform()],
+      ["Workspace", if (workspace.folder.length > 0) { workspace.folder } else { "(none)" }],
+      ["Open Editors", "" + openFiles().length]
+    ];
+    for (string[] r of rows) {
+      HTMLElement tr = append(tbl, el("tr", ""));
+      HTMLElement td0 = append(tr, el("td", ""));
+      td0.textContent = r[0];
+      HTMLElement td1 = append(tr, el("td", ""));
+      td1.textContent = r[1];
+    }
+  });
+  input.icon = "pulse";
+  openCustomEditor(input, pinnedOptions());
+}
+
+// ---- registration ------------------------------------------------------------------------
+
+export void registerExtraCommands() {
+  // File & Auto-Save
+  registerCommand("workbench.action.files.newUntitledFile", "New Untitled Text File", "File", (JsValue a) => { newUntitledFile(); });
+  registerKeybinding("cmd+n", "workbench.action.files.newUntitledFile", "");
+
+  registerCommand("workbench.action.toggleAutoSave", "Toggle Auto Save", "File", (JsValue a) => {
+    string next = if (currentAutoSaveMode() == AutoSaveMode.AfterDelay) { "off" } else { "afterDelay" };
+    updateValue("files.autoSave", next as JsValue);
+    notifyInfo(if (next == "afterDelay") { "Auto Save enabled" } else { "Auto Save disabled" });
+    if (next == "afterDelay") {
+      scheduleAutoSave();
+    }
+  });
+  onDidChangeDirty.on(() => {
+    if (currentAutoSaveMode() == AutoSaveMode.AfterDelay) {
+      scheduleAutoSave();
+    }
+  });
+  onDidActiveEditorChange.on(() => { attachActiveEditorListeners(); });
+  onDidChangeConfiguration.event((string key) => {
+    if (key == "*" || key == "editor.wordWrap") {
+      attachActiveEditorListeners();
+    }
+  });
+
+  registerCommand("workbench.action.closeFolder", "Close Folder", "File", (JsValue a) => { closeFolderAction(); });
+  registerCommand("workbench.action.openWorkspace", "Open Workspace from File...", "File", (JsValue a) => { openWorkspaceAction(); });
+  registerCommand("workbench.action.addRootFolder", "Add Folder to Workspace...", "Workspaces", (JsValue a) => { addRootFolderAction(); });
+  registerCommand("workbench.action.saveWorkspaceAs", "Save Workspace As...", "Workspaces", (JsValue a) => { saveWorkspaceAsAction(); });
+  registerCommand("workbench.action.duplicateWorkspaceInNewWindow", "Duplicate Workspace in New Window", "Workspaces", (JsValue a) => { duplicateWorkspaceAction(); });
+
+  // Editor & Selection
+  registerCommand("undo", "Undo", "Edit", (JsValue a) => { triggerOrFallback("undo"); });
+  registerCommand("redo", "Redo", "Edit", (JsValue a) => { triggerOrFallback("redo"); });
+  registerCommand("actions.find", "Find", "Edit", (JsValue a) => { triggerOrFallback("actions.find"); });
+  registerCommand("editor.action.startFindReplaceAction", "Replace", "Edit", (JsValue a) => { triggerOrFallback("editor.action.startFindReplaceAction"); });
+  registerCommand("editor.action.commentLine", "Toggle Line Comment", "Edit", (JsValue a) => { triggerOrFallback("editor.action.commentLine"); });
+  registerCommand("editor.action.blockComment", "Toggle Block Comment", "Edit", (JsValue a) => { triggerOrFallback("editor.action.blockComment"); });
+  registerCommand("editor.action.selectAll", "Select All", "Selection", (JsValue a) => { selectAllAction(); });
+  registerCommand("editor.action.smartSelect.expand", "Expand Selection", "Selection", (JsValue a) => { smartSelectExpand(); });
+  registerCommand("editor.action.smartSelect.shrink", "Shrink Selection", "Selection", (JsValue a) => { smartSelectShrink(); });
+  registerCommand("editor.action.copyLinesUpAction", "Copy Line Up", "Selection", (JsValue a) => { triggerOrFallback("editor.action.copyLinesUpAction"); });
+  registerCommand("editor.action.copyLinesDownAction", "Copy Line Down", "Selection", (JsValue a) => { triggerOrFallback("editor.action.copyLinesDownAction"); });
+  registerCommand("editor.action.moveLinesUpAction", "Move Line Up", "Selection", (JsValue a) => { triggerOrFallback("editor.action.moveLinesUpAction"); });
+  registerCommand("editor.action.moveLinesDownAction", "Move Line Down", "Selection", (JsValue a) => { triggerOrFallback("editor.action.moveLinesDownAction"); });
+  registerCommand("editor.action.duplicateSelection", "Duplicate Selection", "Selection", (JsValue a) => { duplicateSelectionAction(); });
+  registerCommand("editor.action.insertCursorAbove", "Add Cursor Above", "Selection", (JsValue a) => { triggerOrFallback("editor.action.insertCursorAbove"); });
+  registerCommand("editor.action.insertCursorBelow", "Add Cursor Below", "Selection", (JsValue a) => { triggerOrFallback("editor.action.insertCursorBelow"); });
+  registerCommand("editor.action.insertCursorAtEndOfEachLineSelected", "Add Cursors to Line Ends", "Selection", (JsValue a) => { insertCursorAtLineEndsAction(); });
+  registerCommand("editor.action.addSelectionToNextFindMatch", "Add Selection To Next Find Match", "Selection", (JsValue a) => { triggerOrFallback("editor.action.addSelectionToNextFindMatch"); });
+  registerCommand("editor.action.addSelectionToPreviousFindMatch", "Add Selection To Previous Find Match", "Selection", (JsValue a) => { addSelectionPreviousMatchAction(); });
+  registerCommand("editor.action.selectHighlights", "Select All Occurrences of Find Match", "Selection", (JsValue a) => { triggerOrFallback("editor.action.selectHighlights"); });
+  registerCommand("editor.action.toggleWordWrap", "Toggle Word Wrap", "View", (JsValue a) => { toggleWordWrapAction(); });
+  registerCommand("editor.action.jumpToBracket", "Go to Bracket", "Go", (JsValue a) => { triggerOrFallback("editor.action.jumpToBracket"); });
+  registerCommand("editor.action.revealDefinition", "Go to Definition", "Go", (JsValue a) => { revealDefinitionAction(); });
+  registerCommand("editor.action.goToReferences", "Go to References", "Go", (JsValue a) => { goToReferencesAction(); });
+  registerCommand("editor.action.marker.nextInFiles", "Go to Next Problem (Error, Warning, Info)", "Go", (JsValue a) => { navigateMarker(true); });
+  registerCommand("editor.action.marker.prevInFiles", "Go to Previous Problem (Error, Warning, Info)", "Go", (JsValue a) => { navigateMarker(false); });
+  registerCommand("editor.emmet.action.expandAbbreviation", "Expand Abbreviation", "Emmet", (JsValue a) => { expandEmmetAction(); });
+  registerCommand("workbench.action.toggleMultiCursorModifier", "Toggle Multi-Cursor Modifier", "Selection", (JsValue a) => {
+    string cur = getString("editor.multiCursorModifier");
+    string next = if (cur == "ctrlCmd") { "alt" } else { "ctrlCmd" };
+    updateValue("editor.multiCursorModifier", next as JsValue);
+    notifyInfo("Multi-cursor modifier: " + if (next == "ctrlCmd") { "Cmd+Click" } else { "Option+Click" });
+  });
+  registerCommand("editor.action.toggleColumnSelection", "Toggle Column Selection Mode", "Selection", (JsValue a) => {
+    bool next = !getBool("editor.columnSelection");
+    updateValue("editor.columnSelection", next as JsValue);
+    CodeEditor? ce = activeCodeEditor();
+    if (ce != null) {
+      ce.updateOptions(object { columnSelection: next });
+    }
+    notifyInfo("Column Selection Mode: " + if (next) { "On" } else { "Off" });
+  });
+
+  registerKeybinding("cmd+/", "editor.action.commentLine", "editorIsOpen");
+  registerKeybinding("shift+alt+a", "editor.action.blockComment", "editorIsOpen");
+  registerKeybinding("ctrl+shift+cmd+right", "editor.action.smartSelect.expand", "editorIsOpen");
+  registerKeybinding("ctrl+shift+cmd+left", "editor.action.smartSelect.shrink", "editorIsOpen");
+  registerKeybinding("shift+alt+up", "editor.action.copyLinesUpAction", "editorIsOpen");
+  registerKeybinding("shift+alt+down", "editor.action.copyLinesDownAction", "editorIsOpen");
+  registerKeybinding("alt+up", "editor.action.moveLinesUpAction", "editorIsOpen");
+  registerKeybinding("alt+down", "editor.action.moveLinesDownAction", "editorIsOpen");
+  registerKeybinding("alt+cmd+up", "editor.action.insertCursorAbove", "editorIsOpen");
+  registerKeybinding("alt+cmd+down", "editor.action.insertCursorBelow", "editorIsOpen");
+  registerKeybinding("shift+alt+i", "editor.action.insertCursorAtEndOfEachLineSelected", "editorIsOpen");
+  registerKeybinding("cmd+d", "editor.action.addSelectionToNextFindMatch", "editorIsOpen");
+  registerKeybinding("shift+cmd+l", "editor.action.selectHighlights", "editorIsOpen");
+  registerKeybinding("alt+z", "editor.action.toggleWordWrap", "");
+  registerKeybinding("shift+cmd+\\", "editor.action.jumpToBracket", "editorIsOpen");
+  registerKeybinding("f12", "editor.action.revealDefinition", "editorIsOpen");
+  registerKeybinding("shift+f12", "editor.action.goToReferences", "editorIsOpen");
+  registerKeybinding("f8", "editor.action.marker.nextInFiles", "");
+  registerKeybinding("shift+f8", "editor.action.marker.prevInFiles", "");
+
+  // View & Layout
+  registerCommand("workbench.action.openView", "Open View...", "View", (JsValue a) => { openViewPicker(); });
+  registerCommand("workbench.action.toggleZenMode", "Toggle Zen Mode", "View", (JsValue a) => { toggleZenModeAction(); });
+  registerCommand("workbench.action.toggleCenteredLayout", "Toggle Centered Layout", "View", (JsValue a) => { toggleCenteredLayoutAction(); });
+  registerCommand("workbench.action.toggleSidebarPosition", "Toggle Primary Side Bar Position", "View", (JsValue a) => { toggleSidebarPositionAction(); });
+  registerCommand("workbench.action.toggleMenuBar", "Toggle Menu Bar", "View", (JsValue a) => { toggleMenuBarAction(); });
+  registerCommand("workbench.action.output.toggleOutput", "Toggle Output", "View", (JsValue a) => { togglePanelContainer("workbench.panel.output"); });
+  registerCommand("workbench.debug.action.toggleRepl", "Toggle Debug Console", "View", (JsValue a) => { togglePanelContainer("workbench.panel.repl"); });
+  registerCommand("workbench.action.toggleMaximizedAuxiliaryBar", "Toggle Maximized Secondary Side Bar", "View", (JsValue a) => { toggleMaximizedAuxAction(); });
+
+  registerKeybinding("cmd+k z", "workbench.action.toggleZenMode", "");
+  registerKeybinding("cmd+shift+u", "workbench.action.output.toggleOutput", "");
+  registerKeybinding("cmd+shift+y", "workbench.debug.action.toggleRepl", "");
+
+  // Workspace Symbols, Snippets, Profiles, Debug, Help
+  registerCommand("workbench.action.showAllSymbols", "Go to Symbol in Workspace...", "Go", (JsValue a) => { showAllSymbolsAction(); });
+  registerKeybinding("cmd+t", "workbench.action.showAllSymbols", "");
+
+  registerCommand("workbench.action.openSnippets", "Configure Snippets", "Snippets", (JsValue a) => { openSnippetsAction(); });
+  registerCommand("workbench.profiles.actions.manageProfiles", "Profiles...", "Profiles", (JsValue a) => { manageProfilesAction(); });
+  registerCommand("workbench.profiles.actions.exportProfile", "Export Profile...", "Profiles", (JsValue a) => { exportProfileAction(); });
+
+  registerCommand("workbench.action.debug.stop", "Stop", "Debug", (JsValue a) => {
+    if (debugRunning) {
+      debugRunning = false;
+      notifyInfo("Debugging session stopped.");
+    } else {
+      notifyInfo("No active debugging session to stop.");
+    }
+  });
+  registerCommand("workbench.action.debug.restart", "Restart", "Debug", (JsValue a) => {
+    if (debugRunning) {
+      notifyInfo("Restarting debugging session...");
+    } else {
+      notifyInfo("No active debugging session to restart.");
+    }
+  });
+  registerCommand("debug.addConfiguration", "Add Configuration...", "Debug", (JsValue a) => { addDebugConfigurationAction(); });
+  registerCommand("editor.debug.action.toggleBreakpoint", "Toggle Breakpoint", "Debug", (JsValue a) => { toggleBreakpointAction(); });
+
+  registerKeybinding("shift+f5", "workbench.action.debug.stop", "");
+  registerKeybinding("shift+cmd+f5", "workbench.action.debug.restart", "");
+  registerKeybinding("f9", "editor.debug.action.toggleBreakpoint", "");
+}

@@ -1,10 +1,11 @@
 // Electron main process (vs/code/electron-main): app lifecycle, the vscode-file protocol,
 // windows, the native menu and the IPC services the workbench calls.
 
-import { app, BrowserWindow, Window, ipcMain, protocol, net, pathToFileURL, join, dirname, resolve, existsSync, readFileSync, writeFileSync, mkdirSync, process, console, homedir, shell, dialog } from "./node";
+import { app, BrowserWindow, Window, ipcMain, protocol, net, pathToFileURL, join, dirname, resolve, existsSync, statSync, readFileSync, writeFileSync, mkdirSync, process, console, homedir, shell, dialog } from "./node";
 import { registerFileService } from "./files";
 import { registerSettings } from "./settings";
 import { buildMenu, registerContextMenu } from "./menu";
+import { minimist } from "minimist/src/minimist";
 import { jsonStringify, jsonParse, newObject, setProp, newUrl } from "vscode-base/src/common/js";
 import { registerSearch } from "./search";
 import { registerGit } from "./git";
@@ -14,10 +15,86 @@ import { registerExtensionsHost } from "./extensions";
 import { registerQuickOpen } from "./quickOpen";
 
 export extern string __dirname;
+extern string decodeURIComponent(string s);
 
+enum WindowCmd {
+  Unknown,
+  Minimize,
+  Maximize,
+  Close,
+  ToggleFullScreen,
+  ToggleDevTools,
+  Reload,
+  ZoomIn,
+  ZoomOut,
+  ZoomReset,
+  Quit
+}
+
+class CliArgs {
+  bool newWindow;
+  bool version;
+  string gotoTarget;
+  string userDataDir;
+  string[] paths;
+
+  init() {
+    this.newWindow = false;
+    this.version = false;
+    this.gotoTarget = "";
+    this.userDataDir = "";
+    this.paths = [];
+  }
+}
+
+string APP_VERSION = "1.149.0";
+int MAX_RECENT_FOLDERS = 20;
 string root = dirname(__dirname);          // app root: out/.. (package.json lives there)
 string outDir = __dirname;                 // out/
 Window[] windows = [];
+string currentFolder = "";
+
+CliArgs parseCliArgs() {
+  int start = if (app.isPackaged) { 1 } else { 2 };
+  JsValue raw = process.argv.slice(start);
+  JsValue parsed = minimist(raw, object {
+    boolean: ["new-window", "version"],
+    string: ["goto", "user-data-dir"],
+    alias: object { n: "new-window", g: "goto", v: "version" }
+  });
+  CliArgs out = new CliArgs();
+  out.newWindow = parsed["new-window"].truthy();
+  out.version = parsed["version"].truthy();
+  JsValue gt = parsed["goto"];
+  if (gt is string) {
+    out.gotoTarget = gt;
+  }
+  JsValue udd = parsed["user-data-dir"];
+  if (udd is string) {
+    out.userDataDir = udd;
+  }
+  JsValue pos = parsed["_"];
+  if (pos.truthy() && pos.isArray()) {
+    int n = pos.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue item = pos[i];
+      if (item is string) {
+        string s = item;
+        if (s.length > 0) {
+          out.paths.push(s);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+CliArgs cliArgs = parseCliArgs();
+
+if (cliArgs.version) {
+  console.log(APP_VERSION);
+  process.exit(0);
+}
 
 app.setName("Code - LilScript");
 
@@ -46,24 +123,99 @@ void writeState(JsValue state) {
   }
 }
 
-
-// The folder to open: the first non-flag argument, else the last folder, else none.
-string initialFolder() {
-  JsValue argv = process.argv;
-  int n = argv.length as JsValue as int;
-  int start = if (app.isPackaged) { 1 } else { 2 };
-  for (int i = start; i < n; i++) {
-    string a = argv[i] as string;
-    if (!a.startsWith("-") && a.length > 0) {
-      string p = resolve(a);
-      if (existsSync(p)) {
-        return p;
+string[] readRecentFolders(JsValue state) {
+  string[] out = [];
+  JsValue raw = state.recentFolders;
+  if (raw.truthy() && raw.isArray()) {
+    int n = raw.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue item = raw[i];
+      if (item is string) {
+        string s = item;
+        if (s.length > 0 && out.indexOf(s) < 0 && out.length < MAX_RECENT_FOLDERS) {
+          out.push(s);
+        }
       }
     }
   }
+  if (out.length == 0) {
+    JsValue last = state.lastFolder;
+    if (last is string) {
+      string lf = last;
+      if (lf.length > 0) {
+        out.push(lf);
+      }
+    }
+  }
+  return out;
+}
+
+void recordRecentFolder(string folder) {
+  if (folder.length == 0) {
+    return;
+  }
+  JsValue state = readState();
+  string[] recent = readRecentFolders(state);
+  string[] next = [folder];
+  for (string f of recent) {
+    if (f != folder && next.length < MAX_RECENT_FOLDERS) {
+      next.push(f);
+    }
+  }
+  setProp(state, "lastFolder", folder);
+  setProp(state, "recentFolders", next as JsValue);
+  writeState(state);
+}
+
+string? envString(string key) {
+  JsValue v = process.env[key];
+  if (v is string) {
+    return v;
+  }
+  return null;
+}
+
+string folderFromTarget(string target) {
+  string p = resolve(target);
+  if (!existsSync(p)) {
+    return "";
+  }
+  try {
+    if (statSync(p).isDirectory()) {
+      return p;
+    }
+    return dirname(p);
+  } catch (auto e) {
+    return p;
+  }
+}
+
+string stripGotoLineCol(string raw) {
+  string s = raw;
+  Regex tail = new Regex(":\\d+(?::\\d+)?$", "");
+  return s.replace(tail, "");
+}
+
+// The folder to open: positional CLI arg / --goto target, else VSCODELIL_FOLDER, else last folder (unless --new-window).
+string initialFolder() {
+  for (string a of cliArgs.paths) {
+    string f = folderFromTarget(a);
+    if (f.length > 0) {
+      return f;
+    }
+  }
+  if (cliArgs.gotoTarget.length > 0) {
+    string f = folderFromTarget(stripGotoLineCol(cliArgs.gotoTarget));
+    if (f.length > 0) {
+      return f;
+    }
+  }
   string? env = envString("VSCODELIL_FOLDER");
-  if (env != null) {
+  if (env != null && env.length > 0) {
     return env;
+  }
+  if (cliArgs.newWindow) {
+    return "";
   }
   JsValue state = readState();
   JsValue last = state.lastFolder;
@@ -75,15 +227,16 @@ string initialFolder() {
   return "";
 }
 
-string? envString(string key) {
-  JsValue v = process.env[key];
-  if (v is string) {
-    return v;
+int toInt(string s) {
+  int n = 0;
+  for (int i = 0; i < s.length; i++) {
+    int c = s.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      n = n * 10 + (c - 48);
+    }
   }
-  return null;
+  return n;
 }
-
-string currentFolder = "";
 
 Window createWindow(string folder) {
   currentFolder = folder;
@@ -130,22 +283,9 @@ Window createWindow(string folder) {
   win.loadURL("vscode-file://vscode-app" + join(outDir, "renderer/workbench.html"));
   if (folder.length > 0) {
     app.addRecentDocument(folder);
-    JsValue state = readState();
-    setProp(state, "lastFolder", folder);
-    writeState(state);
+    recordRecentFolder(folder);
   }
   return win;
-}
-
-int toInt(string s) {
-  int n = 0;
-  for (int i = 0; i < s.length; i++) {
-    int c = s.charCodeAt(i);
-    if (c >= 48 && c <= 57) {
-      n = n * 10 + (c - 48);
-    }
-  }
-  return n;
 }
 
 Window? focusedWindow() {
@@ -164,9 +304,88 @@ Window senderWindow(JsValue event) {
   return w as Window;
 }
 
+WindowCmd parseWindowCmd(string cmd) {
+  return match (cmd) {
+    "minimize" => WindowCmd.Minimize,
+    "maximize" => WindowCmd.Maximize,
+    "close" => WindowCmd.Close,
+    "toggleFullScreen" => WindowCmd.ToggleFullScreen,
+    "toggleDevTools" => WindowCmd.ToggleDevTools,
+    "reload" => WindowCmd.Reload,
+    "zoomIn" => WindowCmd.ZoomIn,
+    "zoomOut" => WindowCmd.ZoomOut,
+    "zoomReset" => WindowCmd.ZoomReset,
+    "quit" => WindowCmd.Quit,
+    _ => WindowCmd.Unknown
+  };
+}
+
+void toggleMaximize(Window win) {
+  if (win.isMaximized()) {
+    win.unmaximize();
+  } else {
+    win.maximize();
+  }
+}
+
+void noop() {
+}
+
+void runWindowCmd(Window win, WindowCmd cmd) {
+  match (cmd) {
+    WindowCmd.Minimize => win.minimize(),
+    WindowCmd.Maximize => toggleMaximize(win),
+    WindowCmd.Close => win.close(),
+    WindowCmd.ToggleFullScreen => win.setFullScreen(!win.isFullScreen()),
+    WindowCmd.ToggleDevTools => win.webContents.toggleDevTools(),
+    WindowCmd.Reload => win.webContents.reload(),
+    WindowCmd.ZoomIn => win.webContents.setZoomLevel(win.webContents.getZoomLevel() + 1.0),
+    WindowCmd.ZoomOut => win.webContents.setZoomLevel(win.webContents.getZoomLevel() - 1.0),
+    WindowCmd.ZoomReset => win.webContents.setZoomLevel(0.0),
+    WindowCmd.Quit => app.quit(),
+    WindowCmd.Unknown => noop()
+  };
+}
+
+JsValue collectProcessList() {
+  JsValue[] list = [];
+  try {
+    JsValue metrics = (app as JsValue).getAppMetrics();
+    if (metrics.truthy() && metrics.isArray()) {
+      int n = metrics.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        JsValue m = metrics[i];
+        string kind = if (m.type is string) { m.type as string } else { "Process" };
+        string name = if (m.name is string && (m.name as string).length > 0) { m.name as string } else { "code-lilscript (" + kind + ")" };
+        float cpu = if (m.cpu.truthy() && m.cpu.percentCPUUsage is float) { m.cpu.percentCPUUsage as JsValue as float } else { 0.0 };
+        float memMb = if (m.memory.truthy() && m.memory.workingSetSize is float) { (m.memory.workingSetSize as JsValue as float) / 1024.0 } else { 0.0 };
+        list.push(object { name: name, type: kind, pid: m.pid, cpu: cpu, memoryMb: memMb });
+      }
+    }
+  } catch (auto e) {
+  }
+  return list as JsValue;
+}
+
 void registerWindowService() {
   ipcMain.handle("workspace.get", (JsValue event, JsValue arg) => {
-    return object { folder: currentFolder, home: homedir(), appRoot: root, userData: app.getPath("userData"), version: "1.149.0" };
+    return object { folder: currentFolder, home: homedir(), appRoot: root, userData: app.getPath("userData"), version: APP_VERSION };
+  });
+  ipcMain.handle("workspace.recent", (JsValue event, JsValue arg) => {
+    return readRecentFolders(readState()) as JsValue;
+  });
+  ipcMain.handle("process.info", (JsValue event, JsValue arg) => {
+    JsValue proc = process as JsValue;
+    return object {
+      pid: proc.pid,
+      memory: proc.memoryUsage(),
+      uptime: proc.uptime(),
+      versions: proc.versions,
+      platform: process.platform,
+      arch: proc.arch,
+      windows: windows.length,
+      processes: collectProcessList()
+    };
   });
   ipcMain.handle("window.openFolderDialog", (JsValue event, JsValue arg) => {
     Window win = senderWindow(event);
@@ -204,9 +423,8 @@ void registerWindowService() {
     Window win = senderWindow(event);
     if (arg.truthy() && currentFolder.length == 0) {
       currentFolder = folder;
-      JsValue state = readState();
-      setProp(state, "lastFolder", folder);
-      writeState(state);
+      app.addRecentDocument(folder);
+      recordRecentFolder(folder);
       win.webContents.reload();
     } else {
       createWindow(folder);
@@ -219,32 +437,7 @@ void registerWindowService() {
   });
   ipcMain.on("window.command", (JsValue event, JsValue arg) => {
     Window win = senderWindow(event);
-    string cmd = arg as string;
-    if (cmd == "minimize") {
-      win.minimize();
-    } else if (cmd == "maximize") {
-      if (win.isMaximized()) {
-        win.unmaximize();
-      } else {
-        win.maximize();
-      }
-    } else if (cmd == "close") {
-      win.close();
-    } else if (cmd == "toggleFullScreen") {
-      win.setFullScreen(!win.isFullScreen());
-    } else if (cmd == "toggleDevTools") {
-      win.webContents.toggleDevTools();
-    } else if (cmd == "reload") {
-      win.webContents.reload();
-    } else if (cmd == "zoomIn") {
-      win.webContents.setZoomLevel(win.webContents.getZoomLevel() + 1.0);
-    } else if (cmd == "zoomOut") {
-      win.webContents.setZoomLevel(win.webContents.getZoomLevel() - 1.0);
-    } else if (cmd == "zoomReset") {
-      win.webContents.setZoomLevel(0.0);
-    } else if (cmd == "quit") {
-      app.quit();
-    }
+    runWindowCmd(win, parseWindowCmd(arg as string));
   });
   ipcMain.on("window.setTitle", (JsValue event, JsValue arg) => {
     senderWindow(event).setTitle(arg as string);
@@ -264,13 +457,22 @@ void registerWindowService() {
   });
 }
 
-app.whenReady().then((JsValue r) => {
+JsValue handleVscodeFile(JsValue request) {
+  JsValue url = newUrl(request.url as string);
+  string path = decodeURIComponent(url.pathname as string);
+  return net.fetch(pathToFileURL(path).href as string);
+}
+
+void dispatchMenuCommand(string command) {
+  Window? w = focusedWindow();
+  if (w != null) {
+    w.webContents.send("menu.command", command);
+  }
+}
+
+JsValue onAppReady(JsValue r) {
   registerLog();
-  protocol.handle("vscode-file", (JsValue request) => {
-    JsValue url = newUrl(request.url as string);
-    string path = decodeURIComponent(url.pathname as string);
-    return net.fetch(pathToFileURL(path).href as string);
-  });
+  protocol.handle("vscode-file", handleVscodeFile);
   registerFileService();
   registerSettings();
   registerWindowService();
@@ -280,17 +482,12 @@ app.whenReady().then((JsValue r) => {
   registerTerminal();
   registerExtensionsHost();
   registerQuickOpen();
-  buildMenu((string command) => {
-    Window? w = focusedWindow();
-    if (w != null) {
-      w.webContents.send("menu.command", command);
-    }
-  });
+  buildMenu(dispatchMenuCommand);
   createWindow(initialFolder());
   return null as JsValue;
-});
+}
 
-extern string decodeURIComponent(string s);
+app.whenReady().then(onAppReady);
 
 app.on("window-all-closed", () => { app.quit(); });
 app.on("activate", () => {

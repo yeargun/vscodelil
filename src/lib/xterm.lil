@@ -1,0 +1,119 @@
+// Typed view of the browser terminal runtime (@itslil/xterm), delivered as lib/xterm/xterm.js
+// next to the workbench bundle. Loaded eagerly via native ES dynamic import so single-file
+// workbench bundling does not require reordering imports in workbench.lil.
+
+import { HTMLElement, HTMLTextAreaElement, document } from "vscode-base/src/browser/dom";
+
+extern JsValue globalThis;
+
+export extern class XtermDisposable {
+  void dispose();
+}
+
+export extern class XtermBufferLine {
+  int length;
+  bool isWrapped;
+  string translateToString(bool trimRight = false, int startColumn = 0);
+}
+
+export extern class XtermBuffer {
+  string type;
+  int cursorY;
+  int cursorX;
+  int viewportY;
+  int baseY;
+  int length;
+  XtermBufferLine? getLine(int y);
+}
+
+export extern class XtermBufferNamespace {
+  XtermBuffer active;
+  XtermBuffer normal;
+  XtermBuffer alternate;
+}
+
+export extern class XtermTerminal {
+  int cols;
+  int rows;
+  HTMLElement? element;
+  HTMLTextAreaElement? textarea;
+  XtermBufferNamespace buffer;
+  JsValue options;
+
+  void open(HTMLElement parent);
+  void write(string data);
+  void writeln(string data);
+  void input(string data, bool wasUserInput = true);
+  void paste(string data);
+  void clear();
+  void reset();
+  void resize(int cols, int rows);
+  void focus();
+  void blur();
+  void dispose();
+  void scrollLines(int amount);
+  void scrollPages(int pageCount);
+  void scrollToTop();
+  void scrollToBottom();
+  void scrollToLine(int line);
+  string getSelection();
+  bool hasSelection();
+  void clearSelection();
+  void select(int column, int row, int length);
+  void selectAll();
+  void selectLines(int start, int end);
+  void refresh(int start, int end);
+  void setTheme(JsValue theme);
+  void setOption(string key, JsValue value);
+  JsValue getOption(string key);
+  JsValue fit(int width, int height);
+  void attachCustomKeyEventHandler(func(JsValue)->bool handler);
+
+  XtermDisposable onData(func(string)->void cb);
+  XtermDisposable onResize(func(JsValue)->void cb);
+  XtermDisposable onTitleChange(func(string)->void cb);
+  XtermDisposable onBell(func()->void cb);
+  XtermDisposable onSelectionChange(func()->void cb);
+}
+
+JsValue cachedTerminalCtor = null as JsValue;
+Task<JsValue>? pendingLoad = null;
+
+JsValue dynamicImport(string url) {
+  JsValue fn = JS.construct(globalThis.Function, "u", "return import(u)");
+  return fn(url);
+}
+
+string xtermModuleUrl() {
+  JsValue base = (document as JsValue).baseURI;
+  JsValue u = JS.construct(globalThis.URL, "lib/xterm/xterm.js", base);
+  return u.href as string;
+}
+
+export Task<JsValue> xtermReady() {
+  if (cachedTerminalCtor.truthy()) {
+    return globalThis.Promise.resolve(cachedTerminalCtor) as JsValue as Task<JsValue>;
+  }
+  Task<JsValue>? p = pendingLoad;
+  if (p != null) {
+    return p;
+  }
+  JsValue prom = dynamicImport(xtermModuleUrl()).then((JsValue mod) => {
+    cachedTerminalCtor = mod.Terminal;
+    return cachedTerminalCtor;
+  });
+  Task<JsValue> task = prom as JsValue as Task<JsValue>;
+  pendingLoad = task;
+  return task;
+}
+
+export bool isXtermReady() {
+  return cachedTerminalCtor.truthy();
+}
+
+export XtermTerminal createXterm(JsValue options) {
+  if (!cachedTerminalCtor.truthy()) {
+    throw JS.construct(globalThis.Error, "@itslil/xterm module not loaded yet");
+  }
+  return JS.construct(cachedTerminalCtor, options) as JsValue as XtermTerminal;
+}

@@ -12,7 +12,7 @@ import { registerCommand, registerHiddenCommand, registerKeybinding, executeComm
 import { editorPart } from "../../layout";
 import { installEditorService, OpenOptions, CustomEditorInput, DiffInput, onDidActiveEditorChange, onDidChangeDirty } from "../../services/editorService";
 import { workspace } from "../../services/workspace";
-import { EditorInput, fileInput, customInput, diffInput, KIND_FILE, KIND_CUSTOM, KIND_DIFF } from "./editorInput";
+import { EditorInput, EditorKind, SplitDirection, fileInput, customInput, diffInput } from "./editorInput";
 import { EditorGroupView, GroupHost, relativeToWorkspace } from "./editorGroup";
 import { TextFile, getTextFile, saveTextFile, saveTextFileAs, revertTextFile, reloadTextFile, releaseTextFile, onDidChangeFileDirty, dirtyPaths } from "./textFiles";
 import { registerWatermarkSetting } from "./watermark";
@@ -190,11 +190,11 @@ EditorGroupView newGroup() {
 }
 
 // Adds a group next to `ref` in `direction` and returns it.
-EditorGroupView addGroup(EditorGroupView ref, string direction) {
+EditorGroupView addGroup(EditorGroupView ref, SplitDirection direction) {
   GridNode leaf = leafOf(ref) as JsValue as GridNode;
   GridNode parent = leaf.parent as JsValue as GridNode;
-  bool wantVertical = direction == "down" || direction == "up";
-  bool before = direction == "left" || direction == "up";
+  bool wantVertical = direction == SplitDirection.Down || direction == SplitDirection.Up;
+  bool before = direction == SplitDirection.Left || direction == SplitDirection.Up;
   EditorGroupView g = newGroup();
   GridNode fresh = new GridNode(true);
   fresh.group = g;
@@ -336,7 +336,7 @@ void activeEditorChanged() {
     setContextBool("activeEditorIsPinned", false);
   } else {
     EditorInput input = a as JsValue as EditorInput;
-    string typeId = if (input.kind == KIND_CUSTOM) { (input.custom as JsValue as CustomEditorInput).typeId } else { if (input.kind == KIND_DIFF) { "workbench.editors.textDiffEditor" } else { "workbench.editors.files.textFileEditor" } };
+    string typeId = if (input.kind == EditorKind.Custom) { (input.custom as JsValue as CustomEditorInput).typeId } else { if (input.kind == EditorKind.Diff) { "workbench.editors.textDiffEditor" } else { "workbench.editors.files.textFileEditor" } };
     setContext("activeEditor", typeId);
     string name = basename(input.path);
     int dot = name.lastIndexOf(".");
@@ -377,7 +377,7 @@ void updateWindowTitle() {
     globalThis.document.title = title as JsValue;
     sendHost("window.setTitle", title as JsValue);
     string rep = "";
-    if (a != null && (a as JsValue as EditorInput).kind != KIND_CUSTOM) {
+    if (a != null && (a as JsValue as EditorInput).kind != EditorKind.Custom) {
       rep = (a as JsValue as EditorInput).path;
     }
     sendHost("window.setRepresentedFilename", rep as JsValue);
@@ -402,7 +402,7 @@ EditorGroupView targetGroup(OpenOptions o) {
     if (i + 1 < groups.length) {
       return groups[i + 1];
     }
-    return addGroup(g, "right");
+    return addGroup(g, SplitDirection.Right);
   }
   return g;
 }
@@ -444,7 +444,7 @@ string doActiveFile() {
     return "";
   }
   EditorInput input = a as JsValue as EditorInput;
-  if (input.kind == KIND_CUSTOM) {
+  if (input.kind == EditorKind.Custom) {
     return "";
   }
   return input.path;
@@ -462,7 +462,7 @@ string[] doOpenFiles() {
   string[] out = [];
   for (EditorGroupView g of groups) {
     for (EditorInput i of g.inputs) {
-      if (i.kind != KIND_CUSTOM && out.indexOf(i.path) < 0) {
+      if (i.kind != EditorKind.Custom && out.indexOf(i.path) < 0) {
         out.push(i.path);
       }
     }
@@ -505,12 +505,12 @@ async int confirmSave(string name) {
 
 // Is `input` the last editor showing its dirty file?
 bool lastDirtyEditor(EditorGroupView g, EditorInput input, EditorInput[] closing) {
-  if (input.kind == KIND_CUSTOM || !g.isDirtyInput(input)) {
+  if (input.kind == EditorKind.Custom || !g.isDirtyInput(input)) {
     return false;
   }
   for (EditorGroupView og of groups) {
     for (EditorInput i of og.inputs) {
-      if (i != input && i.kind != KIND_CUSTOM && i.path == input.path && !(og == g && closing.indexOf(i) >= 0)) {
+      if (i != input && i.kind != EditorKind.Custom && i.path == input.path && !(og == g && closing.indexOf(i) >= 0)) {
         return false;
       }
     }
@@ -544,7 +544,7 @@ async void closeEditors(EditorGroupView g, EditorInput[] list) {
     confirmed.push(input);
   }
   for (EditorInput i of confirmed) {
-    if (i.kind == KIND_FILE) {
+    if (i.kind == EditorKind.File) {
       int at = closedStack.indexOf(i.path);
       if (at >= 0) {
         closedStack.splice(at, 1);
@@ -569,7 +569,7 @@ async void saveActive() {
     return;
   }
   EditorInput input = a as JsValue as EditorInput;
-  if (input.kind == KIND_CUSTOM) {
+  if (input.kind == EditorKind.Custom) {
     return;
   }
   ag().pin(input);
@@ -585,7 +585,7 @@ async void saveActiveAs() {
     return;
   }
   EditorInput input = a as JsValue as EditorInput;
-  if (input.kind == KIND_CUSTOM) {
+  if (input.kind == EditorKind.Custom) {
     return;
   }
   JsValue r = await invoke("window.saveDialog", input.path as JsValue);
@@ -618,7 +618,7 @@ async void revertActive() {
     return;
   }
   EditorInput input = a as JsValue as EditorInput;
-  if (input.kind != KIND_CUSTOM) {
+  if (input.kind != EditorKind.Custom) {
     await revertTextFile(input.path);
   }
 }
@@ -629,7 +629,7 @@ class HistoryEntry {
   EditorGroupView group;
   string key;
   string path;
-  int kind;
+  EditorKind kind;
   int line;
   init(EditorGroupView group, EditorInput input, int line) {
     this.group = group;
@@ -691,7 +691,7 @@ void navigateTo(int index) {
   EditorInput? existing = g.find(e.key);
   if (existing != null) {
     g.open(existing as JsValue as EditorInput, o);
-  } else if (e.kind == KIND_FILE) {
+  } else if (e.kind == EditorKind.File) {
     g.open(fileInput(e.path), o);
   }
   setTimeout(() => { navigating = false; }, 0);
@@ -711,7 +711,7 @@ export void goForward() {
 void installHost() {
   host.activate = (EditorGroupView g) => { activateGroup(g); };
   host.close = (EditorGroupView g, EditorInput[] l) => { closeEditors(g, l); };
-  host.split = (EditorGroupView g, string d) => { splitGroup(g, d); };
+  host.split = (EditorGroupView g, SplitDirection d) => { splitGroup(g, d); };
   host.changed = (EditorGroupView g) => {
     if (g == activeGroup) {
       activeEditorChanged();
@@ -750,15 +750,19 @@ void installHost() {
 }
 
 // Splits `g` in `direction`, copying its active editor into the new group.
-void splitGroup(EditorGroupView g, string direction) {
+void splitGroup(EditorGroupView g, SplitDirection direction) {
   EditorInput? a = g.active;
   EditorGroupView fresh = addGroup(g, direction);
   activateGroup(fresh);
   if (a != null) {
     EditorInput src = a as JsValue as EditorInput;
     g.saveViewState(src);
-    EditorInput copy = if (src.kind == KIND_FILE) { fileInput(src.path) } else { if (src.kind == KIND_DIFF) { diffInput(src.diff as JsValue as DiffInput) } else { src } };
-    if (src.kind == KIND_CUSTOM) {
+    EditorInput copy = match (src.kind) {
+      EditorKind.File => fileInput(src.path),
+      EditorKind.Diff => diffInput(src.diff as JsValue as DiffInput),
+      EditorKind.Custom => src
+    };
+    if (src.kind == EditorKind.Custom) {
       // custom editors live once: move it
       g.detach(src);
     }
@@ -777,7 +781,7 @@ void focusGroupAt(int index) {
     groups[index].focus();
   } else if (index == groups.length) {
     // cmd+N one past the last group splits right, as upstream
-    splitGroup(groups[groups.length - 1], "right");
+    splitGroup(groups[groups.length - 1], SplitDirection.Right);
   }
 }
 
@@ -849,7 +853,7 @@ void editorLayout(int columns) {
     first.renderTabs();
   }
   while (groups.length < columns) {
-    addGroup(groups[groups.length - 1], "right");
+    addGroup(groups[groups.length - 1], SplitDirection.Right);
   }
   // even sizes
   for (GridNode c of root.children) {
@@ -920,12 +924,12 @@ export void registerEditorCommands() {
   registerCommand("workbench.action.previousEditorInGroup", "Open Previous Editor in Group", "View", (JsValue a) => { cycleEditor(-1); });
   registerCommand("workbench.action.openNextRecentlyUsedEditorInGroup", "Open Next Recently Used Editor in Group", "View", (JsValue a) => { cycleMru(1); });
   registerCommand("workbench.action.openPreviousRecentlyUsedEditorInGroup", "Open Previous Recently Used Editor in Group", "View", (JsValue a) => { cycleMru(-1); });
-  registerCommand("workbench.action.splitEditor", "Split Editor", "View", (JsValue a) => { splitGroup(ag(), "right"); });
-  registerCommand("workbench.action.splitEditorRight", "Split Editor Right", "View", (JsValue a) => { splitGroup(ag(), "right"); });
-  registerCommand("workbench.action.splitEditorDown", "Split Editor Down", "View", (JsValue a) => { splitGroup(ag(), "down"); });
-  registerCommand("workbench.action.splitEditorLeft", "Split Editor Left", "View", (JsValue a) => { splitGroup(ag(), "left"); });
-  registerCommand("workbench.action.splitEditorUp", "Split Editor Up", "View", (JsValue a) => { splitGroup(ag(), "up"); });
-  registerCommand("workbench.action.splitEditorOrthogonal", "Split Editor in Orthogonal Direction", "View", (JsValue a) => { splitGroup(ag(), "down"); });
+  registerCommand("workbench.action.splitEditor", "Split Editor", "View", (JsValue a) => { splitGroup(ag(), SplitDirection.Right); });
+  registerCommand("workbench.action.splitEditorRight", "Split Editor Right", "View", (JsValue a) => { splitGroup(ag(), SplitDirection.Right); });
+  registerCommand("workbench.action.splitEditorDown", "Split Editor Down", "View", (JsValue a) => { splitGroup(ag(), SplitDirection.Down); });
+  registerCommand("workbench.action.splitEditorLeft", "Split Editor Left", "View", (JsValue a) => { splitGroup(ag(), SplitDirection.Left); });
+  registerCommand("workbench.action.splitEditorUp", "Split Editor Up", "View", (JsValue a) => { splitGroup(ag(), SplitDirection.Up); });
+  registerCommand("workbench.action.splitEditorOrthogonal", "Split Editor in Orthogonal Direction", "View", (JsValue a) => { splitGroup(ag(), SplitDirection.Down); });
   registerCommand("workbench.action.editorLayoutSingle", "Single Column Editor Layout", "View", (JsValue a) => { editorLayout(1); });
   registerCommand("workbench.action.editorLayoutTwoColumns", "Two Columns Editor Layout", "View", (JsValue a) => { editorLayout(2); });
   registerCommand("workbench.action.editorLayoutThreeColumns", "Three Columns Editor Layout", "View", (JsValue a) => { editorLayout(3); });
@@ -1050,7 +1054,7 @@ export void createEditorPart() {
     for (EditorGroupView g of groups) {
       bool hit = false;
       for (EditorInput i of g.inputs) {
-        if (i.kind != KIND_CUSTOM && i.path == path) {
+        if (i.kind != EditorKind.Custom && i.path == path) {
           hit = true;
           // editing pins the preview tab
           if (g.isDirtyInput(i)) {
