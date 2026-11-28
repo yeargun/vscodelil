@@ -1,0 +1,5 @@
+// Output panel (vs/workbench/contrib/output).
+// Placeholder until its owner implements it.
+
+export void registerOutput() {
+}

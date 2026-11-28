@@ -1,5 +1,5 @@
 .tmp/
-out*/
+/out*/
 node_modules/
 vendor/
 dist/
