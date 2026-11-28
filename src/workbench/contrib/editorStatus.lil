@@ -1,0 +1,219 @@
+// The active text editor's status bar entries (vs/workbench/browser/parts/editor/editorStatus.ts):
+// selection, indentation, encoding, end of line and language, on the right at priorities
+// 100.5 .. 100.1. Entries exist only while a text editor is active, as upstream.
+
+import { addStatusEntry, removeStatusEntry, StatusEntry } from "../parts/statusbar/statusbar";
+import { activeCodeEditor, onDidActiveEditorChange } from "../services/editorService";
+import { CodeEditor, TextModel, Disposer } from "../../lib/monaco";
+import { languageDisplayName } from "../services/languageAssociations";
+
+class Slot {
+  string id;
+  float priority;
+  string tooltip;
+  string command;
+  StatusEntry? entry = null;
+  init(string id, float priority, string tooltip, string command) {
+    this.id = id;
+    this.priority = priority;
+    this.tooltip = tooltip;
+    this.command = command;
+  }
+  // Empty text removes the entry (upstream's element.clear()).
+  void set(string text) {
+    StatusEntry? cur = this.entry;
+    if (text.length == 0) {
+      if (cur != null) {
+        removeStatusEntry(cur);
+        this.entry = null;
+      }
+      return;
+    }
+    if (cur != null) {
+      if (cur.text != text) {
+        cur.ariaLabel = text;
+        cur.update(text, this.tooltip, this.command);
+      }
+      return;
+    }
+    StatusEntry e = addStatusEntry(this.id, "right", this.priority, "", "", "");
+    e.ariaLabel = text;
+    e.update(text, this.tooltip, this.command);
+    this.entry = e;
+  }
+}
+
+Slot selectionSlot = new Slot("status.editor.selection", 100.5, "Go to Line/Column", "workbench.action.gotoLine");
+Slot indentationSlot = new Slot("status.editor.indentation", 100.4, "Select Indentation", "changeEditorIndentation");
+Slot encodingSlot = new Slot("status.editor.encoding", 100.3, "Select Encoding", "workbench.action.editor.changeEncoding");
+Slot eolSlot = new Slot("status.editor.eol", 100.2, "Select End of Line Sequence", "workbench.action.editor.changeEOL");
+Slot languageSlot = new Slot("status.editor.mode", 100.1, "Select Language Mode", "workbench.action.editor.changeLanguageMode");
+
+Disposer[] listeners = [];
+CodeEditor? current = null;
+
+// "Ln 3, Col 7", "Ln 3, Col 7 (12 selected)", "2 selections", "2 selections (9 characters selected)"
+string selectionText(CodeEditor ce) {
+  TextModel? m = ce.getModel();
+  JsValue j = ce as JsValue;
+  JsValue sels = if (j.getSelections.truthy()) { ce.getSelections() } else { [ce.getSelection() as JsValue] as JsValue };
+  if (m == null || !sels.truthy() || !(sels[0]).truthy()) {
+    return "";
+  }
+  TextModel model = m;
+  int n = sels.length as JsValue as int;
+  if (n == 0) {
+    return "";
+  }
+  int selected = 0;
+  for (int i = 0; i < n; i++) {
+    selected = selected + selectedChars(model, sels[i]);
+  }
+  if (n == 1) {
+    JsValue s = sels[0];
+    string base = "Ln " + (s.positionLineNumber as JsValue as int) + ", Col " + visibleColumn(model, s);
+    if (selected > 0) {
+      return base + " (" + selected + " selected)";
+    }
+    return base;
+  }
+  if (selected > 0) {
+    return n + " selections (" + selected + " characters selected)";
+  }
+  return n + " selections";
+}
+
+// Upstream shows the visible column: tabs count to the next tab stop.
+int visibleColumn(TextModel model, JsValue sel) {
+  int line = sel.positionLineNumber as JsValue as int;
+  int column = sel.positionColumn as JsValue as int;
+  string text = model.getLineContent(line);
+  int tabSize = tabSizeOf(model);
+  int visible = 0;
+  int end = column - 1;
+  if (end > text.length) {
+    end = text.length;
+  }
+  for (int i = 0; i < end; i++) {
+    if (text.charAt(i) == "\t") {
+      visible = visible + tabSize - (visible % tabSize);
+    } else {
+      visible = visible + 1;
+    }
+  }
+  return visible + 1 + (column - 1 - end);
+}
+
+// Characters in a selection, as ICodeEditor's model.getValueLengthInRange (line breaks count
+// as the model's EOL length).
+int selectedChars(TextModel model, JsValue s) {
+  int sl = s.startLineNumber as JsValue as int;
+  int sc = s.startColumn as JsValue as int;
+  int el = s.endLineNumber as JsValue as int;
+  int ec = s.endColumn as JsValue as int;
+  if (sl == el) {
+    return ec - sc;
+  }
+  int eolLen = model.getEOL().length;
+  int total = model.getLineContent(sl).length - (sc - 1) + eolLen;
+  for (int l = sl + 1; l < el; l++) {
+    total = total + model.getLineContent(l).length + eolLen;
+  }
+  return total + ec - 1;
+}
+
+int tabSizeOf(TextModel model) {
+  JsValue o = model.getOptions();
+  if (o.truthy() && o.tabSize.truthy()) {
+    return o.tabSize as JsValue as int;
+  }
+  return 4;
+}
+
+string indentationText(TextModel model) {
+  JsValue o = model.getOptions();
+  if (!o.truthy()) {
+    return "";
+  }
+  int tabSize = tabSizeOf(model);
+  int indentSize = tabSize;
+  if (o.indentSize.truthy()) {
+    indentSize = o.indentSize as JsValue as int;
+  }
+  bool insertSpaces = o.insertSpaces.truthy();
+  if (insertSpaces) {
+    if (tabSize == indentSize) {
+      return "Spaces: " + indentSize;
+    }
+    return "Spaces: " + indentSize + " (Tab Size: " + tabSize + ")";
+  }
+  return "Tab Size: " + tabSize;
+}
+
+void updateSelection() {
+  CodeEditor? ce = current;
+  if (ce == null) {
+    selectionSlot.set("");
+    return;
+  }
+  selectionSlot.set(selectionText(ce));
+}
+
+void updateModelEntries() {
+  CodeEditor? ce = current;
+  TextModel? m = null;
+  if (ce != null) {
+    m = ce.getModel();
+  }
+  if (m == null) {
+    indentationSlot.set("");
+    encodingSlot.set("");
+    eolSlot.set("");
+    languageSlot.set("");
+    return;
+  }
+  TextModel model = m;
+  indentationSlot.set(indentationText(model));
+  encodingSlot.set("UTF-8");
+  eolSlot.set(if (model.getEOL() == "\r\n") { "CRLF" } else { "LF" });
+  languageSlot.set(languageDisplayName(model.getLanguageId()));
+}
+
+bool listen(JsValue editor, string event, func()->void cb) {
+  JsValue subscribe = editor[event];
+  if (!subscribe.truthy()) {
+    return false;
+  }
+  JsValue d = subscribe.call(editor, (JsValue e) => { cb(); });
+  listeners.push(d as JsValue as Disposer);
+  return true;
+}
+
+void track() {
+  for (Disposer d of listeners) {
+    d.dispose();
+  }
+  listeners = [];
+  CodeEditor? ce = activeCodeEditor();
+  current = ce;
+  if (ce != null) {
+    JsValue j = ce as JsValue;
+    // The editor runtime may offer a subset of ICodeEditor's events: listen to what exists.
+    if (!listen(j, "onDidChangeCursorSelection", () => { updateSelection(); })) {
+      listen(j, "onDidChangeCursorPosition", () => { updateSelection(); });
+    }
+    listen(j, "onDidChangeModelContent", () => { updateSelection(); });
+    // Model swaps inside one editor (another file opened into the same group).
+    listen(j, "onDidChangeModel", () => { updateSelection(); updateModelEntries(); });
+    listen(j, "onDidChangeModelOptions", () => { updateModelEntries(); });
+    listen(j, "onDidChangeModelLanguage", () => { updateModelEntries(); });
+  }
+  // Upstream's order of first appearance: language/eol/encoding/indentation, then selection.
+  updateModelEntries();
+  updateSelection();
+}
+
+export void registerEditorStatus() {
+  onDidActiveEditorChange.on(() => { track(); });
+  track();
+}

@@ -4,6 +4,10 @@
 
 Map<string, string> byFilename = new Map();
 Map<string, string> byExtension = new Map();
+// Display names: the first alias each built-in language extension contributes
+// (getLanguageName), extracted from vendor/vscode/extensions/*/package.json.
+string namesTable = "bat=Batch|clojure=Clojure|coffeescript=CoffeeScript|c=C|cpp=C++|cuda-cpp=CUDA C++|csharp=C#|css=CSS|dart=Dart|diff=Diff|dockerfile=Docker|dotenv=Dotenv|fsharp=F#|git-commit=Git Commit Message|git-rebase=Git Rebase Message|ignore=Ignore|go=Go|groovy=Groovy|handlebars=Handlebars|hlsl=HLSL|html=HTML|ini=Ini|properties=Properties|java=Java|javascriptreact=JavaScript JSX|javascript=JavaScript|json=JSON|jsonc=JSON with Comments|jsonl=JSON Lines|snippets=Code Snippets|julia=Julia|juliamarkdown=Julia Markdown|tex=TeX|latex=LaTeX|bibtex=BibTeX|less=Less|log=Log|lua=Lua|makefile=Makefile|markdown=Markdown|objective-c=Objective-C|objective-cpp=Objective-C++|perl=Perl|raku=Raku|php=PHP|powershell=PowerShell|prompt=Prompt|instructions=Instructions|chatagent=Agent|skill=Skill|jade=Pug|python=Python|r=R|razor=Razor|restructuredtext=reStructuredText|ruby=Ruby|rust=Rust|scss=SCSS|search-result=Search Result|shaderlab=ShaderLab|shellscript=Shell Script|sql=MS SQL|swift=Swift|typescript=TypeScript|typescriptreact=TypeScript JSX|vb=Visual Basic|xml=XML|xsl=XSL|dockercompose=Compose|yaml=YAML|plaintext=Plain Text";
+Map<string, string> names = new Map();
 bool loaded = false;
 
 void add(string id, string exts, string filenames) {
@@ -21,6 +25,10 @@ void add(string id, string exts, string filenames) {
 
 void load() {
   loaded = true;
+  for (string pair of namesTable.split("|")) {
+    int eq = pair.indexOf("=");
+    names.set(pair.slice(0, eq), pair.slice(eq + 1));
+  }
   add("typescript", ".ts .cts .mts", "");
   add("typescriptreact", ".tsx", "");
   add("javascript", ".js .es6 .mjs .cjs .pac", "jakefile");
@@ -65,7 +73,7 @@ void load() {
   add("dart", ".dart", "");
   add("groovy", ".groovy .gvy .gradle .jenkinsfile .nf", "Jenkinsfile");
   add("handlebars", ".handlebars .hbs .hjs", "");
-  add("pug", ".pug .jade", "");
+  add("jade", ".pug .jade", "");
   add("fsharp", ".fs .fsi .fsx .fsscript", "");
   add("julia", ".jl", "");
   add("latex", ".tex .ltx .ctx", "");
@@ -106,4 +114,16 @@ export string languageForFileName(string name) {
     dot = lower.indexOf(".", dot + 1);
   }
   return "";
+}
+
+// "TypeScript" for "typescript"; the id itself when no extension names it.
+export string languageDisplayName(string id) {
+  if (!loaded) {
+    load();
+  }
+  string? n = names.get(id);
+  if (n != null) {
+    return n;
+  }
+  return id;
 }

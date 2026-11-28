@@ -44,12 +44,20 @@ export class StatusEntry {
     this.label.addEventListener("mouseover", (Event e) => { compactHover(self, true); });
     this.label.addEventListener("mouseout", (Event e) => { compactHover(self, false); });
   }
+  // IStatusbarEntry.ariaLabel; empty falls back to the tooltip, then the text.
+  string ariaLabel = "";
   void update(string text, string tooltip, string command) {
     this.text = text;
     this.tooltip = tooltip;
     this.command = command;
     renderLabel(this.label, text);
-    this.label.setAttribute("aria-label", if (tooltip.length > 0) { tooltip } else { text });
+    string aria = this.ariaLabel;
+    if (aria.length == 0) {
+      aria = if (tooltip.length > 0) { tooltip } else { text };
+    }
+    this.element.setAttribute("aria-label", aria);
+    this.element.setAttribute("custom-hover", "true");
+    this.label.setAttribute("aria-label", aria);
     if (tooltip.length > 0) {
       this.label.title = tooltip;
     }
@@ -131,12 +139,12 @@ void layoutEntries() {
       right.push(e);
     }
   }
-  placeAll(leftItems, left);
+  placeAll(leftItems, left, left);
   StatusEntry[] rightOrdered = [];
   for (int i = right.length - 1; i >= 0; i--) {
     rightOrdered.push(right[i]);
   }
-  placeAll(rightItems, rightOrdered);
+  placeAll(rightItems, rightOrdered, right);
   updateCompactEntries();
 }
 
@@ -383,11 +391,15 @@ export void hookStatusbarStyles() {
   globalThis.addEventListener("blur", () => { updateStatusbarStyles(); });
 }
 
-void placeAll(HTMLElement container, StatusEntry[] list) {
-  StatusEntry? firstVisible = null;
-  StatusEntry? lastVisible = null;
+// `list` is in DOM order; first/last-visible are marked in priority order (statusbarModel
+// doMarkFirstLastVisibleStatusbarItem), which is the DOM order reversed on the right side.
+void placeAll(HTMLElement container, StatusEntry[] list, StatusEntry[] byPriority) {
   for (StatusEntry e of list) {
     container.appendChild(e.element);
+  }
+  StatusEntry? firstVisible = null;
+  StatusEntry? lastVisible = null;
+  for (StatusEntry e of byPriority) {
     e.element.classList.remove("first-visible-item");
     e.element.classList.remove("last-visible-item");
     if (e.visible) {
