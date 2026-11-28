@@ -88,5 +88,8 @@ where the upstream API exposes them. Same results, same behaviour: tests prove i
   (`f.ms`), fails in the JS backend with "public field requires a value storage adapter"
   (`javascript_shapes.rs:116`, no file name in the error). Until it is fixed, make `M` a
   class or keep the field module-private.
+- Open compiler gap (28 Nov, native target): a non-void function that returns from inside a
+  `while (flag)` loop fails with "unsupported native capability: native nonvoid fallthrough"
+  at 1:1. Until it is fixed, keep the result in a local, break out, and return after the loop.
 - Native targets exist (`--target c|native`, see `docs/native-interface.md`) for libraries whose
   originals are native binaries or addons (ripgrep, node-pty).
