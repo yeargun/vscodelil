@@ -1009,10 +1009,8 @@ export void registerScm() {
   ViewContainer? c = viewContainers.get("workbench.view.scm");
   if (c != null) {
     c.mergeSingleView = false;
+    // "Changes" and "Graph" toggles come from the container (ContainerView.viewToggles).
     c.titleMenu = [
-      menuItem("Changes", () => {}),
-      menuItem("Graph", () => {}),
-      menuSeparator(),
       menuItem("View as Tree", () => {})
     ];
   }

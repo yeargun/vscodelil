@@ -8,10 +8,10 @@
 import { HTMLElement, Event, el, append, div, toggleClass, asMouse, asKey, KeyboardEvent, MouseEvent } from "vscode-base/src/browser/dom";
 import { SplitView, SplitItem } from "vscode-base/src/browser/ui/splitview";
 import { Action, Toolbar } from "vscode-base/src/browser/ui/actionbar";
-import { MenuEntry } from "vscode-base/src/browser/ui/contextmenu";
+import { MenuEntry, menuItem } from "vscode-base/src/browser/ui/contextmenu";
 import { Signal, Emitter } from "vscode-base/src/common/event";
 import { sortBy } from "vscode-base/src/common/strings";
-import { contextMatches, onDidChangeContext } from "../platform/commands";
+import { contextMatches, onDidChangeContext, executeCommand, registerHiddenCommand } from "../platform/commands";
 
 export int PANE_HEADER_SIZE = 28;
 
@@ -68,6 +68,8 @@ export class ViewDescriptor {
   int order;
   bool collapsed = false;   // initial state
   bool canCollapse = true;
+  bool canToggleVisibility = true;  // listed in the container's "Views" toggles
+  bool hideByDefault = false;
   string headerClass = "";  // extra class on .pane-header (e.g. "timeline-view")
   string paneClass = "";    // extra class on .pane
   string when = "";
@@ -169,6 +171,7 @@ export class ViewPane {
   HTMLElement? descriptionEl = null;
   Toolbar toolbar;
   bool expanded;
+  bool shown = true;        // false when the user hid the view ("Views" toggles)
   bool headerVisible = true;
   bool horizontalPane = false;
   bool rendered = false;
@@ -184,11 +187,8 @@ export class ViewPane {
   init(ViewDescriptor descriptor) {
     this.descriptor = descriptor;
     this.expanded = !descriptor.collapsed;
-    string paneCls = "pane vertical";
-    if (descriptor.paneClass.length > 0) {
-      paneCls = paneCls + " " + descriptor.paneClass;
-    }
-    this.element = el("div", paneCls);
+    this.shown = !descriptor.hideByDefault;
+    this.element = el("div", "pane");
     this.header = div(this.element, "pane-header");
     this.header.tabIndex = 0;
     this.header.setAttribute("role", "button");
@@ -197,7 +197,7 @@ export class ViewPane {
     if (descriptor.headerClass.length > 0) {
       this.header.classList.add(descriptor.headerClass);
     }
-    this.twisty = div(this.header, "twisty-container codicon");
+    this.twisty = div(this.header, "twisty-container");
     this.iconEl = div(this.header, "icon codicon codicon-" + descriptor.icon);
     this.titleEl = append(this.header, el("h3", "title"));
     this.titleEl.textContent = descriptor.name;
@@ -221,7 +221,13 @@ export class ViewPane {
         self.setExpanded(true);
       }
     });
+    // Upstream's class order: "pane expanded vertical <extra>", "twisty-container <state> codicon".
     this.updateHeader();
+    this.element.classList.add("vertical");
+    if (descriptor.paneClass.length > 0) {
+      this.element.classList.add(descriptor.paneClass);
+    }
+    this.twisty.classList.add("codicon");
     if (descriptor.onCreate != null) {
       func(ViewPane)->void created = descriptor.onCreate as JsValue as func(ViewPane)->void;
       created(this);
@@ -348,7 +354,8 @@ export class PaneView {
   }
   void addPane(ViewPane pane) {
     SplitItem item = this.split.addItem(PANE_HEADER_SIZE, PANE_HEADER_SIZE, 100000, pane.expanded);
-    item.view.classList.add("visible");
+    item.visible = pane.shown;
+    toggleClass(item.view, "visible", pane.shown);
     item.view.appendChild(pane.element);
     pane.item = item;
     PaneView pv = this;
@@ -368,10 +375,7 @@ export class PaneView {
     this.updateItems();
   }
   void updateItems() {
-    int visibleCount = 0;
-    for (ViewPane p of this.panes) {
-      visibleCount = visibleCount + 1;
-    }
+    int visibleCount = this.shownCount();
     for (ViewPane p of this.panes) {
       SplitItem? it = p.item;
       if (it != null) {
@@ -388,6 +392,28 @@ export class PaneView {
         }
       }
     }
+  }
+  int shownCount() {
+    int n = 0;
+    for (ViewPane p of this.panes) {
+      if (p.shown) {
+        n = n + 1;
+      }
+    }
+    return n;
+  }
+  void setPaneShown(ViewPane pane, bool shown) {
+    SplitItem? it = pane.item;
+    if (pane.shown == shown || it == null) {
+      return;
+    }
+    pane.shown = shown;
+    this.updateItems();
+    this.split.setVisible(it, shown);
+    if (shown) {
+      pane.renderIfNeeded();
+    }
+    pane.fireVisibility(shown);
   }
   void layout(int width, int height) {
     this.width = width;
@@ -415,6 +441,8 @@ export class ContainerView {
   HTMLElement element;      // #<id>.composite.viewlet
   PaneView? paneView = null;
   ViewPane[] panes = [];
+  ViewPane? merged = null;              // the one shown view merged into the title
+  ViewPane? lastMergedCollapsed = null;
   bool visible = false;
   init(ViewContainer container, string kindClass) {
     this.container = container;
@@ -444,10 +472,49 @@ export class ContainerView {
       this.panes.push(p);
       pv.addPane(p);
     }
-    if (this.panes.length == 1 && container.mergeSingleView) {
-      this.panes[0].setHeaderVisible(false);
-      this.panes[0].expanded = true;
-      this.panes[0].updateHeader();
+    if (this.panes.length > 1) {
+      this.registerVisibilityCommands();
+    }
+    this.updateViewHeaders();
+  }
+  // viewPaneContainer.ts updateViewHeaders: a container showing one view merges it into its
+  // title (header hidden, forced open); unmerging collapses it again if merging opened it.
+  void updateViewHeaders() {
+    ViewPane? next = null;
+    if (this.container.mergeSingleView) {
+      int n = 0;
+      for (ViewPane p of this.panes) {
+        if (p.shown) {
+          n = n + 1;
+          next = p;
+        }
+      }
+      if (n != 1) {
+        next = null;
+      }
+    }
+    ViewPane? prev = this.merged;
+    if (prev != null && !JS.strictEqual(prev, next)) {
+      prev.setHeaderVisible(true);
+      if (JS.strictEqual(prev, this.lastMergedCollapsed)) {
+        prev.setExpanded(false);
+      }
+      this.lastMergedCollapsed = null;
+    }
+    if (next != null && !JS.strictEqual(prev, next)) {
+      if (!next.expanded) {
+        this.lastMergedCollapsed = next;
+        next.expanded = true;
+        next.updateHeader();
+        if (this.visible) {
+          next.renderIfNeeded();
+        }
+      }
+      next.setHeaderVisible(false);
+    }
+    this.merged = next;
+    PaneView? pv = this.paneView;
+    if (pv != null) {
       pv.updateItems();
     }
   }
@@ -464,7 +531,9 @@ export class ContainerView {
     this.element.style.display = if (visible) { "" } else { "none" };
     if (visible) {
       for (ViewPane p of this.panes) {
-        p.renderIfNeeded();
+        if (p.shown) {
+          p.renderIfNeeded();
+        }
       }
       if (this.container.onShow != null) {
         func()->void f = this.container.onShow as JsValue as func()->void;
@@ -472,8 +541,63 @@ export class ContainerView {
       }
     }
     for (ViewPane p of this.panes) {
-      p.fireVisibility(visible);
+      p.fireVisibility(visible && p.shown);
     }
+  }
+  // Upstream's "Views" submenu of the container title (viewPaneContainer.ts ViewsSubMenu), shown
+  // inline: one checkbox per view of a multi-view container; the last shown view can't be hidden.
+  MenuEntry[] viewToggles() {
+    MenuEntry[] out = [];
+    PaneView? pv = this.paneView;
+    if (pv == null || this.panes.length < 2) {
+      return out;
+    }
+    PaneView view = pv;
+    int shown = view.shownCount();
+    for (ViewPane p of this.panes) {
+      if (!p.descriptor.canToggleVisibility) {
+        continue;
+      }
+      string id = p.descriptor.id;
+      MenuEntry m = menuItem(p.descriptor.name, () => { executeCommand(id + ".toggleVisibility", null as JsValue); });
+      m.id = id;
+      m.checkbox = true;
+      m.checked = p.shown;
+      m.enabled = !(p.shown && shown == 1);
+      out.push(m);
+    }
+    return out;
+  }
+  // viewDescriptorService.ts registerViewsVisibilityActionsForContainer: per view
+  // "<id>.toggleVisibility" and "<id>.removeView" (hide), refused for the last shown view.
+  void registerVisibilityCommands() {
+    ContainerView self = this;
+    for (ViewPane p of this.panes) {
+      ViewPane pane = p;
+      if (!pane.descriptor.canToggleVisibility) {
+        continue;
+      }
+      registerHiddenCommand(pane.descriptor.id + ".toggleVisibility", (JsValue a) => {
+        self.setViewShown(pane, !pane.shown);
+      });
+      registerHiddenCommand(pane.descriptor.id + ".removeView", (JsValue a) => {
+        self.setViewShown(pane, false);
+      });
+    }
+  }
+  void setViewShown(ViewPane pane, bool shown) {
+    PaneView? pv = this.paneView;
+    if (pv == null || pane.shown == shown) {
+      return;
+    }
+    PaneView view = pv;
+    if (!shown && view.shownCount() == 1) {
+      return;
+    }
+    view.setPaneShown(pane, shown);
+    this.updateViewHeaders();
+    view.layout(view.width, view.height);
+    this.container.onDidChangeTitleActions.fire();
   }
   void layout(int width, int height) {
     this.element.style.width = `${width}px`;

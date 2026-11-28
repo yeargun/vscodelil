@@ -4,11 +4,14 @@
 
 import { HTMLElement, Event, el, append, div, toggleClass, asMouse, MouseEvent } from "vscode-base/src/browser/dom";
 import { Action, Toolbar, ActionBar } from "vscode-base/src/browser/ui/actionbar";
-import { MenuEntry, showContextMenu, menuItem } from "vscode-base/src/browser/ui/contextmenu";
+import { MenuEntry, showContextMenu, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
 import { Emitter } from "vscode-base/src/common/event";
 import { Part } from "../layout";
-import { ViewContainer, ContainerView, containersAt, viewContainers, renderActionViewItems } from "../views";
+import { ViewContainer, ContainerView, ViewPane, containersAt, viewContainers, renderActionViewItems } from "../views";
 import { setContext, keybindingFor, labelForKey } from "../../platform/commands";
+import { onDidColorThemeChange, ColorTheme } from "../../platform/theme";
+
+extern JsValue globalThis;
 
 export class PaneCompositePart {
   Part part;
@@ -45,6 +48,8 @@ export class PaneCompositePart {
     }
     this.titleLabel = div(this.title, "title-label");
     this.h2 = append(this.titleLabel, el("h2", ""));
+    this.h2.setAttribute("custom-hover", "true");
+    this.h2.setAttribute("draggable", "true");
     HTMLElement ta = div(this.title, "title-actions");
     this.titleActions = new Toolbar(ta, false, "toolbar");
     if (location == "auxiliarybar") {
@@ -69,6 +74,21 @@ export class PaneCompositePart {
     this.emptyMessage = div(emptyArea, "empty-pane-message");
     PaneCompositePart self = this;
     part.onLayout((int w, int h) => { self.layout(w, h); });
+    this.updateStyles();
+    onDidColorThemeChange.event((ColorTheme t) => { globalThis.requestAnimationFrame(() => { self.updateStyles(); }); });
+  }
+
+  string themeColor(string cssVar) {
+    return (globalThis.getComputedStyle(this.part.element).getPropertyValue(cssVar) as string).trim();
+  }
+
+  // CompositePart.updateStyles + CompositeBarActionViewItem.updateStyles: the side bar title
+  // and the tab labels carry their theme colours inline.
+  void updateStyles() {
+    if (this.location == "sidebar") {
+      this.h2.style.color = this.themeColor("--vscode-sideBarTitle-foreground");
+    }
+    this.updateTabs();
   }
 
   void setGlobalActions(Action[] actions) {
@@ -146,6 +166,12 @@ export class PaneCompositePart {
   }
 
   void updateTabs() {
+    if (this.tabItems.size == 0) {
+      return;
+    }
+    string active = this.themeColor("--vscode-panelTitle-activeForeground");
+    string inactive = this.themeColor("--vscode-panelTitle-inactiveForeground");
+    string border = this.themeColor("--vscode-panelTitle-activeBorder");
     for (string id, HTMLElement li of this.tabItems) {
       {
         bool on = id == this.activeId;
@@ -153,6 +179,11 @@ export class PaneCompositePart {
         li.setAttribute("aria-selected", if (on) { "true" } else { "false" });
         li.setAttribute("aria-expanded", if (on) { "true" } else { "false" });
         li.tabIndex = if (on) { 0 } else { -1 };
+        HTMLElement? label = li.firstElementChild as JsValue as HTMLElement?;
+        if (label != null) {
+          label.style.color = if (on) { active } else { inactive };
+          label.style.setProperty("border-bottom-color", if (on) { border } else { "" });
+        }
       }
     }
   }
@@ -188,33 +219,35 @@ export class PaneCompositePart {
       return;
     }
     ViewContainer c = v.container;
-    this.h2.textContent = c.title;
-    this.h2.title = c.title;
-    // A container showing a single merged view shows that view's actions in the title.
+    this.h2.textContent = compositeTitle(v);
+    // ViewPaneContainer.getActions/getSecondaryActions: a merged view's actions replace the
+    // container's; the overflow is the Views toggles, the container menu, then the view's menu.
     Action[] actions = c.titleActions;
-    MenuEntry[] menu = c.titleMenu;
-    if (v.panes.length == 1 && !v.panes[0].headerVisible) {
-      if (v.panes[0].actions.length > 0) {
-        actions = v.panes[0].actions;
+    MenuEntry[] menu = v.viewToggles();
+    appendGroup(menu, c.titleMenu);
+    ViewPane? merged = v.merged;
+    if (merged != null) {
+      if (merged.actions.length > 0) {
+        actions = merged.actions;
       }
-      if (v.panes[0].menu.length > 0) {
-        menu = v.panes[0].menu;
-      }
+      appendGroup(menu, merged.menu);
     }
     this.titleActions.setActions(actions, menu);
     renderActionViewItems(actions);
     bool any = actions.length > 0 || menu.length > 0;
     HTMLElement ul = this.titleActions.bar.container;
     ul.setAttribute("aria-label", c.title + " actions");
+    // The composite title toolbar's overflow is always "Views and More Actions..."
+    // (compositePart.ts toggleMenuTitle).
+    if (menu.length > 0) {
+      HTMLElement? more = ul.querySelector(".codicon-toolbar-more");
+      if (more != null) {
+        more.setAttribute("aria-label", "Views and More Actions...");
+        more.title = "Views and More Actions...";
+      }
+    }
     if (this.location == "panel") {
       ul.setAttribute("role", if (any) { "toolbar" } else { "presentation" });
-      if (menu.length > 0) {
-        HTMLElement? more = ul.querySelector(".codicon-toolbar-more");
-        if (more != null) {
-          more.setAttribute("aria-label", "Views and More Actions...");
-          more.title = "Views and More Actions...";
-        }
-      }
       if (any) {
         // the panel title toolbar ends with a separator (trailingSeparator: true)
         HTMLElement li = append(ul, el("li", "action-item disabled"));
@@ -274,4 +307,31 @@ export class PaneCompositePart {
       v.layout(w, h);
     }
   }
+}
+
+void appendGroup(MenuEntry[] to, MenuEntry[] group) {
+  if (group.length == 0) {
+    return;
+  }
+  if (to.length > 0) {
+    to.push(menuSeparator());
+  }
+  for (MenuEntry m of group) {
+    to.push(m);
+  }
+}
+
+// ViewPaneContainer.getTitle: a container merged with its single view reads
+// "Container: View" unless the two titles are the same.
+string compositeTitle(ContainerView v) {
+  string containerTitle = v.container.title;
+  ViewPane? merged = v.merged;
+  if (merged != null) {
+    string paneTitle = merged.titleEl.textContent;
+    if (paneTitle.length == 0 || paneTitle == containerTitle) {
+      return containerTitle;
+    }
+    return containerTitle + ": " + paneTitle;
+  }
+  return containerTitle;
 }
