@@ -604,9 +604,9 @@ export class ContainerView {
     this.element.style.height = `${height}px`;
     if (this.paneView != null) {
       PaneView pv = this.paneView as JsValue as PaneView;
-      // Panel and secondary side bar views are laid out 5px shorter than their content
-      // area (measured on VS Code master: 258px content, 253px views).
-      int h = if (pv.horizontal || pv.decor != null) { height - 5 } else { height };
+      // ViewPaneContainer.layout: with floating panels every pane view leaves a bottom gap of
+      // FLOATING_PANEL_MARGIN + 1 = 5px (1px only for a panel at the top, which we don't place).
+      int h = height - 5;
       pv.layout(width, if (h < 0) { 0 } else { h });
     } else if (this.container.layoutBody != null) {
       func(int, int)->void f = this.container.layoutBody as JsValue as func(int, int)->void;
