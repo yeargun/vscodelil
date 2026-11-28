@@ -10,6 +10,7 @@ import { registerSearch } from "./search";
 import { registerGit } from "./git";
 import { registerTerminal } from "./pty";
 import { registerExtensionsHost } from "./extensions";
+import { registerQuickOpen } from "./quickOpen";
 
 export extern string __dirname;
 
@@ -276,6 +277,7 @@ app.whenReady().then((JsValue r) => {
   registerGit();
   registerTerminal();
   registerExtensionsHost();
+  registerQuickOpen();
   buildMenu((string command) => {
     Window? w = focusedWindow();
     if (w != null) {

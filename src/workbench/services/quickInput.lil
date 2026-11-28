@@ -1,6 +1,18 @@
 // Quick input service (vs/platform/quickinput): the quick pick and input box at the top of
 // the window. The quick input part installs the implementation; features call these.
 
+import { IMatch } from "vscode-base/src/common/filters";
+
+// A button at the end of a pick row (IQuickInputButton).
+export class QuickPickButton {
+  string iconClass;               // "codicon codicon-close"
+  string tooltip;
+  init(string iconClass, string tooltip) {
+    this.iconClass = iconClass;
+    this.tooltip = tooltip;
+  }
+}
+
 export class QuickPickItem {
   string label;
   string description = "";
@@ -12,10 +24,37 @@ export class QuickPickItem {
   bool picked = false;
   bool alwaysShow = false;
   JsValue data;
+  string id = "";                 // data-quick-input-id
+  string ariaLabel = "";          // defaults to label (+ description, separator)
+  string[] iconClasses = [];      // classes on the row's .monaco-icon-label (file icons)
+  IMatch[]? labelHighlights = null;       // set by providers that filter themselves
+  IMatch[]? descriptionHighlights = null;
+  QuickPickButton[] buttons = [];
   init(string label, JsValue data) {
     this.label = label;
     this.data = data;
   }
+}
+
+// What a button press asks the picker to do (TriggerAction).
+export int TRIGGER_NO_ACTION = 0;
+export int TRIGGER_CLOSE = 1;
+export int TRIGGER_REFRESH = 2;
+export int TRIGGER_REMOVE_ITEM = 3;
+
+// Modifiers held when an item was accepted (IKeyMods), read by accept handlers.
+export class KeyMods {
+  bool alt = false;
+  bool ctrlCmd = false;
+}
+export KeyMods acceptMods = new KeyMods();
+// True while an item is accepted in the background (RightArrow): the picker stays open.
+export bool acceptInBackground = false;
+
+export void setAcceptState(bool alt, bool ctrlCmd, bool background) {
+  acceptMods.alt = alt;
+  acceptMods.ctrlCmd = ctrlCmd;
+  acceptInBackground = background;
 }
 
 export class QuickPickOptions {
@@ -29,6 +68,7 @@ export class QuickPickOptions {
   int activeIndex = 0;
   (func(QuickPickItem)->void)? onActive = null;   // live preview (e.g. themes)
   (func()->void)? onCancel = null;
+  (func(QuickPickItem, int)->int)? onButton = null;  // item, button index -> TRIGGER_*
 }
 
 export class InputBoxOptions {
@@ -49,6 +89,10 @@ export class QuickAccessProvider {
   func(string)->QuickPickItem[] provide;
   func(QuickPickItem, string)->void accept;
   bool noFuzzy = false;           // provider filters itself
+  bool canAcceptInBackground = false;
+  (func(QuickPickItem, int)->int)? onButton = null;  // item, button index -> TRIGGER_*
+  (func()->void)? onShow = null;  // the provider became active
+  (func()->void)? onHide = null;
   init(string prefix, string placeholder, string helpLabel, func(string)->QuickPickItem[] provide, func(QuickPickItem, string)->void accept) {
     this.prefix = prefix;
     this.placeholder = placeholder;
@@ -68,6 +112,8 @@ export void registerQuickAccessProvider(QuickAccessProvider p) {
 (func(InputBoxOptions, func(string)->void)->void)? inputHandler = null;
 (func(string)->void)? quickAccessHandler = null;
 (func()->void)? hideHandler = null;
+(func()->void)? refreshHandler = null;
+(func(bool)->void)? busyHandler = null;
 
 export void installQuickInput(func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void pick, func(InputBoxOptions, func(string)->void)->void input, func(string)->void quickAccess, func()->void hide) {
   pickHandler = pick;
@@ -76,17 +122,23 @@ export void installQuickInput(func(QuickPickItem[], QuickPickOptions, func(Quick
   hideHandler = hide;
 }
 
+// Optional extras of the implementation: re-run the active provider, show the busy bar.
+export void installQuickInputExtras(func()->void refresh, func(bool)->void busy) {
+  refreshHandler = refresh;
+  busyHandler = busy;
+}
+
 // Shows a list; `onAccept` gets the chosen item(s). Escape calls options.onCancel.
 export void showQuickPick(QuickPickItem[] items, QuickPickOptions options, func(QuickPickItem[])->void onAccept) {
   if (pickHandler != null) {
-    func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void f = pickHandler as func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void;
+    func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void f = pickHandler as JsValue as func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void;
     f(items, options, onAccept);
   }
 }
 
 export void showInputBox(InputBoxOptions options, func(string)->void onAccept) {
   if (inputHandler != null) {
-    func(InputBoxOptions, func(string)->void)->void f = inputHandler as func(InputBoxOptions, func(string)->void)->void;
+    func(InputBoxOptions, func(string)->void)->void f = inputHandler as JsValue as func(InputBoxOptions, func(string)->void)->void;
     f(options, onAccept);
   }
 }
@@ -103,5 +155,20 @@ export void hideQuickInput() {
   if (hideHandler != null) {
     func()->void f = hideHandler as JsValue as func()->void;
     f();
+  }
+}
+
+// Asks the visible quick access provider for its items again (e.g. after slow results).
+export void refreshQuickAccess() {
+  if (refreshHandler != null) {
+    func()->void f = refreshHandler as JsValue as func()->void;
+    f();
+  }
+}
+
+export void setQuickInputBusy(bool busy) {
+  if (busyHandler != null) {
+    func(bool)->void f = busyHandler as JsValue as func(bool)->void;
+    f(busy);
   }
 }

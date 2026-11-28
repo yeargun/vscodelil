@@ -1,0 +1,713 @@
+// Quick access providers (vs/workbench/contrib/search/browser/anythingQuickAccess.ts,
+// vs/platform/quickinput/browser/commandsQuickAccess.ts, helpQuickAccess.ts,
+// vs/editor/contrib/quickAccess/browser/gotoLineQuickAccess.ts, gotoSymbolQuickAccess.ts,
+// vs/workbench/contrib/quickaccess/browser/viewQuickAccess.ts, tasksQuickAccess.ts) and the
+// commands that open them.
+
+import { IMatch, matchesBaseContiguousSubString, matchesWords, matchesFuzzy } from "vscode-base/src/common/filters";
+import { sortBy } from "vscode-base/src/common/strings";
+import { localStorage } from "vscode-base/src/browser/dom";
+import { Command, commands, commandList, registerCommand, registerKeybinding, executeCommand, keybindingFor, contextMatches, onDidExecuteCommand } from "../../../platform/commands";
+import { invoke } from "../../../base/host";
+import { workspace, onDidChangeWorkspace } from "../../services/workspace";
+import { iconClasses, FILE } from "../../services/fileIcons";
+import { openFile, OpenOptions, activeFile, activeCodeEditor, onDidActiveEditorChange } from "../../services/editorService";
+import { ViewContainer, ViewDescriptor, containersAt } from "../../views";
+import { openContainer } from "../../actions";
+import { QuickPickItem, QuickPickButton, QuickAccessProvider, quickAccessProviders, registerQuickAccessProvider, showQuickAccess, refreshQuickAccess, setQuickInputBusy, acceptMods, acceptInBackground, TRIGGER_NO_ACTION, TRIGGER_CLOSE, TRIGGER_REMOVE_ITEM } from "../../services/quickInput";
+import { ScorerItem, ScorerCache, ItemScore, PreparedQuery, prepareQuery, scoreItemFuzzy, compareItemsByFuzzyScore } from "./fuzzyScorer";
+
+extern JsValue globalThis;
+
+int MAX_FILE_RESULTS = 512;
+IMatch[] noMatches = [];
+int MAX_EDITOR_HISTORY = 200;
+int MAX_COMMAND_HISTORY = 50;
+string COMMAND_HISTORY_KEY = "workbench.commandPalette.history";
+
+// ---- files (anything) -----------------------------------------------------------------
+
+string[] workspaceFiles = [];
+string filesFolder = "";
+bool filesLoading = false;
+string[] editorHistory = [];      // absolute paths, most recent first
+ScorerCache scorerCache = new ScorerCache();
+
+string relativeTo(string folder, string path) {
+  if (folder.length > 0 && path.startsWith(folder + "/")) {
+    return path.slice(folder.length + 1);
+  }
+  return path;
+}
+
+string relativeDir(string rel) {
+  int i = rel.lastIndexOf("/");
+  return if (i > 0) { rel.slice(0, i) } else { "" };
+}
+
+string fileName(string rel) {
+  int i = rel.lastIndexOf("/");
+  return if (i >= 0) { rel.slice(i + 1) } else { rel };
+}
+
+async bool fetchFiles() {
+  string folder = workspace.folder;
+  if (folder.length == 0 || filesLoading) {
+    return false;
+  }
+  filesLoading = true;
+  setQuickInputBusy(true);
+  JsValue r = await invoke("quickOpen.files", object { folder: folder });
+  filesLoading = false;
+  setQuickInputBusy(false);
+  string[] files = [];
+  JsValue list = r.files;
+  int n = list.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    files.push(list[i] as string);
+  }
+  workspaceFiles = files;
+  filesFolder = folder;
+  scorerCache = new ScorerCache();
+  refreshQuickAccess();
+  return true;
+}
+
+void recordEditor() {
+  string path = activeFile();
+  if (path.length == 0) {
+    return;
+  }
+  int i = editorHistory.indexOf(path);
+  if (i == 0) {
+    return;
+  }
+  if (i > 0) {
+    editorHistory.splice(i, 1);
+  }
+  string[] next = [path];
+  for (string p of editorHistory) {
+    if (next.length < MAX_EDITOR_HISTORY) {
+      next.push(p);
+    }
+  }
+  editorHistory = next;
+}
+
+QuickPickItem filePick(string absPath, bool history) {
+  string rel = relativeTo(workspace.folder, absPath);
+  QuickPickItem it = new QuickPickItem(fileName(rel), absPath as JsValue);
+  it.description = relativeDir(rel);
+  it.ariaLabel = if (it.description.length > 0) { it.label + " " + it.description } else { it.label };
+  it.iconClasses = iconClasses(absPath, FILE);
+  it.buttons.push(new QuickPickButton("codicon codicon-split-horizontal", "Open to the Side"));
+  if (history) {
+    it.buttons.push(new QuickPickButton("codicon codicon-close", "Remove from Recently Opened"));
+  }
+  return it;
+}
+
+class FileMatch {
+  QuickPickItem item;
+  ScorerItem scorer;
+  ItemScore score;
+  init(QuickPickItem item, ScorerItem scorer, ItemScore score) {
+    this.item = item;
+    this.scorer = scorer;
+    this.score = score;
+  }
+}
+
+class LineRange {
+  string filter;
+  int line = 0;
+  int column = 0;
+  init(string filter) {
+    this.filter = filter;
+  }
+}
+
+// extractRangeFromFilter: "foo:12", "foo:12:3", "foo#12", "foo(12,3)".
+LineRange extractRange(string filter) {
+  LineRange r = new LineRange(filter);
+  Regex re = new Regex("[#:\\(](\\d*)(?:[,:](\\d*))?\\)?\\s*$");
+  JsValue m = re.exec(filter) as JsValue;
+  if (m.truthy()) {
+    string l = m[1] as string;
+    if (l.length > 0) {
+      r.line = globalThis.parseInt(l) as JsValue as int;
+      JsValue c = m[2];
+      if (c.truthy()) {
+        r.column = globalThis.parseInt(c as string) as JsValue as int;
+      }
+      r.filter = filter.slice(0, m.index as JsValue as int).trim();
+    }
+  }
+  return r;
+}
+
+FileMatch[] scorePicks(QuickPickItem[] picks, PreparedQuery query, bool allowNonContiguous) {
+  FileMatch[] out = [];
+  for (QuickPickItem it of picks) {
+    ScorerItem si = new ScorerItem(it.label, it.description, it.data as JsValue as string);
+    ItemScore s = scoreItemFuzzy(si, query, allowNonContiguous, scorerCache);
+    if (s.score > 0) {
+      it.labelHighlights = s.labelMatch;
+      it.descriptionHighlights = s.descriptionMatch;
+      out.push(new FileMatch(it, si, s));
+    }
+  }
+  return sortBy(out, (FileMatch a, FileMatch b) => compareItemsByFuzzyScore(a.scorer, b.scorer, query, allowNonContiguous, scorerCache));
+}
+
+QuickPickItem[] provideFiles(string rawFilter) {
+  QuickPickItem[] out = [];
+  string filter = extractRange(rawFilter).filter;
+  if (filter.length == 0) {
+    for (int i = 0; i < editorHistory.length; i++) {
+      QuickPickItem it = filePick(editorHistory[i], true);
+      if (i == 0) {
+        it.separator = "recently opened";
+      }
+      out.push(it);
+    }
+    return out;
+  }
+  PreparedQuery query = prepareQuery(filter);
+  QuickPickItem[] history = [];
+  for (string p of editorHistory) {
+    history.push(filePick(p, true));
+  }
+  FileMatch[] historyMatches = scorePicks(history, query, false);
+  for (int i = 0; i < historyMatches.length; i++) {
+    QuickPickItem it = historyMatches[i].item;
+    if (i == 0) {
+      it.separator = "recently opened";
+    }
+    out.push(it);
+  }
+  string folder = workspace.folder;
+  QuickPickItem[] files = [];
+  for (string rel of workspaceFiles) {
+    string abs = folder + "/" + rel;
+    if (editorHistory.indexOf(abs) < 0) {
+      files.push(filePick(abs, false));
+    }
+  }
+  FileMatch[] fileMatches = scorePicks(files, query, true);
+  int n = if (fileMatches.length > MAX_FILE_RESULTS) { MAX_FILE_RESULTS } else { fileMatches.length };
+  for (int i = 0; i < n; i++) {
+    QuickPickItem it = fileMatches[i].item;
+    if (i == 0) {
+      it.separator = "file results";
+    }
+    out.push(it);
+  }
+  if (out.length == 0 && !filesLoading) {
+    out.push(new QuickPickItem("No matching results", null as JsValue));
+  }
+  return out;
+}
+
+void acceptFile(QuickPickItem it, string rawFilter) {
+  JsValue data = it.data;
+  if (!(data is string)) {
+    return;
+  }
+  string path = data as JsValue as string;
+  LineRange r = extractRange(rawFilter);
+  OpenOptions o = new OpenOptions();
+  o.sideBySide = acceptMods.alt;
+  if (acceptMods.ctrlCmd || acceptInBackground) {
+    o.preview = false;
+    o.pinned = true;
+  }
+  o.preserveFocus = acceptInBackground;
+  o.line = r.line;
+  o.column = r.column;
+  openFile(path, o);
+}
+
+int fileButton(QuickPickItem it, int button) {
+  JsValue data = it.data;
+  if (!(data is string)) {
+    return TRIGGER_NO_ACTION;
+  }
+  string path = data as JsValue as string;
+  if (button == 0) {
+    OpenOptions o = new OpenOptions();
+    o.sideBySide = true;
+    openFile(path, o);
+    return TRIGGER_CLOSE;
+  }
+  int i = editorHistory.indexOf(path);
+  if (i >= 0) {
+    editorHistory.splice(i, 1);
+  }
+  return TRIGGER_REMOVE_ITEM;
+}
+
+// ---- commands -------------------------------------------------------------------------
+
+// The palette's LRU history (commandsQuickAccess CommandsHistory): ids and use counters, parallel.
+string[] historyIds = [];
+int[] historyCounters = [];
+int commandCounter = 1;
+bool commandHistoryLoaded = false;
+
+void loadCommandHistory() {
+  if (commandHistoryLoaded) {
+    return;
+  }
+  commandHistoryLoaded = true;
+  string? raw = localStorage.getItem(COMMAND_HISTORY_KEY);
+  if (raw == null) {
+    return;
+  }
+  string text = raw as JsValue as string;
+  JsValue parsed = globalThis.JSON.parse(text);
+  JsValue entries = parsed.entries;
+  if (!entries.truthy()) {
+    return;
+  }
+  int n = entries.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue e = entries[i];
+    int v = e.value as JsValue as int;
+    historyIds.push(e.key as string);
+    historyCounters.push(v);
+    if (v >= commandCounter) {
+      commandCounter = v + 1;
+    }
+  }
+}
+
+void saveCommandHistory() {
+  JsValue arr = globalThis.Array.of();
+  for (int i = 0; i < historyIds.length; i++) {
+    arr.push(object { key: historyIds[i], value: historyCounters[i] });
+  }
+  localStorage.setItem(COMMAND_HISTORY_KEY, globalThis.JSON.stringify(object { usesLRU: true, entries: arr }) as string);
+}
+
+void removeCommandHistory(string id) {
+  int i = historyIds.indexOf(id);
+  if (i >= 0) {
+    historyIds.splice(i, 1);
+    historyCounters.splice(i, 1);
+  }
+}
+
+void pushCommandHistory(string id) {
+  loadCommandHistory();
+  removeCommandHistory(id);
+  historyIds.push(id);
+  historyCounters.push(commandCounter);
+  commandCounter = commandCounter + 1;
+  // Entries are in use order: the oldest is first.
+  while (historyIds.length > MAX_COMMAND_HISTORY) {
+    historyIds.splice(0, 1);
+    historyCounters.splice(0, 1);
+  }
+  saveCommandHistory();
+}
+
+int historyValue(string id) {
+  int i = historyIds.indexOf(id);
+  return if (i >= 0) { historyCounters[i] } else { 0 };
+}
+
+class CommandPick {
+  Command command;
+  string label;
+  int counter;
+  bool developer;
+  IMatch[]? highlights = null;
+  init(Command command) {
+    this.command = command;
+    this.label = command.label();
+    this.counter = historyValue(command.id);
+    this.developer = command.category == "Developer";
+  }
+}
+
+IMatch[]? wordFilter(string word, string target) {
+  IMatch[]? a = matchesBaseContiguousSubString(word, target);
+  if (a != null) {
+    return a;
+  }
+  return matchesWords(word, target, false);
+}
+
+int compareCommandPicks(CommandPick a, CommandPick b) {
+  int ha = a.counter;
+  int hb = b.counter;
+  if (ha > 0 && hb > 0) {
+    return hb - ha;
+  }
+  if (ha > 0) {
+    return -1;
+  }
+  if (hb > 0) {
+    return 1;
+  }
+  bool da = a.developer;
+  bool db = b.developer;
+  if (da && !db) {
+    return 1;
+  }
+  if (!da && db) {
+    return -1;
+  }
+  JsValue la = a.label as JsValue;
+  return la.localeCompare(b.label) as JsValue as int;
+}
+
+QuickPickItem[] provideCommands(string filter) {
+  loadCommandHistory();
+  CommandPick[] picks = [];
+  string lowerFilter = filter.toLowerCase();
+  for (Command c of commandList) {
+    if (!c.palette) {
+      continue;
+    }
+    if (c.precondition.length > 0 && !contextMatches(c.precondition)) {
+      continue;
+    }
+    CommandPick p = new CommandPick(c);
+    if (filter.length > 0) {
+      IMatch[]? h = wordFilter(filter, p.label);
+      if (h == null && c.id.toLowerCase() != lowerFilter) {
+        continue;
+      }
+      p.highlights = h;
+    }
+    picks.push(p);
+  }
+  picks = sortBy(picks, (CommandPick a, CommandPick b) => compareCommandPicks(a, b));
+
+  Map<string, int> labelCount = new Map();
+  for (CommandPick p of picks) {
+    int n = if (labelCount.has(p.label)) { labelCount.get(p.label) as JsValue as int } else { 0 };
+    labelCount.set(p.label, n + 1);
+  }
+
+  QuickPickItem[] out = [];
+  bool addOtherSeparator = false;
+  for (int i = 0; i < picks.length; i++) {
+    CommandPick p = picks[i];
+    Command c = p.command;
+    bool recent = p.counter > 0;
+    QuickPickItem it = new QuickPickItem(p.label, c.id as JsValue);
+    it.id = c.id;
+    it.keybinding = keybindingFor(c.id);
+    IMatch[]? h = p.highlights;
+    it.labelHighlights = if (h != null) { h } else { noMatches };
+    if ((labelCount.get(p.label) as JsValue as int) > 1) {
+      it.description = c.id;
+    }
+    it.ariaLabel = p.label;
+    if (it.keybinding.length > 0) {
+      it.ariaLabel = p.label + ", " + keybindingAria(it.keybinding);
+    }
+    if (i == 0 && recent) {
+      it.separator = "recently used";
+      addOtherSeparator = true;
+    }
+    if (addOtherSeparator && !recent) {
+      it.separator = "other commands";
+      addOtherSeparator = false;
+    }
+    it.buttons.push(new QuickPickButton("codicon codicon-gear", "Configure Keybinding"));
+    if (recent) {
+      it.buttons.push(new QuickPickButton("codicon codicon-close", "Remove from Recently Used"));
+    }
+    out.push(it);
+  }
+  if (out.length == 0) {
+    out.push(new QuickPickItem("No matching commands", null as JsValue));
+  }
+  return out;
+}
+
+// The quick input list renders the same label; here only for the row's aria label.
+string keybindingAria(string key) {
+  string[] chords = [];
+  for (string chord of key.split(" ")) {
+    string[] parts = [];
+    for (string p of chord.split("+")) {
+      if (p == "ctrl") {
+        parts.push("Ctrl");
+      } else if (p == "shift") {
+        parts.push("Shift");
+      } else if (p == "alt") {
+        parts.push("Option");
+      } else if (p == "cmd") {
+        parts.push("Command");
+      } else if (p == "up") {
+        parts.push("UpArrow");
+      } else if (p == "down") {
+        parts.push("DownArrow");
+      } else if (p == "left") {
+        parts.push("LeftArrow");
+      } else if (p == "right") {
+        parts.push("RightArrow");
+      } else if (p.length == 1) {
+        parts.push(p.toUpperCase());
+      } else {
+        parts.push(p.charAt(0).toUpperCase() + p.slice(1));
+      }
+    }
+    chords.push(parts.join("+"));
+  }
+  return chords.join(" ");
+}
+
+void acceptCommand(QuickPickItem it, string filter) {
+  JsValue data = it.data;
+  if (!(data is string)) {
+    return;
+  }
+  string id = data as JsValue as string;
+  pushCommandHistory(id);
+  executeCommand(id, null as JsValue);
+}
+
+int commandButton(QuickPickItem it, int button) {
+  JsValue data = it.data;
+  if (!(data is string)) {
+    return TRIGGER_NO_ACTION;
+  }
+  string id = data as JsValue as string;
+  if (button == 0) {
+    executeCommand("workbench.action.openGlobalKeybindings", id as JsValue);
+    return TRIGGER_CLOSE;
+  }
+  loadCommandHistory();
+  removeCommandHistory(id);
+  saveCommandHistory();
+  return TRIGGER_REMOVE_ITEM;
+}
+
+// ---- go to line -----------------------------------------------------------------------
+
+class LinePos {
+  int line = 0;
+  int column = 0;
+}
+
+LinePos parseLinePos(string filter) {
+  LinePos p = new LinePos();
+  string[] parts = filter.split("#").join(":").split(",").join(":").split(":");
+  if (parts.length > 0 && parts[0].trim().length > 0) {
+    p.line = globalThis.parseInt(parts[0]) as JsValue as int;
+  }
+  if (parts.length > 1 && parts[1].trim().length > 0) {
+    p.column = globalThis.parseInt(parts[1]) as JsValue as int;
+  }
+  return p;
+}
+
+bool isValidNumber(int n) {
+  return (globalThis.Number.isFinite(n) as JsValue as bool) && n > 0;
+}
+
+QuickPickItem[] provideGotoLine(string filter) {
+  CodeEditorRef? ref = currentEditor();
+  if (ref == null) {
+    return [new QuickPickItem("Open a text editor first to go to a line.", null as JsValue)];
+  }
+  JsValue ed = ref.editor;
+  int lineCount = ed.getModel().getLineCount() as JsValue as int;
+  LinePos p = parseLinePos(filter);
+  if (!isValidNumber(p.line)) {
+    JsValue pos = ed.getPosition();
+    int line = pos.lineNumber as JsValue as int;
+    int col = pos.column as JsValue as int;
+    return [new QuickPickItem(`Current Line: ${line}, Character: ${col}. Type a line number between 1 and ${lineCount} to navigate to.`, null as JsValue)];
+  }
+  int line = p.line;
+  if (line > lineCount) {
+    line = lineCount;
+  }
+  ed.revealLineInCenter(line);
+  string label = if (isValidNumber(p.column)) { `Go to line ${line} and character ${p.column}.` } else { `Go to line ${line}.` };
+  QuickPickItem it = new QuickPickItem(label, object { line: line, column: if (isValidNumber(p.column)) { p.column } else { 1 } });
+  return [it];
+}
+
+class CodeEditorRef {
+  JsValue editor;
+  init(JsValue editor) {
+    this.editor = editor;
+  }
+}
+
+CodeEditorRef? currentEditor() {
+  JsValue ed = activeCodeEditor() as JsValue;
+  if (!ed.truthy()) {
+    return null;
+  }
+  return new CodeEditorRef(ed);
+}
+
+void acceptGotoLine(QuickPickItem it, string filter) {
+  JsValue data = it.data;
+  if (!data.truthy()) {
+    return;
+  }
+  CodeEditorRef? ref = currentEditor();
+  if (ref == null) {
+    return;
+  }
+  JsValue ed = ref.editor;
+  ed.setPosition(object { lineNumber: data.line, column: data.column });
+  ed.revealLineInCenter(data.line);
+  ed.focus();
+}
+
+// ---- go to symbol ---------------------------------------------------------------------
+
+QuickPickItem[] provideSymbols(string filter) {
+  CodeEditorRef? ref = currentEditor();
+  if (ref == null) {
+    return [new QuickPickItem("To go to a symbol, first open a text editor with symbol information.", null as JsValue)];
+  }
+  return [new QuickPickItem("The active text editor does not provide symbol information.", null as JsValue)];
+}
+
+void acceptNothing(QuickPickItem it, string filter) {
+}
+
+// ---- help -----------------------------------------------------------------------------
+
+QuickPickItem[] provideHelp(string filter) {
+  QuickPickItem[] out = [];
+  for (QuickAccessProvider p of quickAccessProviders) {
+    if (p.helpLabel.length == 0) {
+      continue;
+    }
+    string label = if (p.prefix.length > 0) { p.prefix } else { "…" };
+    QuickPickItem it = new QuickPickItem(label, p.prefix as JsValue);
+    it.description = p.helpLabel;
+    it.ariaLabel = p.helpLabel + ", " + label;
+    if (filter.length > 0 && !label.startsWith(filter)) {
+      continue;
+    }
+    out.push(it);
+  }
+  return out;
+}
+
+void acceptHelp(QuickPickItem it, string filter) {
+  string prefix = it.data as JsValue as string;
+  showQuickAccess(prefix);
+}
+
+// ---- views ----------------------------------------------------------------------------
+
+QuickPickItem[] provideViews(string filter) {
+  QuickPickItem[] out = [];
+  for (string location of ["sidebar", "panel", "auxiliarybar"]) {
+    for (ViewContainer c of containersAt(location)) {
+      bool first = true;
+      ViewDescriptor[] views = c.views;
+      if (views.length == 0) {
+        QuickPickItem it = new QuickPickItem(c.title, c.id as JsValue);
+        views = [];
+        IMatch[]? h = matchesFuzzy(filter, c.title, true);
+        if (filter.length == 0 || h != null) {
+          it.labelHighlights = h;
+          it.separator = c.title;
+          it.ariaLabel = c.title + ", view picker";
+          out.push(it);
+        }
+        continue;
+      }
+      for (ViewDescriptor v of views) {
+        IMatch[]? h = if (filter.length > 0) { matchesFuzzy(filter, v.name, true) } else { null };
+        if (filter.length > 0 && h == null) {
+          continue;
+        }
+        QuickPickItem it = new QuickPickItem(v.name, c.id as JsValue);
+        it.labelHighlights = h;
+        it.ariaLabel = v.name + ", view picker";
+        if (first) {
+          it.separator = c.title;
+          first = false;
+        }
+        out.push(it);
+      }
+    }
+  }
+  if (out.length == 0) {
+    out.push(new QuickPickItem("No matching views", null as JsValue));
+  }
+  return out;
+}
+
+void acceptView(QuickPickItem it, string filter) {
+  JsValue data = it.data;
+  if (data is string) {
+    openContainer(data as JsValue as string);
+  }
+}
+
+// ---- tasks ----------------------------------------------------------------------------
+
+QuickPickItem[] provideTasks(string filter) {
+  return [new QuickPickItem("No task to run found. Configure Tasks...", null as JsValue)];
+}
+
+void acceptTask(QuickPickItem it, string filter) {
+}
+
+// ---- registration ---------------------------------------------------------------------
+
+QuickAccessProvider provider(string prefix, string placeholder, string help, func(string)->QuickPickItem[] provide, func(QuickPickItem, string)->void accept) {
+  QuickAccessProvider p = new QuickAccessProvider(prefix, placeholder, help, provide, accept);
+  p.noFuzzy = true;
+  registerQuickAccessProvider(p);
+  return p;
+}
+
+export bool registerQuickAccessProviders() {
+  QuickAccessProvider files = provider("", "Search files by name (append : to go to line or @ to go to symbol)", "Go to File", provideFiles, acceptFile);
+  files.canAcceptInBackground = true;
+  files.onButton = fileButton;
+  files.onShow = () => {
+    fetchFiles();
+  };
+  QuickAccessProvider cmds = provider(">", "Type the name of a command to run.", "Show and Run Commands", provideCommands, acceptCommand);
+  cmds.onButton = commandButton;
+  provider(":", "Type the line number and optional column to go to (e.g. :42:5 for line 42 and column 5).", "Go to Line/Column", provideGotoLine, acceptGotoLine);
+  provider("@", "Type the name of a symbol to go to.", "Go to Symbol in Editor", provideSymbols, acceptNothing);
+  provider("?", "", "", provideHelp, acceptHelp);
+  provider("view ", "Type the name of a view, output channel or terminal to open.", "Open View", provideViews, acceptView);
+  provider("task ", "Select the task to run", "Run Task", provideTasks, acceptTask);
+
+  onDidActiveEditorChange.on(() => { recordEditor(); });
+  onDidChangeWorkspace.on(() => {
+    workspaceFiles = [];
+    editorHistory = [];
+  });
+
+  registerCommand("workbench.action.quickOpen", "Go to File...", "", (JsValue a) => {
+    string value = if (a is string) { a as JsValue as string } else { "" };
+    showQuickAccess(value);
+  });
+  registerCommand("workbench.action.showCommands", "Show All Commands", "", (JsValue a) => { showQuickAccess(">"); });
+  registerCommand("workbench.action.gotoLine", "Go to Line/Column...", "", (JsValue a) => { showQuickAccess(":"); });
+  registerCommand("workbench.action.gotoSymbol", "Go to Symbol in Editor...", "", (JsValue a) => { showQuickAccess("@"); });
+  registerCommand("workbench.action.quickOpenView", "Open View", "View", (JsValue a) => { showQuickAccess("view "); });
+  registerCommand("workbench.action.tasks.runTask", "Run Task", "Tasks", (JsValue a) => { showQuickAccess("task "); });
+  registerCommand("workbench.action.quickOpenHelp", "Quick Open Help", "Help", (JsValue a) => { showQuickAccess("?"); });
+  registerKeybinding("cmd+p", "workbench.action.quickOpen", "");
+  registerKeybinding("cmd+e", "workbench.action.quickOpen", "");
+  registerKeybinding("shift+cmd+p", "workbench.action.showCommands", "");
+  registerKeybinding("f1", "workbench.action.showCommands", "");
+  registerKeybinding("ctrl+g", "workbench.action.gotoLine", "");
+  registerKeybinding("shift+cmd+o", "workbench.action.gotoSymbol", "");
+  registerKeybinding("ctrl+q", "workbench.action.quickOpenView", "");
+  return true;
+}

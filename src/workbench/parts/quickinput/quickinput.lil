@@ -1,5 +1,1477 @@
-// Quick input: quick open, command palette, pickers (vs/platform/quickinput).
-// Placeholder until its owner implements it.
+// Quick input (vs/platform/quickinput/browser/quickInputController.ts, quickInput.ts,
+// quickInputList.ts): the widget at the top of the window that hosts quick picks, input boxes
+// and quick access (Quick Open, the command palette and the other prefixes). The DOM, inline
+// styles and per-list style rules are upstream's; the list is a virtualized monaco-list with a
+// mac scrollbar, like the ListView the quick input tree uses.
+
+import { el, div, span, append, clearNode, show, toggleClass, asKey, asMouse, asWheel, asInput, eventTarget, setTimeout, clearTimeout, document, window, onWindowResize, Event, KeyboardEvent, MouseEvent, WheelEvent, HTMLElement, HTMLInputElement } from "vscode-base/src/browser/dom";
+import { IMatch, matchesFuzzy } from "vscode-base/src/common/filters";
+import { compareAnything } from "vscode-base/src/common/comparers";
+import { sortBy } from "vscode-base/src/common/strings";
+import { registerHiddenCommand, registerKeybinding, registerKeybindingWithArg, setContextBool, setContext } from "../../../platform/commands";
+import { workbench } from "../../layout";
+import { QuickPickItem, QuickPickOptions, InputBoxOptions, QuickAccessProvider, quickAccessProviders, installQuickInput, installQuickInputExtras, setAcceptState, TRIGGER_NO_ACTION, TRIGGER_CLOSE, TRIGGER_REFRESH, TRIGGER_REMOVE_ITEM } from "../../services/quickInput";
+import { registerQuickAccessProviders } from "./quickAccess";
+
+extern JsValue globalThis;
+
+int ROW_HEIGHT = 22;
+int MAX_WIDTH = 600;
+string LIST_ID = "list_id_3001";
+
+enum Mode { Hidden, Pick, Input, Access }
+
+// A visible row: the item, the separator label attached above it and its highlights.
+class Entry {
+  QuickPickItem item;
+  string separator = "";
+  IMatch[] labelHighlights = [];
+  IMatch[] descriptionHighlights = [];
+  init(QuickPickItem item) {
+    this.item = item;
+  }
+}
+
+// ---- widget DOM -----------------------------------------------------------------------
+
+HTMLElement widget = el("div", "quick-input-widget show-file-icons");
+HTMLElement titlebar = el("div", "quick-input-titlebar");
+HTMLElement titleEl = el("div", "quick-input-title");
+HTMLElement header = el("div", "quick-input-header");
+HTMLElement checkAll = el("div", "monaco-custom-toggle monaco-checkbox");
+HTMLElement inputBoxEl = el("div", "monaco-inputbox idle synthetic-focus");
+HTMLInputElement input = asInput(el("input", "input"));
+HTMLElement visibleCount = el("div", "quick-input-visible-count");
+HTMLElement visibleCountBadge = el("div", "monaco-count-badge");
+HTMLElement countEl = el("div", "quick-input-count");
+HTMLElement countBadge = el("div", "monaco-count-badge");
+HTMLElement messageEl = el("div", "quick-input-message");
+HTMLElement okAction = el("div", "quick-input-action");
+HTMLElement customAction = el("div", "quick-input-action");
+HTMLElement progressEl = el("div", "monaco-progress-container quick-input-progress done");
+HTMLElement progressBit = el("div", "progress-bit");
+HTMLElement listContainer = el("div", "quick-input-list");
+HTMLElement listEl = el("div", "monaco-list " + LIST_ID + " mouse-support selection-none");
+HTMLElement scrollable = el("div", "monaco-scrollable-element  mac");
+HTMLElement rowsEl = el("div", "monaco-list-rows");
+HTMLElement hScrollbar = el("div", "invisible scrollbar horizontal");
+HTMLElement vScrollbar = el("div", "invisible scrollbar vertical");
+HTMLElement vSlider = el("div", "slider");
+HTMLElement leftShadow = el("div", "shadow");
+HTMLElement topShadow = el("div", "shadow");
+HTMLElement topLeftShadow = el("div", "shadow");
+HTMLElement treeEl = el("div", "quick-input-tree");
+
+// ---- state ----------------------------------------------------------------------------
+
+Mode mode = Mode.Hidden;
+bool built = false;
+QuickPickItem[] items = [];
+Entry[] entries = [];
+int focused = -1;
+float scrollTop = 0.0;
+int viewportHeight = 0;
+int maxListHeight = 358;
+QuickPickOptions pickOptions = new QuickPickOptions();
+(func(QuickPickItem[])->void)? pickAccept = null;
+InputBoxOptions boxOptions = new InputBoxOptions();
+(func(string)->void)? boxAccept = null;
+QuickAccessProvider? provider = null;
+HTMLElement? previousFocus = null;
+int hideTimer = -1;
+int scrollbarTimer = -1;
+int busyTimer = -1;
+bool scrollbarHover = false;
+bool sliderDragging = false;
+
+// ---- helpers --------------------------------------------------------------------------
+
+HTMLElement textNode(string s) {
+  return document.createTextNode(s) as JsValue as HTMLElement;
+}
+
+HTMLElement mk(HTMLElement parent, string tag, string cls) {
+  return append(parent, el(tag, cls));
+}
+
+HTMLElement toolbar(HTMLElement parent, string cls) {
+  HTMLElement tb = mk(parent, "div", "monaco-toolbar " + cls);
+  HTMLElement bar = mk(tb, "div", "monaco-action-bar");
+  HTMLElement ul = mk(bar, "ul", "actions-container");
+  ul.setAttribute("role", "toolbar");
+  return tb;
+}
+
+string BADGE_STYLE = "background-color: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border: 1px solid var(--vscode-contrastBorder);";
+string BUTTON_STYLE = "color: var(--vscode-button-foreground); background-color: var(--vscode-button-background); border: 1px solid var(--vscode-button-border);";
+
+string WIDGET_STYLES = ".quick-input-list .quick-input-list-entry { border-top-color:  var(--vscode-pickerGroup-border); }\n.quick-input-list .quick-input-list-separator { color:  var(--vscode-pickerGroup-foreground); }\n.quick-input-list .quick-input-list-separator-as-item { color: var(--vscode-descriptionForeground); }\n.quick-input-list .monaco-keybinding > .monaco-keybinding-key {\nbackground-color: var(--vscode-keybindingLabel-background);\nborder-color: var(--vscode-keybindingLabel-border);\nborder-bottom-color: var(--vscode-keybindingLabel-bottomBorder);\nbox-shadow: inset 0 -1px 0 var(--vscode-widget-shadow);\ncolor: var(--vscode-keybindingLabel-foreground);\n}";
+
+string listStyles() {
+  string l = ".monaco-list." + LIST_ID;
+  string[] r = [];
+  r.push(l + " .monaco-list-rows { background: var(--vscode-quickInput-background); }");
+  r.push(l + ":focus .monaco-list-row.focused { background-color: var(--vscode-quickInputList-focusBackground); }");
+  r.push(l + ":focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-quickInputList-focusBackground); }");
+  r.push(l + ":focus .monaco-list-row.focused { color: var(--vscode-quickInputList-focusForeground); }");
+  r.push(l + ":focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); }");
+  r.push(l + ":focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-list-activeSelectionBackground); }");
+  r.push(l + ":focus .monaco-list-row.selected { color: var(--vscode-list-activeSelectionForeground); }");
+  r.push(l + ":focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }");
+  r.push(l + ":focus .monaco-list-row.selected.focused { background-color: var(--vscode-list-activeSelectionBackground); }");
+  r.push(l + ":focus .monaco-list-row.selected.focused { color: var(--vscode-list-activeSelectionForeground); }");
+  r.push(l + " .monaco-list-row.focused { color:  var(--vscode-quickInputList-focusForeground); }");
+  r.push(l + " .monaco-list-row.focused:is(:hover, .hovered) { color:  var(--vscode-quickInputList-focusForeground); }");
+  r.push(l + " .monaco-list-row.focused .codicon { color:  var(--vscode-quickInputList-focusIconForeground); }");
+  r.push(l + " .monaco-list-row.focused { background-color:  var(--vscode-quickInputList-focusBackground); }");
+  r.push(l + " .monaco-list-row.focused:is(:hover, .hovered) { background-color:  var(--vscode-quickInputList-focusBackground); }");
+  r.push(l + " .monaco-list-row.selected { background-color:  var(--vscode-quickInputList-focusBackground); }");
+  r.push(l + " .monaco-list-row.selected:is(:hover, .hovered) { background-color:  var(--vscode-quickInputList-focusBackground); }");
+  r.push(l + " .monaco-list-row.selected { color: var(--vscode-quickInputList-focusForeground); }");
+  r.push(l + ":not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); }");
+  r.push(l + ":not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { color:  var(--vscode-list-hoverForeground); }");
+  r.push(l + ":focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-contrastActiveBorder))); outline-offset: -1px;}");
+  r.push(l + ":focus .monaco-list-row.focused { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }");
+  r.push(l + " .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-contrastActiveBorder)); outline-offset: -1px; }");
+  r.push(l + " .monaco-list-row.selected { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }");
+  r.push(l + " .monaco-list-row.focused { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }");
+  r.push(l + " .monaco-list-row:is(:hover, .hovered) { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }");
+  r.push(l + " .monaco-scrollable-element .monaco-tree-sticky-container { background-color: var(--vscode-quickInput-background); }");
+  return r.join("\n");
+}
+
+void buildWidget() {
+  widget.setAttribute("tabindex", "-1");
+  widget.setAttribute("style", "background-color: var(--vscode-quickInput-background); color: var(--vscode-quickInput-foreground); border: 1px solid var(--vscode-widget-border); display: none;");
+
+  HTMLElement styleEl = mk(widget, "style", "");
+  styleEl.setAttribute("type", "text/css");
+  styleEl.setAttribute("media", "screen");
+  styleEl.textContent = WIDGET_STYLES;
+
+  append(widget, titlebar);
+  titlebar.setAttribute("style", "background-color: var(--vscode-quickInputTitle-background); display: none;");
+  toolbar(titlebar, "quick-input-left-action-bar");
+  append(titlebar, titleEl);
+  titleEl.style.display = "none";
+  titleEl.innerHTML = "&nbsp;";
+  toolbar(titlebar, "quick-input-right-action-bar");
+
+  append(widget, header);
+  append(header, checkAll);
+  checkAll.setAttribute("tabindex", "0");
+  checkAll.setAttribute("role", "checkbox");
+  checkAll.setAttribute("aria-checked", "false");
+  checkAll.setAttribute("aria-label", "Toggle all checkboxes");
+  checkAll.setAttribute("style", "color: var(--vscode-checkbox-foreground); background-color: var(--vscode-checkbox-background); border-color: var(--vscode-checkbox-border); font-size: 13px; height: 15px; width: 15px; display: none;");
+  HTMLElement headerDesc = mk(header, "div", "quick-input-description");
+  headerDesc.style.display = "none";
+  HTMLElement andMessage = mk(header, "div", "quick-input-and-message");
+  HTMLElement filter = mk(andMessage, "div", "quick-input-filter");
+  HTMLElement box = mk(filter, "div", "quick-input-box");
+  HTMLElement findInput = mk(box, "div", "monaco-findInput");
+  append(findInput, inputBoxEl);
+  inputBoxEl.setAttribute("style", "background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent);");
+  HTMLElement wrapper = mk(inputBoxEl, "div", "ibwrapper");
+  append(wrapper, input);
+  input.setAttribute("autocorrect", "off");
+  input.setAttribute("autocapitalize", "off");
+  input.setAttribute("spellcheck", "false");
+  input.setAttribute("type", "text");
+  input.setAttribute("wrap", "off");
+  input.setAttribute("aria-describedby", "quickInput_message");
+  input.setAttribute("aria-controls", "quickInput_list");
+  input.setAttribute("style", "background-color: inherit; color: var(--vscode-input-foreground); width: calc(100% + 0px);");
+  input.setAttribute("aria-haspopup", "listbox");
+  input.setAttribute("aria-autocomplete", "list");
+  HTMLElement controls = mk(findInput, "div", "controls");
+  controls.style.display = "none";
+
+  append(andMessage, visibleCount);
+  visibleCount.setAttribute("aria-live", "polite");
+  visibleCount.setAttribute("aria-atomic", "true");
+  append(visibleCount, visibleCountBadge);
+  visibleCountBadge.setAttribute("style", BADGE_STYLE);
+  append(andMessage, countEl);
+  countEl.setAttribute("aria-live", "polite");
+  countEl.setAttribute("style", "right: 4px; display: none;");
+  append(countEl, countBadge);
+  countBadge.setAttribute("style", BADGE_STYLE);
+  countBadge.textContent = "0 Selected";
+  append(andMessage, messageEl);
+  messageEl.id = "quickInput_message";
+  messageEl.style.display = "none";
+
+  toolbar(header, "quick-input-inline-action-bar");
+  append(header, okAction);
+  okAction.style.display = "none";
+  HTMLElement ok = mk(okAction, "a", "monaco-button monaco-text-button");
+  ok.setAttribute("tabindex", "0");
+  ok.setAttribute("role", "button");
+  ok.setAttribute("aria-disabled", "false");
+  ok.setAttribute("style", BUTTON_STYLE);
+  ok.textContent = "OK";
+  ok.addEventListener("click", (Event e) => { acceptCurrent(false, false, false); });
+  append(header, customAction);
+  customAction.style.display = "none";
+  HTMLElement custom = mk(customAction, "a", "monaco-button monaco-text-button");
+  custom.setAttribute("tabindex", "0");
+  custom.setAttribute("role", "button");
+  custom.setAttribute("aria-disabled", "false");
+  custom.setAttribute("title", "");
+  custom.setAttribute("style", BUTTON_STYLE);
+
+  append(widget, progressEl);
+  progressEl.setAttribute("role", "progressbar");
+  progressEl.setAttribute("aria-valuemin", "0");
+  progressEl.setAttribute("aria-label", "Progress");
+  progressEl.setAttribute("aria-hidden", "true");
+  append(progressEl, progressBit);
+  progressBit.setAttribute("style", "background-color: var(--vscode-progressBar-background); width: inherit; opacity: 1;");
+
+  HTMLElement html = mk(widget, "div", "quick-input-html-widget");
+  html.setAttribute("tabindex", "-1");
+  HTMLElement desc = mk(widget, "div", "quick-input-description");
+  desc.style.display = "none";
+
+  append(widget, listContainer);
+  append(listContainer, listEl);
+  listEl.setAttribute("tabindex", "0");
+  listEl.setAttribute("role", "listbox");
+  listEl.id = "quickInput_list";
+  append(listEl, scrollable);
+  scrollable.setAttribute("role", "presentation");
+  scrollable.setAttribute("style", "position: relative; overflow: hidden;");
+  append(scrollable, rowsEl);
+  rowsEl.setAttribute("style", "transform: translate3d(0px, 0px, 0px); overflow: hidden; contain: strict; height: 0px; left: 0px; top: 0px;");
+  append(scrollable, hScrollbar);
+  hScrollbar.setAttribute("role", "presentation");
+  hScrollbar.setAttribute("aria-hidden", "true");
+  hScrollbar.setAttribute("style", "position: absolute; width: 0px; height: 8px; left: 0px; bottom: 0px;");
+  HTMLElement hSlider = mk(hScrollbar, "div", "slider");
+  hSlider.setAttribute("style", "position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; width: 0px;");
+  append(scrollable, vScrollbar);
+  vScrollbar.setAttribute("role", "presentation");
+  vScrollbar.setAttribute("aria-hidden", "true");
+  vScrollbar.setAttribute("style", "position: absolute; width: 8px; height: 0px; right: 0px; top: 0px;");
+  append(vScrollbar, vSlider);
+  vSlider.setAttribute("style", "position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; height: 0px;");
+  append(scrollable, leftShadow);
+  append(scrollable, topShadow);
+  append(scrollable, topLeftShadow);
+  HTMLElement sticky = mk(scrollable, "div", "monaco-tree-sticky-container empty");
+  mk(sticky, "div", "monaco-tree-sticky-container-shadow");
+  HTMLElement listStyle = mk(listContainer, "style", "");
+  listStyle.setAttribute("type", "text/css");
+  listStyle.setAttribute("media", "screen");
+  listStyle.textContent = listStyles();
+
+  append(widget, treeEl);
+  treeEl.style.display = "none";
+
+  append(workbench, widget);
+  hookEvents();
+}
+
+// ---- layout ---------------------------------------------------------------------------
+
+void layoutWidget() {
+  int w = workbench.clientWidth;
+  int h = workbench.clientHeight;
+  if (w == 0) {
+    w = window.innerWidth;
+    h = window.innerHeight;
+  }
+  float fw = w as JsValue as float;
+  float width = fw * 0.62;
+  if (width > (MAX_WIDTH as JsValue as float)) {
+    width = MAX_WIDTH as JsValue as float;
+  }
+  float left = globalThis.Math.round(fw / 2.0 - width / 2.0) as JsValue as float;
+  widget.style.width = `${width}px`;
+  widget.style.top = "6px";
+  widget.style.left = `${left}px`;
+  float listMax = (h as JsValue as float) * 0.4;
+  int pages = globalThis.Math.floor(listMax / 44.0) as JsValue as int;
+  maxListHeight = pages * 44 + 6;
+  listEl.style.maxHeight = `${maxListHeight}px`;
+  renderList();
+}
+
+// ---- show / hide ----------------------------------------------------------------------
+
+void showWidget() {
+  if (!built) {
+    built = true;
+    buildWidget();
+  }
+  if (hideTimer >= 0) {
+    clearTimeout(hideTimer);
+    hideTimer = -1;
+  }
+  widget.classList.remove("quick-input-widget-closing");
+  widget.removeAttribute("inert");
+  if (mode == Mode.Hidden) {
+    HTMLElement? active = document.activeElement;
+    previousFocus = active;
+  }
+  widget.style.display = "";
+  setContextBool("inQuickInput", true);
+  layoutWidget();
+  input.focus();
+}
+
+void hideWidget(bool cancelled) {
+  if (mode == Mode.Hidden) {
+    return;
+  }
+  Mode was = mode;
+  mode = Mode.Hidden;
+  QuickAccessProvider? p = provider;
+  provider = null;
+  if (p != null) {
+    (func()->void)? onHide = p.onHide;
+    if (onHide != null) {
+      func()->void f = onHide as JsValue as func()->void;
+      f();
+    }
+  }
+  setBusy(false);
+  setContextBool("inQuickInput", false);
+  setContextBool("inQuickOpen", false);
+  setContext("inQuickOpenProvider", "");
+  bool hadFocus = widget.contains(document.activeElement);
+  widget.setAttribute("inert", "");
+  widget.classList.add("quick-input-widget-closing");
+  hideTimer = setTimeout(() => {
+    hideTimer = -1;
+    widget.removeAttribute("inert");
+    widget.classList.remove("quick-input-widget-closing");
+    widget.style.display = "none";
+  }, 150);
+  if (hadFocus) {
+    HTMLElement? prev = previousFocus;
+    previousFocus = null;
+    if (prev != null && prev.isConnected) {
+      prev.focus();
+    }
+  }
+  if (cancelled && was == Mode.Pick) {
+    (func()->void)? onCancel = pickOptions.onCancel;
+    if (onCancel != null) {
+      func()->void f = onCancel as JsValue as func()->void;
+      f();
+    }
+  }
+}
+
+void resetChrome(string placeholder, string title) {
+  input.placeholder = placeholder;
+  input.setAttribute("aria-label", placeholder);
+  listEl.setAttribute("aria-label", placeholder);
+  bool hasTitle = title.length > 0;
+  show(titlebar, hasTitle);
+  show(titleEl, hasTitle);
+  if (hasTitle) {
+    titleEl.textContent = title;
+  } else {
+    titleEl.innerHTML = "&nbsp;";
+  }
+  messageEl.style.display = "none";
+  messageEl.textContent = "";
+  inputBoxEl.className = "monaco-inputbox idle synthetic-focus";
+  okAction.style.display = "none";
+  scrollTop = 0.0;
+}
+
+void setInputValue(string value) {
+  input.value = value;
+  toggleClass(input, "empty", value.length == 0);
+}
+
+// ---- quick pick -----------------------------------------------------------------------
+
+void openPick(QuickPickItem[] pickItems, QuickPickOptions options, func(QuickPickItem[])->void onAccept) {
+  if (mode != Mode.Hidden) {
+    hideWidget(true);
+  }
+  mode = Mode.Pick;
+  items = pickItems;
+  pickOptions = options;
+  pickAccept = onAccept;
+  provider = null;
+  showWidget();
+  resetChrome(options.placeholder, options.title);
+  show(listContainer, true);
+  show(visibleCount, true);
+  setInputValue(options.value);
+  filterPick();
+  int start = options.activeIndex;
+  if (start < 0 || start >= entries.length) {
+    start = 0;
+  }
+  setFocus(if (entries.length > 0) { start } else { -1 }, true);
+}
+
+// quickInputList.filter: matchesFuzzy on the label (and description/detail when enabled);
+// with sortByLabel and a query, separators go and entries sort by label highlights.
+void filterPick() {
+  string query = input.value.trim();
+  Entry[] out = [];
+  if (query.length == 0) {
+    for (QuickPickItem it of items) {
+      Entry e = new Entry(it);
+      e.separator = it.separator;
+      out.push(e);
+    }
+    entries = out;
+    return;
+  }
+  string lastSeparator = "";
+  string pendingSeparator = "";
+  for (QuickPickItem it of items) {
+    if (it.separator.length > 0) {
+      pendingSeparator = it.separator;
+    }
+    IMatch[]? lh = matchesFuzzy(query, it.label, false);
+    IMatch[]? dh = null;
+    if (pickOptions.matchOnDescription && it.description.length > 0) {
+      dh = matchesFuzzy(query, it.description, false);
+    }
+    bool detailMatch = false;
+    if (pickOptions.matchOnDetail && it.detail.length > 0) {
+      detailMatch = matchesFuzzy(query, it.detail, false) != null;
+    }
+    if (lh != null || dh != null || detailMatch || it.alwaysShow) {
+      Entry e = new Entry(it);
+      if (lh != null) {
+        e.labelHighlights = lh;
+      }
+      if (dh != null) {
+        e.descriptionHighlights = dh;
+      }
+      if (!pickOptions.sortByLabel && pendingSeparator.length > 0 && pendingSeparator != lastSeparator) {
+        e.separator = pendingSeparator;
+        lastSeparator = pendingSeparator;
+      }
+      out.push(e);
+    }
+  }
+  if (pickOptions.sortByLabel) {
+    out = sortBy(out, (Entry a, Entry b) => compareEntries(a, b, query));
+  }
+  entries = out;
+}
+
+int compareEntries(Entry a, Entry b, string lookFor) {
+  bool ha = a.labelHighlights.length > 0;
+  bool hb = b.labelHighlights.length > 0;
+  if (ha && !hb) {
+    return -1;
+  }
+  if (!ha && hb) {
+    return 1;
+  }
+  if (!ha && !hb) {
+    return 0;
+  }
+  return compareAnything(a.item.label, b.item.label, lookFor);
+}
+
+// ---- input box ------------------------------------------------------------------------
+
+void openInputBox(InputBoxOptions options, func(string)->void onAccept) {
+  if (mode != Mode.Hidden) {
+    hideWidget(true);
+  }
+  mode = Mode.Input;
+  boxOptions = options;
+  boxAccept = onAccept;
+  provider = null;
+  items = [];
+  entries = [];
+  focused = -1;
+  showWidget();
+  resetChrome(options.placeholder, options.title);
+  input.setAttribute("type", if (options.password) { "password" } else { "text" });
+  show(listContainer, false);
+  show(visibleCount, false);
+  setInputValue(options.value);
+  input.select();
+  validateInputBox();
+}
+
+string defaultPrompt() {
+  return "Press 'Enter' to confirm your input or 'Escape' to cancel";
+}
+
+// Returns the validation message ("" when valid) and shows it or the prompt.
+string validateInputBox() {
+  string error = "";
+  (func(string)->string)? validate = boxOptions.validate;
+  if (validate != null) {
+    func(string)->string f = validate as JsValue as func(string)->string;
+    error = f(input.value);
+  }
+  messageEl.style.display = "";
+  if (error.length > 0) {
+    messageEl.textContent = error;
+    inputBoxEl.className = "monaco-inputbox idle synthetic-focus error";
+  } else {
+    string prompt = boxOptions.prompt;
+    if (prompt.length > 0) {
+      messageEl.textContent = prompt + " (" + defaultPrompt() + ")";
+    } else {
+      messageEl.textContent = defaultPrompt();
+    }
+    inputBoxEl.className = "monaco-inputbox idle synthetic-focus";
+  }
+  return error;
+}
+
+// ---- quick access ---------------------------------------------------------------------
+
+QuickAccessProvider? providerFor(string value) {
+  QuickAccessProvider? best = null;
+  int bestLen = -1;
+  for (QuickAccessProvider p of quickAccessProviders) {
+    if (value.startsWith(p.prefix) && p.prefix.length > bestLen) {
+      best = p;
+      bestLen = p.prefix.length;
+    }
+  }
+  return best;
+}
+
+void openQuickAccess(string value) {
+  QuickAccessProvider? current = provider;
+  // Quick navigate: the same quick access again while it is open moves the focus down.
+  if (mode == Mode.Access && current != null && current.prefix == value && input.value == value) {
+    focusMove(1, true);
+    return;
+  }
+  if (mode != Mode.Hidden && mode != Mode.Access) {
+    hideWidget(true);
+  }
+  mode = Mode.Access;
+  items = [];
+  entries = [];
+  showWidget();
+  provider = null;
+  show(listContainer, true);
+  show(visibleCount, true);
+  input.setAttribute("type", "text");
+  setInputValue(value);
+  input.setSelectionRange(value.length, value.length);
+  updateQuickAccess(true);
+}
+
+void updateQuickAccess(bool resetFocus) {
+  string value = input.value;
+  QuickAccessProvider? p = providerFor(value);
+  if (p == null) {
+    entries = [];
+    renderList();
+    return;
+  }
+  QuickAccessProvider? old = provider;
+  if (old == null || old != p) {
+    if (old != null) {
+      (func()->void)? oldHide = old.onHide;
+      if (oldHide != null) {
+        func()->void f = oldHide as JsValue as func()->void;
+        f();
+      }
+    }
+    provider = p;
+    resetChrome(p.placeholder, "");
+    setContextBool("inQuickOpen", true);
+    setContext("inQuickOpenProvider", p.prefix);
+    (func()->void)? onShow = p.onShow;
+    if (onShow != null) {
+      func()->void f = onShow as JsValue as func()->void;
+      f();
+    }
+  }
+  string filter = value.slice(p.prefix.length).trim();
+  items = p.provide(filter);
+  if (p.noFuzzy) {
+    Entry[] out = [];
+    for (QuickPickItem it of items) {
+      Entry e = new Entry(it);
+      e.separator = it.separator;
+      IMatch[]? lh = it.labelHighlights;
+      if (lh != null) {
+        e.labelHighlights = lh;
+      }
+      IMatch[]? dh = it.descriptionHighlights;
+      if (dh != null) {
+        e.descriptionHighlights = dh;
+      }
+      out.push(e);
+    }
+    entries = out;
+  } else {
+    QuickPickOptions o = new QuickPickOptions();
+    pickOptions = o;
+    filterPickWith(filter);
+  }
+  if (resetFocus || focused >= entries.length) {
+    scrollTop = 0.0;
+    setFocus(if (entries.length > 0) { 0 } else { -1 }, true);
+  } else {
+    setFocus(focused, false);
+  }
+}
+
+void filterPickWith(string query) {
+  string saved = input.value;
+  // filterPick reads the input; quick access filters on the text after the prefix.
+  input.value = query;
+  filterPick();
+  input.value = saved;
+}
+
+void refreshAccess() {
+  if (mode == Mode.Access) {
+    updateQuickAccess(false);
+  }
+}
+
+// ---- busy -----------------------------------------------------------------------------
+
+void setBusy(bool busy) {
+  if (busyTimer >= 0) {
+    clearTimeout(busyTimer);
+    busyTimer = -1;
+  }
+  if (busy) {
+    busyTimer = setTimeout(() => {
+      busyTimer = -1;
+      progressEl.className = "monaco-progress-container quick-input-progress active infinite";
+      progressEl.removeAttribute("aria-hidden");
+      progressBit.style.width = "2%";
+    }, 800);
+  } else {
+    progressEl.className = "monaco-progress-container quick-input-progress done";
+    progressEl.setAttribute("aria-hidden", "true");
+    progressBit.style.width = "inherit";
+  }
+}
+
+// ---- list rendering -------------------------------------------------------------------
+
+string uiKey(string p) {
+  if (p == "up") { return "↑"; }
+  if (p == "down") { return "↓"; }
+  if (p == "left") { return "←"; }
+  if (p == "right") { return "→"; }
+  if (p == "enter") { return "Enter"; }
+  if (p == "escape") { return "Escape"; }
+  if (p == "backspace") { return "⌫"; }
+  if (p == "delete") { return "Delete"; }
+  if (p == "tab") { return "Tab"; }
+  if (p == "space") { return "Space"; }
+  if (p == "pageup") { return "PageUp"; }
+  if (p == "pagedown") { return "PageDown"; }
+  if (p == "home") { return "Home"; }
+  if (p == "end") { return "End"; }
+  if (p.length == 1) {
+    return p.toUpperCase();
+  }
+  return p.charAt(0).toUpperCase() + p.slice(1);
+}
+
+string ariaKey(string p) {
+  if (p == "up") { return "UpArrow"; }
+  if (p == "down") { return "DownArrow"; }
+  if (p == "left") { return "LeftArrow"; }
+  if (p == "right") { return "RightArrow"; }
+  if (p == "backspace") { return "Backspace"; }
+  return uiKey(p);
+}
+
+// The mac aria label of a normalized key: "alt+cmd+up" -> "Option+Command+UpArrow".
+export string keybindingAriaLabel(string key) {
+  string[] chords = [];
+  for (string chord of key.split(" ")) {
+    string[] parts = [];
+    for (string p of chord.split("+")) {
+      if (p == "ctrl") {
+        parts.push("Ctrl");
+      } else if (p == "shift") {
+        parts.push("Shift");
+      } else if (p == "alt") {
+        parts.push("Option");
+      } else if (p == "cmd") {
+        parts.push("Command");
+      } else {
+        parts.push(ariaKey(p));
+      }
+    }
+    chords.push(parts.join("+"));
+  }
+  return chords.join(" ");
+}
+
+void renderKeybinding(HTMLElement parent, string key) {
+  HTMLElement kb = mk(parent, "div", "monaco-keybinding");
+  kb.setAttribute("custom-hover", "true");
+  if (key.length == 0) {
+    return;
+  }
+  kb.setAttribute("aria-label", keybindingAriaLabel(key));
+  string[] chords = key.split(" ");
+  for (int c = 0; c < chords.length; c++) {
+    if (c > 0) {
+      span(kb, "monaco-keybinding-key-chord-separator", " ");
+    }
+    for (string p of chords[c].split("+")) {
+      string label = "";
+      if (p == "ctrl") {
+        label = "⌃";
+      } else if (p == "shift") {
+        label = "⇧";
+      } else if (p == "alt") {
+        label = "⌥";
+      } else if (p == "cmd") {
+        label = "⌘";
+      } else {
+        label = uiKey(p);
+      }
+      span(kb, "monaco-keybinding-key", label);
+    }
+  }
+}
+
+// HighlightedLabel.render: text nodes with span.highlight for matched ranges.
+void renderHighlights(HTMLElement node, string text, IMatch[] highlights) {
+  int pos = 0;
+  for (IMatch h of highlights) {
+    if (h.end == h.start) {
+      continue;
+    }
+    if (pos < h.start) {
+      append(node, textNode(text.slice(pos, h.start)));
+      pos = h.start;
+    }
+    span(node, "highlight", text.slice(pos, h.end));
+    pos = h.end;
+  }
+  if (pos < text.length) {
+    append(node, textNode(text.slice(pos)));
+  }
+}
+
+string rowAriaLabel(Entry e) {
+  QuickPickItem it = e.item;
+  if (it.ariaLabel.length > 0) {
+    if (e.separator.length > 0) {
+      return it.ariaLabel + ", " + e.separator;
+    }
+    return it.ariaLabel;
+  }
+  string[] parts = [it.label];
+  if (it.description.length > 0) {
+    parts[0] = it.label + " " + it.description;
+  }
+  if (e.separator.length > 0) {
+    parts.push(e.separator);
+  }
+  return parts.join(", ");
+}
+
+// A row's DOM, built once and reused for whichever entry scrolls into its slot (the list
+// view's row cache): rendering an entry only rewrites the parts that change.
+class RowTemplate {
+  HTMLElement row;
+  HTMLElement entry;
+  HTMLElement iconLabel;
+  HTMLElement iconEl;
+  HTMLElement labelContainer;
+  HTMLElement labelHl;
+  HTMLElement descContainer;
+  HTMLElement descHl;
+  HTMLElement kbBox;
+  HTMLElement detailLabel;
+  HTMLElement detailName;
+  HTMLElement sep;
+  HTMLElement actions;
+  init() {
+    this.row = el("div", "monaco-list-row");
+    HTMLElement row = this.row;
+    row.setAttribute("role", "option");
+    HTMLElement tl = mk(row, "div", "monaco-tl-row");
+    HTMLElement indent = mk(tl, "div", "monaco-tl-indent");
+    indent.setAttribute("style", "width: 0px;");
+    HTMLElement twistie = mk(tl, "div", "monaco-tl-twistie");
+    twistie.setAttribute("style", "padding-left: 8px;");
+    HTMLElement contents = mk(tl, "div", "monaco-tl-contents");
+    this.entry = mk(contents, "div", "quick-input-list-entry");
+    HTMLElement label = mk(this.entry, "label", "quick-input-list-label");
+    HTMLElement rowsBox = mk(label, "div", "quick-input-list-rows");
+    HTMLElement row1 = mk(rowsBox, "div", "quick-input-list-row");
+    this.iconLabel = mk(row1, "div", "monaco-icon-label");
+    this.iconLabel.setAttribute("aria-label", "");
+    this.iconEl = mk(this.iconLabel, "div", "");
+    this.iconEl.setAttribute("class", "");
+    this.labelContainer = mk(this.iconLabel, "div", "monaco-icon-label-container");
+    HTMLElement nameContainer = mk(this.labelContainer, "span", "monaco-icon-name-container");
+    HTMLElement labelName = mk(nameContainer, "a", "label-name");
+    this.labelHl = mk(labelName, "span", "monaco-highlighted-label");
+    this.descContainer = el("span", "monaco-icon-description-container");
+    HTMLElement descLabel = mk(this.descContainer, "span", "label-description");
+    this.descHl = mk(descLabel, "span", "monaco-highlighted-label");
+    this.descHl.setAttribute("custom-hover", "true");
+    this.kbBox = mk(row1, "div", "quick-input-list-entry-keybinding");
+    HTMLElement row2 = mk(rowsBox, "div", "quick-input-list-row");
+    HTMLElement meta = mk(row2, "div", "quick-input-list-label-meta");
+    this.detailLabel = mk(meta, "div", "monaco-icon-label");
+    HTMLElement detailContainer = mk(this.detailLabel, "div", "monaco-icon-label-container");
+    this.detailName = mk(detailContainer, "span", "monaco-icon-name-container");
+    this.sep = mk(this.entry, "div", "quick-input-list-separator");
+    HTMLElement tb = mk(this.entry, "div", "monaco-toolbar quick-input-list-entry-action-bar");
+    HTMLElement bar = mk(tb, "div", "monaco-action-bar");
+    this.actions = mk(bar, "ul", "actions-container");
+    this.actions.setAttribute("role", "toolbar");
+  }
+}
+
+RowTemplate[] rowPool = [];
+
+void renderRowInto(RowTemplate t, int index) {
+  Entry e = entries[index];
+  QuickPickItem it = e.item;
+  HTMLElement row = t.row;
+  row.className = if (index == focused) { "monaco-list-row focused" } else { "monaco-list-row" };
+  row.setAttribute("data-index", `${index}`);
+  row.setAttribute("data-last-element", if (index == entries.length - 1) { "true" } else { "false" });
+  row.setAttribute("data-parity", if (index % 2 == 0) { "even" } else { "odd" });
+  row.setAttribute("aria-setsize", `${entries.length}`);
+  row.setAttribute("aria-posinset", `${index + 1}`);
+  row.id = LIST_ID + "_" + `${index}`;
+  row.setAttribute("aria-label", rowAriaLabel(e));
+  row.setAttribute("aria-level", "1");
+  row.setAttribute("draggable", "false");
+  row.setAttribute("style", `top: ${index * ROW_HEIGHT}px; height: ${ROW_HEIGHT}px;`);
+
+  string entryCls = "quick-input-list-entry";
+  if (e.separator.length > 0) {
+    entryCls = entryCls + " quick-input-list-separator-border";
+  }
+  if (it.buttons.length > 0) {
+    entryCls = entryCls + " has-actions";
+  }
+  t.entry.className = entryCls;
+  if (it.id.length > 0) {
+    t.entry.setAttribute("data-quick-input-id", it.id);
+  } else {
+    t.entry.removeAttribute("data-quick-input-id");
+  }
+  t.iconLabel.className = if (it.iconClasses.length > 0) { "monaco-icon-label " + it.iconClasses.join(" ") } else { "monaco-icon-label" };
+  string iconSlot = "";
+  if (it.iconClass.length > 0) {
+    iconSlot = "quick-input-list-icon " + it.iconClass;
+  } else if (it.icon.length > 0) {
+    iconSlot = "quick-input-list-icon codicon codicon-" + it.icon;
+  }
+  t.iconEl.setAttribute("class", iconSlot);
+  clearNode(t.labelHl);
+  renderHighlights(t.labelHl, it.label, e.labelHighlights);
+  if (it.description.length > 0) {
+    clearNode(t.descHl);
+    renderHighlights(t.descHl, it.description, e.descriptionHighlights);
+    if (t.descContainer.parentElement == null) {
+      append(t.labelContainer, t.descContainer);
+    }
+  } else if (t.descContainer.parentElement != null) {
+    t.descContainer.remove();
+  }
+  clearNode(t.kbBox);
+  renderKeybinding(t.kbBox, it.keybinding);
+  clearNode(t.detailName);
+  if (it.detail.length > 0) {
+    t.detailLabel.removeAttribute("style");
+    HTMLElement dn = mk(t.detailName, "a", "label-name");
+    HTMLElement dh = mk(dn, "span", "monaco-highlighted-label");
+    dh.textContent = it.detail;
+  } else {
+    t.detailLabel.setAttribute("style", "display: none;");
+  }
+  if (e.separator.length > 0) {
+    t.sep.removeAttribute("style");
+    t.sep.textContent = e.separator;
+  } else {
+    t.sep.textContent = "";
+    t.sep.setAttribute("style", "display: none;");
+  }
+  clearNode(t.actions);
+  for (int b = 0; b < it.buttons.length; b++) {
+    HTMLElement li = mk(t.actions, "li", "action-item");
+    li.setAttribute("role", "presentation");
+    li.setAttribute("custom-hover", "true");
+    HTMLElement a = mk(li, "a", "action-label " + it.buttons[b].iconClass);
+    a.setAttribute("role", "button");
+    a.setAttribute("aria-label", it.buttons[b].tooltip);
+    a.setAttribute("tabindex", if (b == 0) { "0" } else { "-1" });
+  }
+}
+
+// Mouse on the rows, delegated once: a button press, or a click that focuses and accepts.
+int rowIndexOf(HTMLElement target) {
+  HTMLElement? row = target.closest(".monaco-list-row");
+  if (row == null) {
+    return -1;
+  }
+  string? di = row.getAttribute("data-index");
+  return globalThis.parseInt(di as JsValue) as JsValue as int;
+}
+
+int buttonIndexOf(HTMLElement target) {
+  HTMLElement? li = target.closest("li.action-item");
+  if (li == null) {
+    return -1;
+  }
+  JsValue node = li as JsValue;
+  return globalThis.Array.prototype.indexOf.call(node.parentElement.children, node) as JsValue as int;
+}
+
+void hookRows() {
+  rowsEl.addEventListener("mousedown", (Event ev) => {
+    // Keep the focus in the input, as the quick input list does for mouse picks.
+    ev.preventDefault();
+  });
+  rowsEl.addEventListener("click", (Event ev) => {
+    HTMLElement? t = eventTarget(ev);
+    if (t == null) {
+      return;
+    }
+    HTMLElement target = t;
+    int index = rowIndexOf(target);
+    if (index < 0 || index >= entries.length) {
+      return;
+    }
+    int button = buttonIndexOf(target);
+    if (button >= 0) {
+      ev.stopPropagation();
+      triggerButton(index, button);
+      return;
+    }
+    MouseEvent m = asMouse(ev);
+    setFocus(index, false);
+    acceptCurrent(m.altKey, m.metaKey, false);
+  });
+}
+
+int contentHeight() {
+  return entries.length * ROW_HEIGHT;
+}
+
+float maxScrollTop() {
+  int m = contentHeight() - viewportHeight;
+  if (m < 0) {
+    return 0.0;
+  }
+  return m as JsValue as float;
+}
+
+void renderList() {
+  if (!built) {
+    return;
+  }
+  int content = contentHeight();
+  viewportHeight = if (content < maxListHeight) { content } else { maxListHeight };
+  if (scrollTop > maxScrollTop()) {
+    scrollTop = maxScrollTop();
+  }
+  if (scrollTop < 0.0) {
+    scrollTop = 0.0;
+  }
+  rowsEl.style.height = `${content}px`;
+  rowsEl.style.top = `${0.0 - scrollTop}px`;
+  scrollable.style.height = `${viewportHeight}px`;
+  int first = globalThis.Math.floor(scrollTop / 22.0) as JsValue as int;
+  int last = globalThis.Math.ceil((scrollTop + (viewportHeight as JsValue as float)) / 22.0) as JsValue as int;
+  if (last > entries.length) {
+    last = entries.length;
+  }
+  int count = if (last > first) { last - first } else { 0 };
+  while (rowPool.length < count) {
+    rowPool.push(new RowTemplate());
+  }
+  for (int k = 0; k < rowPool.length; k++) {
+    RowTemplate t = rowPool[k];
+    if (k < count) {
+      renderRowInto(t, first + k);
+      if (t.row.parentElement == null) {
+        append(rowsEl, t.row);
+      }
+    } else if (t.row.parentElement != null) {
+      t.row.remove();
+    }
+  }
+  toggleClass(listEl, "element-focused", focused >= 0);
+  string active = if (focused >= 0) { LIST_ID + "_" + `${focused}` } else { "" };
+  if (active.length > 0) {
+    listEl.setAttribute("aria-activedescendant", active);
+    input.setAttribute("aria-activedescendant", active);
+  } else {
+    listEl.removeAttribute("aria-activedescendant");
+    input.removeAttribute("aria-activedescendant");
+  }
+  visibleCountBadge.textContent = `${entries.length} Results`;
+  renderScrollbar();
+}
+
+void renderScrollbar() {
+  int content = contentHeight();
+  vScrollbar.style.height = `${viewportHeight}px`;
+  int slider = viewportHeight;
+  int pos = 0;
+  if (content > viewportHeight && viewportHeight > 0) {
+    float vis = viewportHeight as JsValue as float;
+    float total = content as JsValue as float;
+    slider = globalThis.Math.round(globalThis.Math.max(20.0, globalThis.Math.floor(vis * vis / total))) as JsValue as int;
+    float ratio = (vis - (slider as JsValue as float)) / (total - vis);
+    pos = globalThis.Math.round(scrollTop * ratio) as JsValue as int;
+  }
+  vSlider.style.height = `${slider}px`;
+  vSlider.style.top = `${pos}px`;
+  topShadow.className = if (scrollTop > 0.0) { "shadow top" } else { "shadow" };
+  topLeftShadow.className = if (scrollTop > 0.0) { "shadow top-left-corner top" } else { "shadow" };
+}
+
+bool scrollbarNeeded() {
+  return contentHeight() > viewportHeight;
+}
+
+void revealScrollbar() {
+  if (!scrollbarNeeded()) {
+    vScrollbar.className = "invisible scrollbar vertical";
+    return;
+  }
+  vScrollbar.className = "visible scrollbar vertical";
+  if (scrollbarTimer >= 0) {
+    clearTimeout(scrollbarTimer);
+  }
+  scrollbarTimer = setTimeout(() => {
+    scrollbarTimer = -1;
+    if (!scrollbarHover && !sliderDragging) {
+      vScrollbar.className = "invisible scrollbar vertical fade";
+    }
+  }, 500);
+}
+
+void scrollTo(float top) {
+  float t = top;
+  if (t > maxScrollTop()) {
+    t = maxScrollTop();
+  }
+  if (t < 0.0) {
+    t = 0.0;
+  }
+  if (t != scrollTop) {
+    scrollTop = t;
+    renderList();
+    revealScrollbar();
+  }
+}
+
+// ---- focus and navigation -------------------------------------------------------------
+
+void setFocus(int index, bool reveal) {
+  focused = index;
+  if (index >= 0 && reveal) {
+    float top = (index * ROW_HEIGHT) as JsValue as float;
+    float bottom = top + (ROW_HEIGHT as JsValue as float);
+    float vh = viewportHeight as JsValue as float;
+    int content = contentHeight();
+    vh = if (content < maxListHeight) { content as JsValue as float } else { maxListHeight as JsValue as float };
+    if (top < scrollTop) {
+      scrollTop = top;
+    } else if (bottom > scrollTop + vh) {
+      scrollTop = bottom - vh;
+    }
+  }
+  renderList();
+  if (mode == Mode.Pick && index >= 0 && index < entries.length) {
+    (func(QuickPickItem)->void)? onActive = pickOptions.onActive;
+    if (onActive != null) {
+      func(QuickPickItem)->void f = onActive as JsValue as func(QuickPickItem)->void;
+      f(entries[index].item);
+    }
+  }
+}
+
+void focusMove(int delta, bool loop) {
+  int n = entries.length;
+  if (n == 0) {
+    return;
+  }
+  int next = focused + delta;
+  if (focused < 0) {
+    next = if (delta > 0) { 0 } else { n - 1 };
+  }
+  if (next >= n) {
+    next = if (loop) { 0 } else { n - 1 };
+  }
+  if (next < 0) {
+    next = if (loop) { n - 1 } else { 0 };
+  }
+  setFocus(next, true);
+}
+
+void focusPage(bool down) {
+  int n = entries.length;
+  if (n == 0) {
+    return;
+  }
+  int page = viewportHeight / ROW_HEIGHT;
+  if (page < 1) {
+    page = 1;
+  }
+  int firstVisible = globalThis.Math.ceil(scrollTop / 22.0) as JsValue as int;
+  int lastVisible = (globalThis.Math.floor((scrollTop + (viewportHeight as JsValue as float)) / 22.0) as JsValue as int) - 1;
+  int target = 0;
+  if (down) {
+    target = if (focused < lastVisible) { lastVisible } else { focused + page - 1 };
+    if (target >= n) {
+      target = n - 1;
+    }
+  } else {
+    target = if (focused > firstVisible) { firstVisible } else { focused - page + 1 };
+    if (target < 0) {
+      target = 0;
+    }
+  }
+  setFocus(target, true);
+}
+
+void focusSeparator(bool down, bool fallback) {
+  int n = entries.length;
+  if (n == 0) {
+    return;
+  }
+  bool any = false;
+  for (Entry e of entries) {
+    if (e.separator.length > 0) {
+      any = true;
+    }
+  }
+  if (!any) {
+    if (fallback) {
+      focusMove(if (down) { 1 } else { -1 }, true);
+    }
+    return;
+  }
+  if (down) {
+    int i = focused + 1;
+    while (i < n) {
+      if (entries[i].separator.length > 0) {
+        setFocus(i, true);
+        return;
+      }
+      i = i + 1;
+    }
+    setFocus(n - 1, true);
+  } else {
+    // Previous separator: the start of the current group, or of the one before it.
+    int start = focused;
+    while (start > 0 && entries[start].separator.length == 0) {
+      start = start - 1;
+    }
+    if (start < focused) {
+      setFocus(start, true);
+      return;
+    }
+    int i = start - 1;
+    while (i > 0 && entries[i].separator.length == 0) {
+      i = i - 1;
+    }
+    setFocus(if (i < 0) { 0 } else { i }, true);
+  }
+}
+
+// ---- accept / buttons -----------------------------------------------------------------
+
+void acceptCurrent(bool alt, bool ctrlCmd, bool background) {
+  if (mode == Mode.Input) {
+    if (validateInputBox().length > 0) {
+      return;
+    }
+    string value = input.value;
+    (func(string)->void)? cb = boxAccept;
+    hideWidget(false);
+    if (cb != null) {
+      func(string)->void f = cb as JsValue as func(string)->void;
+      f(value);
+    }
+    return;
+  }
+  if (focused < 0 || focused >= entries.length) {
+    return;
+  }
+  QuickPickItem it = entries[focused].item;
+  setAcceptState(alt, ctrlCmd, background);
+  if (mode == Mode.Pick) {
+    (func(QuickPickItem[])->void)? cb = pickAccept;
+    hideWidget(false);
+    if (cb != null) {
+      func(QuickPickItem[])->void f = cb as JsValue as func(QuickPickItem[])->void;
+      f([it]);
+    }
+  } else if (mode == Mode.Access) {
+    QuickAccessProvider? p = provider;
+    if (p == null) {
+      return;
+    }
+    if (background) {
+      if (!p.canAcceptInBackground) {
+        setAcceptState(false, false, false);
+        return;
+      }
+      string filter = input.value.slice(p.prefix.length).trim();
+      p.accept(it, filter);
+      setAcceptState(false, false, false);
+      input.focus();
+      return;
+    }
+    string filter = input.value.slice(p.prefix.length).trim();
+    hideWidget(false);
+    p.accept(it, filter);
+  }
+  setAcceptState(false, false, false);
+}
+
+void triggerButton(int index, int buttonIndex) {
+  if (index < 0 || index >= entries.length) {
+    return;
+  }
+  QuickPickItem it = entries[index].item;
+  (func(QuickPickItem, int)->int)? handler = null;
+  if (mode == Mode.Access) {
+    QuickAccessProvider? p = provider;
+    if (p != null) {
+      handler = p.onButton;
+    }
+  } else if (mode == Mode.Pick) {
+    handler = pickOptions.onButton;
+  }
+  if (handler == null) {
+    return;
+  }
+  func(QuickPickItem, int)->int f = handler as JsValue as func(QuickPickItem, int)->int;
+  int action = f(it, buttonIndex);
+  if (action == TRIGGER_CLOSE) {
+    hideWidget(false);
+  } else if (action == TRIGGER_REFRESH) {
+    refreshAccess();
+  } else if (action == TRIGGER_REMOVE_ITEM) {
+    if (mode == Mode.Access) {
+      updateQuickAccess(false);
+    } else {
+      int i = items.indexOf(it);
+      if (i >= 0) {
+        items.splice(i, 1);
+      }
+      filterPick();
+      if (focused >= entries.length) {
+        focused = entries.length - 1;
+      }
+      renderList();
+    }
+  }
+  input.focus();
+}
+
+// ---- events ---------------------------------------------------------------------------
+
+void onInput() {
+  toggleClass(input, "empty", input.value.length == 0);
+  if (mode == Mode.Pick) {
+    filterPick();
+    scrollTop = 0.0;
+    setFocus(if (entries.length > 0) { 0 } else { -1 }, true);
+  } else if (mode == Mode.Access) {
+    updateQuickAccess(true);
+  } else if (mode == Mode.Input) {
+    validateInputBox();
+  }
+}
+
+void hookEvents() {
+  hookRows();
+  input.addEventListener("input", (Event e) => { onInput(); });
+  input.addEventListener("keydown", (Event ev) => {
+    KeyboardEvent e = asKey(ev);
+    // quickInput.acceptInBackground: RightArrow with the cursor at the end of the input.
+    if (e.code == "ArrowRight" && !e.shiftKey && mode == Mode.Access && input.selectionStart == input.value.length && input.selectionEnd == input.value.length) {
+      QuickAccessProvider? p = provider;
+      if (p != null && p.canAcceptInBackground && focused >= 0) {
+        e.preventDefault();
+        acceptCurrent(e.altKey, e.metaKey, true);
+      }
+    }
+  });
+  widget.addEventListener("focusout", (Event e) => {
+    setTimeout(() => {
+      if (mode != Mode.Hidden && !widget.contains(document.activeElement)) {
+        hideWidget(true);
+      }
+    }, 0);
+  });
+  scrollable.addEventListener("wheel", (Event ev) => {
+    WheelEvent w = asWheel(ev);
+    ev.preventDefault();
+    float dy = w.deltaY;
+    if (w.deltaMode == 1) {
+      dy = dy * 22.0;
+    }
+    scrollTo(scrollTop + dy);
+  });
+  scrollable.addEventListener("mouseover", (Event e) => {
+    scrollbarHover = true;
+    revealScrollbar();
+  });
+  scrollable.addEventListener("mouseleave", (Event e) => {
+    scrollbarHover = false;
+    revealScrollbar();
+  });
+  vSlider.addEventListener("mousedown", (Event ev) => {
+    MouseEvent m = asMouse(ev);
+    ev.preventDefault();
+    ev.stopPropagation();
+    sliderDragging = true;
+    vSlider.classList.add("active");
+    float startY = m.clientY;
+    float startTop = scrollTop;
+    float content = contentHeight() as JsValue as float;
+    float vis = viewportHeight as JsValue as float;
+    float slider = vSlider.offsetHeight as JsValue as float;
+    float ratio = if (vis - slider > 0.0) { (content - vis) / (vis - slider) } else { 0.0 };
+    func(Event)->void move = (Event mv) => {
+      MouseEvent mm = asMouse(mv);
+      scrollTo(startTop + (mm.clientY - startY) * ratio);
+    };
+    JsValue holder = object { up: null };
+    func(Event)->void up = (Event u) => {
+      sliderDragging = false;
+      vSlider.classList.remove("active");
+      window.removeEventListener("mousemove", move, true);
+      window.removeEventListener("mouseup", holder.up as JsValue as func(Event)->void, true);
+      revealScrollbar();
+    };
+    holder.up = up as JsValue;
+    window.addEventListener("mousemove", move, true);
+    window.addEventListener("mouseup", up, true);
+  });
+  vScrollbar.addEventListener("mousedown", (Event ev) => {
+    MouseEvent m = asMouse(ev);
+    ev.preventDefault();
+    float y = m.clientY - vScrollbar.getBoundingClientRect().top;
+    float sliderTop = vSlider.offsetTop as JsValue as float;
+    float vh = viewportHeight as JsValue as float;
+    if (y < sliderTop) {
+      scrollTo(scrollTop - vh);
+    } else {
+      scrollTo(scrollTop + vh);
+    }
+  });
+  onWindowResize(() => {
+    if (mode != Mode.Hidden) {
+      layoutWidget();
+    }
+  });
+}
+
+// Tab keeps the focus inside the widget, cycling between the input and the list.
+void focusCycle(bool back) {
+  HTMLElement? active = document.activeElement;
+  if (active != null && active == listEl) {
+    input.focus();
+  } else if (mode != Mode.Input && entries.length > 0) {
+    listEl.focus();
+  } else {
+    input.focus();
+  }
+}
+
+// ---- commands and keybindings (quickInputActions.ts) ----------------------------------
+
+JsValue mods(bool alt, bool ctrlCmd) {
+  return object { alt: alt, ctrlCmd: ctrlCmd };
+}
+
+bool registerQuickInputCommands() {
+  string when = "inQuickInput";
+  registerHiddenCommand("quickInput.next", (JsValue a) => { focusMove(1, true); });
+  registerHiddenCommand("quickInput.previous", (JsValue a) => { focusMove(-1, true); });
+  registerHiddenCommand("quickInput.pageNext", (JsValue a) => { focusPage(true); });
+  registerHiddenCommand("quickInput.pagePrevious", (JsValue a) => { focusPage(false); });
+  registerHiddenCommand("quickInput.first", (JsValue a) => { setFocus(if (entries.length > 0) { 0 } else { -1 }, true); });
+  registerHiddenCommand("quickInput.last", (JsValue a) => { setFocus(entries.length - 1, true); });
+  registerHiddenCommand("quickInput.nextSeparatorWithQuickAccessFallback", (JsValue a) => { focusSeparator(true, true); });
+  registerHiddenCommand("quickInput.previousSeparatorWithQuickAccessFallback", (JsValue a) => { focusSeparator(false, true); });
+  registerHiddenCommand("quickInput.nextSeparator", (JsValue a) => { focusSeparator(true, false); });
+  registerHiddenCommand("quickInput.previousSeparator", (JsValue a) => { focusSeparator(false, false); });
+  registerHiddenCommand("quickInput.accept", (JsValue a) => {
+    bool alt = false;
+    bool ctrlCmd = false;
+    if (a != null) {
+      alt = a.alt.truthy();
+      ctrlCmd = a.ctrlCmd.truthy();
+    }
+    acceptCurrent(alt, ctrlCmd, false);
+  });
+  registerHiddenCommand("quickInput.acceptInBackground", (JsValue a) => { acceptCurrent(false, false, true); });
+  registerHiddenCommand("workbench.action.closeQuickOpen", (JsValue a) => { hideWidget(true); });
+  registerHiddenCommand("quickInput.focusCycle", (JsValue a) => { focusCycle(a != null && a.truthy()); });
+
+  registerKeybinding("down", "quickInput.next", when);
+  registerKeybinding("ctrl+n", "quickInput.next", when);
+  registerKeybinding("up", "quickInput.previous", when);
+  registerKeybinding("ctrl+p", "quickInput.previous", when);
+  registerKeybinding("pagedown", "quickInput.pageNext", when);
+  registerKeybinding("alt+pagedown", "quickInput.pageNext", when);
+  registerKeybinding("cmd+pagedown", "quickInput.pageNext", when);
+  registerKeybinding("pageup", "quickInput.pagePrevious", when);
+  registerKeybinding("alt+pageup", "quickInput.pagePrevious", when);
+  registerKeybinding("cmd+pageup", "quickInput.pagePrevious", when);
+  registerKeybinding("cmd+home", "quickInput.first", when);
+  registerKeybinding("alt+home", "quickInput.first", when);
+  registerKeybinding("cmd+end", "quickInput.last", when);
+  registerKeybinding("alt+end", "quickInput.last", when);
+  registerKeybinding("cmd+down", "quickInput.nextSeparatorWithQuickAccessFallback", when);
+  registerKeybinding("cmd+up", "quickInput.previousSeparatorWithQuickAccessFallback", when);
+  registerKeybinding("alt+cmd+down", "quickInput.nextSeparator", when);
+  registerKeybinding("alt+cmd+up", "quickInput.previousSeparator", when);
+  registerKeybinding("alt+down", "quickInput.nextSeparator", when);
+  registerKeybinding("alt+up", "quickInput.previousSeparator", when);
+  registerKeybindingWithArg("enter", "quickInput.accept", when, mods(false, false));
+  registerKeybindingWithArg("alt+enter", "quickInput.accept", when, mods(true, false));
+  registerKeybindingWithArg("cmd+enter", "quickInput.accept", when, mods(false, true));
+  registerKeybindingWithArg("ctrl+enter", "quickInput.accept", when, mods(false, false));
+  registerKeybindingWithArg("shift+enter", "quickInput.accept", when, mods(false, false));
+  registerKeybinding("escape", "workbench.action.closeQuickOpen", when);
+  registerKeybindingWithArg("tab", "quickInput.focusCycle", when, false as JsValue);
+  registerKeybindingWithArg("shift+tab", "quickInput.focusCycle", when, true as JsValue);
+  return true;
+}
+
+// Registered when the module loads, so that labels for these keys (the title bar's command
+// center reads Quick Open's) resolve before the parts render.
+bool quickAccessRegistered = registerQuickAccessProviders();
+bool quickInputCommandsRegistered = registerQuickInputCommands();
 
 export void createQuickInput() {
+  installQuickInput(
+    (QuickPickItem[] pickItems, QuickPickOptions options, func(QuickPickItem[])->void onAccept) => { openPick(pickItems, options, onAccept); },
+    (InputBoxOptions options, func(string)->void onAccept) => { openInputBox(options, onAccept); },
+    (string value) => { openQuickAccess(value); },
+    () => { hideWidget(true); });
+  installQuickInputExtras(() => { refreshAccess(); }, (bool busy) => { setBusy(busy); });
+  if (!built) {
+    built = true;
+    buildWidget();
+  }
 }

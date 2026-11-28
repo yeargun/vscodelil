@@ -1,5 +1,1554 @@
-// Notifications: toasts and center (vs/workbench/browser/parts/notifications).
-// Placeholder until its owner implements it.
+// Notifications (vs/workbench/browser/parts/notifications): toasts at the bottom right, the
+// notification center opened from the status bar bell, the bell's state and the notification
+// commands. The DOM, inline styles and per-list style rules are upstream's (notificationsList,
+// notificationsViewer, notificationsToasts, notificationsCenter, notificationsStatus).
+//
+// One model array (newest first) drives both surfaces. Each surface's events are delegated to
+// its root element; purge timing runs on one timer for all toasts.
+
+import { el, div, append, clearNode, eventTarget, setTimeout, clearTimeout, document, window, onWindowResize, now, asKey, asMouse, asWheel, Event, MouseEvent, WheelEvent, HTMLElement, localStorage } from "vscode-base/src/browser/dom";
+import { MenuEntry, menuItem, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { registerCommand, registerHiddenCommand, registerKeybinding, executeCommand, setContextBool, Command } from "../../../platform/commands";
+import { workbench, windowWidth, windowHeight } from "../../layout";
+import { renderLabel } from "../statusbar/statusbar";
+import { NotificationAction, installNotifications } from "../../services/notification";
+
+extern JsValue globalThis;
+
+enum Sev { Info, Warning, Error }
+enum Pos { BottomRight, BottomLeft, TopRight }
+
+int ROW_HEIGHT = 34;            // COMPACT_NOTIFICATION_ROW_HEIGHT (the release's density)
+int LINE_HEIGHT = 22;
+int MAX_WIDTH = 450;
+int MAX_TOASTS = 3;
+int CENTER_MAX_HEIGHT = 400;
+int MAX_MESSAGE_LENGTH = 1000;
+string ACCESSIBLE_HINT = "Inspect the response in the accessible view with Option+F2";
+string DND_KEY = "notifications.doNotDisturbMode";
+
+// A notification (INotificationViewItem) with the state of its toast.
+class Note {
+  Sev sev;
+  string message;               // raw (links still in markdown), single line
+  NotificationAction[] actions;
+  bool expanded;
+  bool progress = false;        // active infinite progress
+  bool closed = false;
+  // toast
+  HTMLElement? toast = null;    // .notification-toast-container
+  ListDom? toastList = null;
+  bool toastShown = false;
+  float purgeAt = 0.0;
+  bool hovered = false;
+  init(Sev sev, string message, NotificationAction[] actions) {
+    this.sev = sev;
+    this.message = message;
+    this.actions = actions;
+    this.expanded = actions.length > 0;
+  }
+}
+
+// The DOM of one NotificationsList (a monaco-list in a .notifications-list-container).
+class ListDom {
+  string id;
+  HTMLElement container;
+  HTMLElement offsetHelper;
+  HTMLElement list;
+  HTMLElement rows;
+  HTMLElement vScrollbar;
+  HTMLElement vSlider;
+  int focused = -1;
+  int scrollTop = 0;
+  int total = 0;
+  int viewport = 0;
+  init(string id, HTMLElement container, HTMLElement offsetHelper, HTMLElement list, HTMLElement rows, HTMLElement vScrollbar, HTMLElement vSlider) {
+    this.id = id;
+    this.container = container;
+    this.offsetHelper = offsetHelper;
+    this.list = list;
+    this.rows = rows;
+    this.vScrollbar = vScrollbar;
+    this.vSlider = vSlider;
+  }
+}
+
+// ---- state ----------------------------------------------------------------------------
+
+Note[] notes = [];
+int nextListId = 4001;
+bool dnd = false;
+Pos position = Pos.BottomRight;
+bool centerVisible = false;
+bool toastsVisible = false;
+int newCount = 0;
+int purgeTimer = -1;
+int fadeTimer = -1;
+int scrollbarTimer = -1;
+string bellText = "";
+Note[] noNotes = [];
+
+HTMLElement toastsRoot = el("div", "notifications-toasts");
+HTMLElement centerEl = el("div", "notifications-center");
+HTMLElement centerHeader = el("div", "notifications-center-header");
+HTMLElement centerTitle = el("span", "notifications-center-header-title");
+HTMLElement clearAllLabel = el("a", "action-label codicon codicon-notifications-clear-all");
+HTMLElement dndLabel = el("a", "action-label codicon codicon-notifications-do-not-disturb");
+HTMLElement positionLabel = el("a", "action-label codicon codicon-notifications-position");
+HTMLElement hideLabel = el("a", "action-label codicon codicon-notifications-hide");
+ListDom? centerList = null;
+
+// The rules a WorkbenchList injects for its id (list styles with the notifications background).
+string LIST_STYLE_TEMPLATE = ".monaco-list.@ID@ .monaco-list-rows { background: var(--vscode-notifications-background); }\n.monaco-list.@ID@:focus .monaco-list-row.focused { background-color: var(--vscode-list-focusBackground); }\n.monaco-list.@ID@:focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-list-focusBackground); }\n.monaco-list.@ID@:focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }\n.monaco-list.@ID@:focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); }\n.monaco-list.@ID@:focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-list-activeSelectionBackground); }\n.monaco-list.@ID@:focus .monaco-list-row.selected { color: var(--vscode-list-activeSelectionForeground); }\n.monaco-list.@ID@:focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }\n\n\t\t\t\t.monaco-drag-image.@ID@,\n\t\t\t\t.monaco-list.@ID@:focus .monaco-list-row.selected.focused { background-color: var(--vscode-list-activeSelectionBackground); }\n\t\t\t\n\n\t\t\t\t.monaco-drag-image.@ID@,\n\t\t\t\t.monaco-list.@ID@:focus .monaco-list-row.selected.focused { color: var(--vscode-list-activeSelectionForeground); }\n\t\t\t\n.monaco-list.@ID@ .monaco-list-row.focused .codicon { color:  var(--vscode-list-inactiveSelectionIconForeground); }\n.monaco-list.@ID@ .monaco-list-row.focused { background-color:  var(--vscode-list-inactiveFocusBackground); }\n.monaco-list.@ID@ .monaco-list-row.focused:is(:hover, .hovered) { background-color:  var(--vscode-list-inactiveFocusBackground); }\n.monaco-list.@ID@ .monaco-list-row.selected { background-color:  var(--vscode-list-inactiveSelectionBackground); }\n.monaco-list.@ID@ .monaco-list-row.selected:is(:hover, .hovered) { background-color:  var(--vscode-list-inactiveSelectionBackground); }\n.monaco-list.@ID@ .monaco-list-row.selected { color: var(--vscode-list-inactiveSelectionForeground); }\n.monaco-list.@ID@:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); }\n.monaco-list.@ID@:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { color:  var(--vscode-list-hoverForeground); }\n.monaco-list.@ID@:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px;}\n\n\t\t\t\t.monaco-drag-image.@ID@,\n\t\t\t\t.monaco-list.@ID@:focus .monaco-list-row.focused,\n\t\t\t\t.context-menu-visible .monaco-list.@ID@.last-focused .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n\t\t\t\n.monaco-list.@ID@ .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-list-inactiveFocusOutline)); outline-offset: -1px; }\n.monaco-list.@ID@ .monaco-list-row.selected { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }\n.monaco-list.@ID@ .monaco-list-row.focused { outline: 1px dotted var(--vscode-list-inactiveFocusOutline); outline-offset: -1px; }\n.monaco-list.@ID@ .monaco-list-row:is(:hover, .hovered) { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }\n\n\t\t\t\t.monaco-list.@ID@.drop-target,\n\t\t\t\t.monaco-list.@ID@ .monaco-list-rows.drop-target,\n\t\t\t\t.monaco-list.@ID@ .monaco-list-row.drop-target { background-color: var(--vscode-list-dropBackground) !important; color: inherit !important; }\n\t\t\t\n\n\t\t\t.monaco-list.@ID@ .monaco-list-rows.drop-target-before .monaco-list-row:first-child::before,\n\t\t\t.monaco-list.@ID@ .monaco-list-row.drop-target-before::before {\n\t\t\t\tcontent: \"\"; position: absolute; top: 0px; left: 0px; width: 100%; height: 1px;\n\t\t\t\tbackground-color: var(--vscode-list-dropBetweenBackground);\n\t\t\t}\n\n\t\t\t.monaco-list.@ID@ .monaco-list-rows.drop-target-after .monaco-list-row:last-child::after,\n\t\t\t.monaco-list.@ID@ .monaco-list-row.drop-target-after::after {\n\t\t\t\tcontent: \"\"; position: absolute; bottom: 0px; left: 0px; width: 100%; height: 1px;\n\t\t\t\tbackground-color: var(--vscode-list-dropBetweenBackground);\n\t\t\t}\n\n\t\t\t\t.monaco-table > .monaco-split-view2,\n\t\t\t\t.monaco-table > .monaco-split-view2 .monaco-sash.vertical::before,\n\t\t\t\t.monaco-enable-motion .monaco-table:hover > .monaco-split-view2,\n\t\t\t\t.monaco-enable-motion .monaco-table:hover > .monaco-split-view2 .monaco-sash.vertical::before {\n\t\t\t\t\tborder-color: var(--vscode-tree-tableColumnsBorder);\n\t\t\t\t}\n\n\t\t\t\t.monaco-enable-motion .monaco-table > .monaco-split-view2,\n\t\t\t\t.monaco-enable-motion .monaco-table > .monaco-split-view2 .monaco-sash.vertical::before {\n\t\t\t\t\tborder-color: transparent;\n\t\t\t\t}\n\t\t\t\n\n\t\t\t\t.monaco-table .monaco-list-row[data-parity=odd]:not(.focused):not(.selected):not(:hover) .monaco-table-tr,\n\t\t\t\t.monaco-table .monaco-list:not(:focus) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr,\n\t\t\t\t.monaco-table .monaco-list:not(.focused) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr {\n\t\t\t\t\tbackground-color: var(--vscode-tree-tableOddRowsBackground);\n\t\t\t\t}\n\t\t\t";
+
+// ---- helpers --------------------------------------------------------------------------
+
+HTMLElement mk(HTMLElement parent, string tag, string cls) {
+  return append(parent, el(tag, cls));
+}
+
+HTMLElement textNode(string s) {
+  return document.createTextNode(s) as JsValue as HTMLElement;
+}
+
+string px(int v) {
+  return v.toString() + "px";
+}
+
+Sev parseSev(string s) {
+  if (s == "error") {
+    return Sev.Error;
+  }
+  if (s == "warning") {
+    return Sev.Warning;
+  }
+  return Sev.Info;
+}
+
+string sevIcon(Sev s) {
+  return match(s) { Sev.Info => "codicon-info", Sev.Warning => "codicon-warning", Sev.Error => "codicon-error" };
+}
+
+string sevPrefix(Sev s, string label) {
+  return match(s) { Sev.Info => "Info: " + label, Sev.Warning => "Warning: " + label, Sev.Error => "Error: " + label };
+}
+
+int purgeTimeout(Sev s) {
+  return match(s) { Sev.Info => 10000, Sev.Warning => 12000, Sev.Error => 15000 };
+}
+
+bool sticky(Note n) {
+  return n.progress || (n.actions.length > 0 && n.sev == Sev.Error);
+}
+
+bool canCollapse(Note n) {
+  return n.actions.length == 0;
+}
+
+// NotificationViewItem.parseNotificationMessage: one line, at most 1000 characters.
+string cleanMessage(string message) {
+  string m = message;
+  if (m.length > MAX_MESSAGE_LENGTH) {
+    m = m.slice(0, MAX_MESSAGE_LENGTH) + "...";
+  }
+  m = m.split("\r\n").join(" ").split("\n").join(" ").split("\r").join(" ");
+  return m.trim();
+}
+
+int workbenchWidth() {
+  int w = windowWidth;
+  if (w <= 0) {
+    w = window.innerWidth as JsValue as int;
+  }
+  return w;
+}
+
+int workbenchHeight() {
+  int h = windowHeight;
+  if (h <= 0) {
+    h = window.innerHeight as JsValue as int;
+  }
+  return h;
+}
+
+int listWidth() {
+  int avail = workbenchWidth() - 16;
+  return if (avail < MAX_WIDTH) { avail } else { MAX_WIDTH };
+}
+
+bool hasDomFocus(HTMLElement node) {
+  HTMLElement? a = document.activeElement;
+  if (a == null) {
+    return false;
+  }
+  return node.contains(a);
+}
+
+// ---- message rendering (NotificationMessageRenderer, parseLinkedText) -----------------
+
+bool isLinkHref(string href) {
+  return href.startsWith("http://") || href.startsWith("https://") || href.startsWith("command:") || href.startsWith("file:");
+}
+
+// <span>text <a href title tabindex=0>label</a> …</span>
+HTMLElement renderMessage(string message) {
+  HTMLElement span = el("span", "");
+  int start = 0;
+  int i = 0;
+  int n = message.length;
+  while (i < n) {
+    // '[' (91)
+    if (message.charCodeAt(i) == 91) {
+      int close = message.indexOf("](", i + 1);
+      if (close > i + 1) {
+        int end = message.indexOf(")", close + 2);
+        if (end > close + 2) {
+          string inner = message.slice(close + 2, end).trim();
+          string href = inner;
+          string title = "";
+          int sp = inner.indexOf(" ");
+          if (sp > 0) {
+            href = inner.slice(0, sp);
+            string t = inner.slice(sp + 1).trim();
+            if (t.length >= 2 && (t.startsWith("\"") || t.startsWith("'"))) {
+              title = t.slice(1, t.length - 1);
+            }
+          }
+          string label = message.slice(i + 1, close);
+          if (isLinkHref(href) && label.indexOf("]") < 0) {
+            if (i > start) {
+              span.appendChild(textNode(message.slice(start, i)));
+            }
+            if (title.length == 0) {
+              title = if (href.startsWith("command:")) { "Click to execute command '" + href.slice(8) + "'" } else { href };
+            }
+            HTMLElement a = mk(span, "a", "");
+            a.setAttribute("href", href);
+            a.setAttribute("title", title);
+            a.tabIndex = 0;
+            a.textContent = label;
+            i = end + 1;
+            start = i;
+            continue;
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  if (n > start) {
+    span.appendChild(textNode(message.slice(start, n)));
+  }
+  return span;
+}
+
+void openLink(string href) {
+  if (href.startsWith("command:")) {
+    string rest = href.slice(8);
+    int q = rest.indexOf("?");
+    if (q >= 0) {
+      string id = rest.slice(0, q);
+      JsValue arg = null as JsValue;
+      try {
+        arg = globalThis.JSON.parse(globalThis.decodeURIComponent(rest.slice(q + 1)));
+      } catch (JsValue e) {
+      }
+      executeCommand(id, arg);
+    } else {
+      executeCommand(rest, null as JsValue);
+    }
+    return;
+  }
+  globalThis.open(href);
+}
+
+// ---- lists ----------------------------------------------------------------------------
+
+ListDom createList(HTMLElement parent, string ariaLabel, bool center) {
+  string id = "list_id_" + nextListId.toString();
+  nextListId = nextListId + 1;
+  HTMLElement container = mk(parent, "div", "notifications-list-container");
+  HTMLElement offsetHelper = mk(container, "div", "notification-offset-helper");
+  HTMLElement list = mk(container, "div", "monaco-list " + id + " mouse-support selection-none");
+  list.tabIndex = 0;
+  list.setAttribute("role", "list");
+  list.setAttribute("aria-label", ariaLabel);
+  list.setAttribute("aria-multiselectable", "true");
+  if (center) {
+    list.style.maxHeight = px(CENTER_MAX_HEIGHT);
+  }
+  HTMLElement scrollable = mk(list, "div", "monaco-scrollable-element  mac");
+  scrollable.setAttribute("role", "presentation");
+  scrollable.style.position = "relative";
+  scrollable.style.overflow = "hidden";
+  HTMLElement rows = mk(scrollable, "div", "monaco-list-rows");
+  rows.style.transform = "translate3d(0px, 0px, 0px)";
+  rows.style.overflow = "hidden";
+  rows.style.setProperty("contain", "strict");
+  rows.style.left = "0px";
+  rows.style.top = "0px";
+  HTMLElement hBar = mk(scrollable, "div", "invisible scrollbar horizontal");
+  hBar.setAttribute("role", "presentation");
+  hBar.setAttribute("aria-hidden", "true");
+  hBar.setAttribute("style", "position: absolute; width: 0px; height: 8px; left: 0px; bottom: 0px;");
+  HTMLElement hSlider = mk(hBar, "div", "slider");
+  hSlider.setAttribute("style", "position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; width: 0px;");
+  HTMLElement vBar = mk(scrollable, "div", "invisible scrollbar vertical");
+  vBar.setAttribute("role", "presentation");
+  vBar.setAttribute("aria-hidden", "true");
+  vBar.setAttribute("style", "position: absolute; width: " + (if (center) { "8px" } else { "0px" }) + "; height: 0px; right: 0px; top: 0px;");
+  HTMLElement vSlider = mk(vBar, "div", "slider");
+  vSlider.setAttribute("style", "position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; height: 0px;");
+  mk(scrollable, "div", "shadow");
+  mk(scrollable, "div", "shadow");
+  mk(scrollable, "div", "shadow");
+  HTMLElement style = mk(list, "style", "");
+  style.setAttribute("type", "text/css");
+  style.setAttribute("media", "screen");
+  style.textContent = LIST_STYLE_TEMPLATE.split("@ID@").join(id);
+  container.style.width = px(listWidth());
+  return new ListDom(id, container, offsetHelper, list, rows, vBar, vSlider);
+}
+
+// NotificationsListDelegate.getHeight: collapsed is one row; expanded adds the message overflow
+// and a details row for buttons.
+int rowHeight(ListDom d, Note n) {
+  if (!n.expanded) {
+    return ROW_HEIGHT;
+  }
+  int h = ROW_HEIGHT;
+  int actions = 0;
+  if (!n.progress) {
+    actions = actions + 1;
+  }
+  if (canCollapse(n)) {
+    actions = actions + 1;
+  }
+  int less = if (actions > 1) { (actions - 1) * 4 } else { 0 };
+  d.offsetHelper.style.width = px(450 - (10 + 30 + actions * 30 - less));
+  d.offsetHelper.appendChild(renderMessage(n.message));
+  int oh = d.offsetHelper.offsetHeight as JsValue as int;
+  int sh = d.offsetHelper.scrollHeight as JsValue as int;
+  int preferred = if (oh > sh) { oh } else { sh };
+  clearNode(d.offsetHelper);
+  if (preferred > LINE_HEIGHT) {
+    h = h + preferred - LINE_HEIGHT;
+  }
+  if (n.actions.length > 0) {
+    h = h + ROW_HEIGHT;
+  }
+  if (h == ROW_HEIGHT) {
+    n.expanded = false;
+  }
+  return h;
+}
+
+HTMLElement actionItem(HTMLElement ul, string icon, string aria, bool first) {
+  HTMLElement li = mk(ul, "li", "action-item");
+  li.setAttribute("role", "presentation");
+  li.setAttribute("custom-hover", "true");
+  HTMLElement a = mk(li, "a", "action-label codicon " + icon);
+  a.setAttribute("role", "button");
+  a.setAttribute("aria-label", aria);
+  a.tabIndex = -1;
+  return li;
+}
+
+string rowAria(Note n) {
+  return sevPrefix(n.sev, n.message + ", notification, " + ACCESSIBLE_HINT);
+}
+
+// NotificationRenderer.renderTemplate + NotificationTemplateRenderer.render.
+HTMLElement renderRow(ListDom d, Note n, int index, int count, int top, int height) {
+  HTMLElement row = el("div", if (index == d.focused) { "monaco-list-row focused" } else { "monaco-list-row" });
+  row.setAttribute("role", "dialog");
+  row.setAttribute("data-index", index.toString());
+  if (index == count - 1) {
+    row.setAttribute("data-last-element", "true");
+  } else {
+    row.setAttribute("data-last-element", "false");
+  }
+  row.setAttribute("data-parity", if (index % 2 == 0) { "even" } else { "odd" });
+  row.setAttribute("aria-setsize", count.toString());
+  row.setAttribute("aria-posinset", (index + 1).toString());
+  row.id = d.id + "_" + index.toString();
+  row.setAttribute("aria-selected", "false");
+  row.setAttribute("aria-label", rowAria(n));
+  row.setAttribute("draggable", "false");
+  row.style.top = px(top);
+  row.style.height = px(height);
+
+  HTMLElement item = mk(row, "div", if (n.expanded) { "notification-list-item expanded" } else { "notification-list-item" });
+  HTMLElement details = mk(item, "div", "notification-list-item-details-row");
+  HTMLElement source = mk(details, "div", "notification-list-item-source");
+  source.setAttribute("custom-hover", "true");
+  HTMLElement buttons = mk(details, "div", "notification-list-item-buttons-container");
+  if (n.expanded) {
+    for (int i = 0; i < n.actions.length; i++) {
+      HTMLElement b = mk(buttons, "a", if (i > 0) { "monaco-button secondary monaco-text-button" } else { "monaco-button monaco-text-button" });
+      b.tabIndex = 0;
+      b.setAttribute("role", "button");
+      if (i > 0) {
+        b.setAttribute("style", "color: var(--vscode-button-secondaryForeground); background-color: var(--vscode-button-secondaryBackground); border: 1px solid var(--vscode-button-secondaryBorder);");
+      } else {
+        b.setAttribute("style", "color: var(--vscode-button-foreground); background-color: var(--vscode-button-background); border: 1px solid var(--vscode-button-border);");
+      }
+      b.setAttribute("custom-hover", "true");
+      b.textContent = n.actions[i].label;
+    }
+  }
+
+  HTMLElement main = mk(item, "div", "notification-list-item-main-row");
+  mk(main, "div", "notification-list-item-icon codicon " + sevIcon(n.sev));
+  HTMLElement message = mk(main, "div", "notification-list-item-message");
+  message.setAttribute("custom-hover", "true");
+  message.appendChild(renderMessage(n.message));
+  HTMLElement tbc = mk(main, "div", "notification-list-item-toolbar-container");
+  HTMLElement bar = mk(tbc, "div", "monaco-action-bar");
+  HTMLElement ul = mk(bar, "ul", "actions-container");
+  ul.setAttribute("role", "toolbar");
+  ul.setAttribute("aria-label", "Notification Actions");
+
+  HTMLElement progress = mk(row, "div", if (n.progress) { "monaco-progress-container active infinite" } else { "monaco-progress-container done" });
+  progress.setAttribute("role", "progressbar");
+  progress.setAttribute("aria-valuemin", "0");
+  progress.setAttribute("aria-label", "Progress");
+  HTMLElement bit = mk(progress, "div", "progress-bit");
+  if (n.progress) {
+    progress.setAttribute("aria-hidden", "false");
+    progress.style.display = "block";
+    bit.setAttribute("style", "background-color: var(--vscode-progressBar-background); width: 2%; opacity: 1;");
+  } else {
+    progress.setAttribute("aria-hidden", "true");
+    progress.style.display = "none";
+    bit.setAttribute("style", "background-color: var(--vscode-progressBar-background); width: inherit; opacity: 1;");
+  }
+
+  d.rows.appendChild(row);
+
+  // Toolbar: expand/collapse when it reveals something, then close unless in progress.
+  bool showToggle = false;
+  if (canCollapse(n)) {
+    if (n.expanded) {
+      showToggle = true;
+    } else {
+      int sw = message.scrollWidth as JsValue as int;
+      int cw = message.clientWidth as JsValue as int;
+      showToggle = sw > cw;
+    }
+  }
+  bool first = true;
+  if (showToggle) {
+    if (n.expanded) {
+      actionItem(ul, "codicon-notifications-collapse", "Collapse Notification (←)", first);
+    } else {
+      actionItem(ul, "codicon-notifications-expand", "Expand Notification (→)", first);
+    }
+    first = false;
+  }
+  if (!n.progress) {
+    actionItem(ul, "codicon-notifications-clear", "Clear Notification (⌘Backspace)", first);
+  }
+  if (showToggle && !n.expanded) {
+    message.removeAttribute("title");
+  }
+  return row;
+}
+
+// updateNotificationsList: re-renders every row of a list (lists hold a handful of rows).
+void renderList(ListDom d, Note[] ns) {
+  clearNode(d.rows);
+  d.container.style.width = px(listWidth());
+  int count = ns.length;
+  if (d.focused >= count) {
+    d.focused = count - 1;
+  }
+  int top = 0;
+  for (int i = 0; i < count; i++) {
+    int h = rowHeight(d, ns[i]);
+    renderRow(d, ns[i], i, count, top, h);
+    top = top + h;
+  }
+  d.total = top;
+  d.rows.style.height = px(top);
+  if (d.focused >= 0) {
+    d.list.setAttribute("aria-activedescendant", d.id + "_" + d.focused.toString());
+    d.list.classList.add("element-focused");
+  } else {
+    d.list.removeAttribute("aria-activedescendant");
+    d.list.classList.remove("element-focused");
+  }
+  layoutScroll(d);
+}
+
+void layoutScroll(ListDom d) {
+  int max = d.total;
+  if (d.list.style.maxHeight.length > 0) {
+    int cap = centerMaxHeight();
+    d.list.style.maxHeight = px(cap);
+    if (max > cap) {
+      max = cap;
+    }
+  }
+  d.viewport = max;
+  int limit = d.total - d.viewport;
+  if (d.scrollTop > limit) {
+    d.scrollTop = limit;
+  }
+  if (d.scrollTop < 0) {
+    d.scrollTop = 0;
+  }
+  int st = d.scrollTop;
+  d.rows.style.top = px(0 - st);
+  d.vScrollbar.style.height = px(d.viewport);
+  int slider = d.viewport;
+  int sliderTop = 0;
+  if (d.total > d.viewport && d.total > 0) {
+    slider = (d.viewport * d.viewport) / d.total;
+    if (slider < 20) {
+      slider = 20;
+    }
+    sliderTop = (st * (d.viewport - slider)) / (d.total - d.viewport);
+  }
+  d.vSlider.style.height = px(slider);
+  d.vSlider.style.transform = "translate3d(0px, " + px(sliderTop) + ", 0px)";
+}
+
+int centerMaxHeight() {
+  int avail = workbenchHeight() - 35 - 22 - 22 - 24;
+  return if (avail < CENTER_MAX_HEIGHT) { avail } else { CENTER_MAX_HEIGHT };
+}
+
+void setFocused(ListDom d, int index) {
+  if (d.focused == index) {
+    return;
+  }
+  JsValue rows = d.rows.children as JsValue;
+  int n = rows.length as JsValue as int;
+  if (d.focused >= 0 && d.focused < n) {
+    HTMLElement r = rows[d.focused] as JsValue as HTMLElement;
+    r.classList.remove("focused");
+  }
+  d.focused = index;
+  if (index >= 0 && index < n) {
+    HTMLElement r = rows[index] as JsValue as HTMLElement;
+    r.classList.add("focused");
+    d.list.setAttribute("aria-activedescendant", r.id);
+    d.list.classList.add("element-focused");
+    revealRow(d, r);
+  } else {
+    d.list.removeAttribute("aria-activedescendant");
+    d.list.classList.remove("element-focused");
+  }
+}
+
+void revealRow(ListDom d, HTMLElement r) {
+  int top = parseInt(r.style.top, 10);
+  int h = parseInt(r.style.height, 10);
+  int st = d.scrollTop;
+  if (top < st) {
+    d.scrollTop = top;
+  } else if (top + h > st + d.viewport) {
+    d.scrollTop = top + h - d.viewport;
+  }
+  if (d.scrollTop != st) {
+    layoutScroll(d);
+  }
+}
+
+extern int parseInt(string s, int radix);
+
+// ---- model ----------------------------------------------------------------------------
+
+Note addNote(Sev sev, string message, NotificationAction[] actions, bool progress) {
+  string m = cleanMessage(message);
+  // A notification identical to a visible one replaces it (NotificationsModel dedupe).
+  if (actions.length == 0 && !progress) {
+    for (int i = 0; i < notes.length; i++) {
+      Note o = notes[i];
+      if (o.sev == sev && o.message == m && o.actions.length == 0 && !o.progress) {
+        removeNote(o);
+        break;
+      }
+    }
+  }
+  Note n = new Note(sev, m, actions);
+  n.progress = progress;
+  Note[] next = [n];
+  for (Note o of notes) {
+    next.push(o);
+  }
+  notes = next;
+  if (!centerVisible) {
+    newCount = newCount + 1;
+  }
+  if (centerVisible) {
+    renderCenter();
+  } else if (!dnd || sev == Sev.Error) {
+    addToast(n);
+  }
+  updateBell();
+  return n;
+}
+
+void removeNote(Note n) {
+  if (n.closed) {
+    return;
+  }
+  n.closed = true;
+  int i = notes.indexOf(n);
+  if (i >= 0) {
+    notes.splice(i, 1);
+  }
+  if (newCount > 0) {
+    newCount = newCount - 1;
+  }
+  removeToast(n);
+  if (centerVisible) {
+    bool hadFocus = hasDomFocus(centerEl);
+    if (notes.length == 0) {
+      hideCenter();
+    } else {
+      renderCenter();
+      ListDom d = centerList as JsValue as ListDom;
+      if (hadFocus) {
+        d.list.focus();
+      }
+    }
+  }
+  updateBell();
+}
+
+void rerender(Note n) {
+  if (n.toastList != null) {
+    ListDom d = n.toastList as JsValue as ListDom;
+    renderList(d, [n]);
+    layoutToasts();
+  }
+  if (centerVisible) {
+    renderCenter();
+  }
+}
+
+void setExpanded(Note n, bool expanded) {
+  if (expanded && !canCollapse(n)) {
+    return;
+  }
+  if (!expanded && !canCollapse(n)) {
+    return;
+  }
+  if (n.expanded == expanded) {
+    return;
+  }
+  n.expanded = expanded;
+  rerender(n);
+}
+
+void runAction(Note n, int index) {
+  if (index < 0 || index >= n.actions.length) {
+    return;
+  }
+  NotificationAction a = n.actions[index];
+  removeNote(n);
+  a.run();
+}
+
+// ---- toasts ---------------------------------------------------------------------------
+
+void addToast(Note n) {
+  if (!toastsRoot.isConnected) {
+    append(workbench, toastsRoot);
+  }
+  HTMLElement container = el("div", "notification-toast-container");
+  container.setAttribute("style", "");
+  HTMLElement? first = toastsRoot.firstChild as JsValue as HTMLElement?;
+  toastsRoot.insertBefore(container, first);
+  HTMLElement toast = mk(container, "div", "notification-toast");
+  toast.setAttribute("style", "background: var(--vscode-notifications-background); border: 1px solid var(--vscode-notificationToast-border);");
+  string aria = sevPrefix(n.sev, n.message + ", notification");
+  ListDom d = createList(toast, aria, false);
+  n.toast = container;
+  n.toastList = d;
+  n.purgeAt = now() + (purgeTimeout(n.sev) as JsValue as float);
+  if (!toastsVisible) {
+    toastsVisible = true;
+    toastsRoot.classList.add("visible");
+    setContextBool("notificationToastsVisible", true);
+  }
+  renderList(d, [n]);
+  layoutToasts();
+  // Force a layout so the fade-in transition runs.
+  int h = toast.offsetHeight as JsValue as int;
+  if (h >= 0) {
+    toast.classList.add("notification-fade-in");
+  }
+  if (fadeTimer >= 0) {
+    clearTimeout(fadeTimer);
+  }
+  fadeTimer = setTimeout(() => { finishFades(); }, 350);
+  schedulePurge();
+  updateBell();
+}
+
+void finishFades() {
+  fadeTimer = -1;
+  JsValue list = toastsRoot.querySelectorAll(".notification-toast.notification-fade-in") as JsValue;
+  int n = list.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    HTMLElement t = list[i] as JsValue as HTMLElement;
+    t.classList.remove("notification-fade-in");
+    t.classList.add("notification-fade-in-done");
+  }
+}
+
+void removeToast(Note n) {
+  if (n.toast == null) {
+    return;
+  }
+  HTMLElement c = n.toast as JsValue as HTMLElement;
+  bool hadFocus = hasDomFocus(c);
+  c.remove();
+  n.toast = null;
+  n.toastList = null;
+  n.toastShown = false;
+  n.hovered = false;
+  Note[] live = toastNotes();
+  if (live.length == 0) {
+    hideToastsRoot();
+  } else {
+    layoutToasts();
+    if (hadFocus) {
+      ListDom d = live[0].toastList as JsValue as ListDom;
+      d.list.focus();
+    }
+  }
+  updateBell();
+}
+
+Note[] toastNotes() {
+  Note[] r = [];
+  for (Note n of notes) {
+    if (n.toast != null) {
+      r.push(n);
+    }
+  }
+  return r;
+}
+
+void hideToastsRoot() {
+  if (toastsVisible) {
+    toastsVisible = false;
+    toastsRoot.classList.remove("visible");
+    setContextBool("notificationToastsVisible", false);
+  }
+}
+
+void removeAllToasts() {
+  for (Note n of notes) {
+    if (n.toast != null) {
+      HTMLElement c = n.toast as JsValue as HTMLElement;
+      c.remove();
+      n.toast = null;
+      n.toastList = null;
+      n.toastShown = false;
+      n.hovered = false;
+    }
+  }
+  hideToastsRoot();
+  updateBell();
+}
+
+// layoutContainer: at most 3 toasts, the first gets the full height, more share 61.8% of it.
+void layoutToasts() {
+  int height = workbenchHeight() - 22 - 22 - 24;
+  int single = height;
+  int multiple = globalThis.Math.round((height as JsValue as float) * 0.618) as JsValue as int;
+  Note[] ts = toastNotes();
+  int width = listWidth();
+  for (Note n of ts) {
+    HTMLElement c = n.toast as JsValue as HTMLElement;
+    c.style.opacity = "0";
+    c.style.display = "";
+    ListDom d = n.toastList as JsValue as ListDom;
+    d.container.style.width = px(width);
+  }
+  int visible = 0;
+  for (Note n of ts) {
+    HTMLElement c = n.toast as JsValue as HTMLElement;
+    int h = c.offsetHeight as JsValue as int;
+    single = single - h;
+    multiple = multiple - h;
+    bool show = false;
+    if (visible == MAX_TOASTS) {
+      show = false;
+    } else if ((visible == 0 && single >= 0) || (visible > 0 && multiple >= 0)) {
+      show = true;
+    }
+    c.style.display = if (show) { "" } else { "none" };
+    c.style.opacity = "";
+    if (c.getAttribute("style") == "") {
+      c.setAttribute("style", "");
+    }
+    n.toastShown = show;
+    if (show) {
+      visible = visible + 1;
+    }
+  }
+}
+
+// One timer for every toast: purge the ones whose time ran out, unless sticky, focused or
+// under the mouse, or the window is in the background.
+void schedulePurge() {
+  if (purgeTimer >= 0) {
+    clearTimeout(purgeTimer);
+    purgeTimer = -1;
+  }
+  float next = 0.0;
+  for (Note n of notes) {
+    if (n.toast != null && (next == 0.0 || n.purgeAt < next)) {
+      next = n.purgeAt;
+    }
+  }
+  if (next == 0.0) {
+    return;
+  }
+  int wait = globalThis.Math.ceil(next - now()) as JsValue as int;
+  if (wait < 0) {
+    wait = 0;
+  }
+  purgeTimer = setTimeout(() => { purgeToasts(); }, wait + 1);
+}
+
+void purgeToasts() {
+  purgeTimer = -1;
+  float t = now();
+  bool windowFocused = document.hasFocus() as JsValue as bool;
+  Note[] due = [];
+  for (Note n of notes) {
+    if (n.toast != null && n.purgeAt <= t) {
+      HTMLElement c = n.toast as JsValue as HTMLElement;
+      if (!windowFocused || sticky(n) || n.hovered || hasDomFocus(c)) {
+        n.purgeAt = t + (purgeTimeout(n.sev) as JsValue as float);
+      } else {
+        due.push(n);
+      }
+    }
+  }
+  for (Note n of due) {
+    removeToast(n);
+  }
+  schedulePurge();
+}
+
+Note? noteForToast(HTMLElement? node) {
+  if (node == null) {
+    return null;
+  }
+  HTMLElement t = node as JsValue as HTMLElement;
+  HTMLElement? c = t.closest(".notification-toast-container");
+  if (c == null) {
+    return null;
+  }
+  for (Note n of notes) {
+    if (n.toast != null && n.toast == c) {
+      return n;
+    }
+  }
+  return null;
+}
+
+Note? focusedToast() {
+  for (Note n of notes) {
+    if (n.toast != null) {
+      HTMLElement c = n.toast as JsValue as HTMLElement;
+      if (hasDomFocus(c)) {
+        return n;
+      }
+    }
+  }
+  return null;
+}
+
+void focusToast(Note n) {
+  ListDom d = n.toastList as JsValue as ListDom;
+  setFocused(d, 0);
+  d.list.focus();
+}
+
+void focusToastAt(int delta, bool absolute) {
+  Note[] ts = [];
+  for (Note n of toastNotes()) {
+    if (n.toastShown) {
+      ts.push(n);
+    }
+  }
+  if (ts.length == 0) {
+    return;
+  }
+  Note? cur = focusedToast();
+  int i = if (cur == null) { -1 } else { ts.indexOf(cur as JsValue as Note) };
+  int target = 0;
+  if (absolute) {
+    target = if (delta < 0) { 0 } else { ts.length - 1 };
+  } else if (i < 0) {
+    target = 0;
+  } else {
+    target = i + delta;
+    if (target < 0 || target >= ts.length) {
+      return;
+    }
+  }
+  focusToast(ts[target]);
+}
+
+// ---- center ---------------------------------------------------------------------------
+
+void buildCenter() {
+  if (centerList != null) {
+    return;
+  }
+  centerEl.setAttribute("style", "border: 1px solid var(--vscode-notificationCenter-border);");
+  append(centerEl, centerHeader);
+  centerHeader.setAttribute("style", "color: var(--vscode-notificationCenterHeader-foreground); background: var(--vscode-notificationCenterHeader-background);");
+  append(centerHeader, centerTitle);
+  HTMLElement tb = mk(centerHeader, "div", "notifications-center-header-toolbar");
+  HTMLElement bar = mk(tb, "div", "monaco-action-bar");
+  HTMLElement ul = mk(bar, "ul", "actions-container");
+  ul.setAttribute("role", "toolbar");
+  ul.setAttribute("aria-label", "Notification Center Actions");
+
+  HTMLElement li1 = mk(ul, "li", "action-item");
+  li1.setAttribute("role", "presentation");
+  li1.setAttribute("custom-hover", "true");
+  append(li1, clearAllLabel);
+  clearAllLabel.setAttribute("role", "button");
+  clearAllLabel.setAttribute("aria-label", "Clear All Notifications");
+
+  dropdownItem(ul, dndLabel, "Configure Do Not Disturb...");
+  dropdownItem(ul, positionLabel, "Configure Notifications Position...");
+
+  HTMLElement li4 = mk(ul, "li", "action-item");
+  li4.setAttribute("role", "presentation");
+  li4.setAttribute("custom-hover", "true");
+  append(li4, hideLabel);
+  hideLabel.setAttribute("role", "button");
+  hideLabel.setAttribute("aria-label", "Hide Notifications (Escape)");
+  hideLabel.tabIndex = -1;
+
+  centerList = createList(centerEl, "Notifications Center", true);
+  hookCenter();
+}
+
+void dropdownItem(HTMLElement ul, HTMLElement label, string aria) {
+  HTMLElement li = mk(ul, "li", "action-item");
+  li.setAttribute("role", "presentation");
+  HTMLElement dd = mk(li, "div", "monaco-dropdown");
+  HTMLElement dl = mk(dd, "div", "dropdown-label");
+  append(dl, label);
+  label.setAttribute("role", "button");
+  label.setAttribute("aria-haspopup", "true");
+  label.setAttribute("aria-expanded", "false");
+  label.setAttribute("aria-label", aria);
+  label.setAttribute("custom-hover", "true");
+  label.setAttribute("aria-disabled", "false");
+  label.tabIndex = -1;
+}
+
+void updateCenterTitle() {
+  bool canClear = false;
+  for (Note n of notes) {
+    if (!n.progress) {
+      canClear = true;
+      break;
+    }
+  }
+  centerTitle.textContent = if (notes.length == 0) { "No new notifications" } else { "Notifications" };
+  if (canClear) {
+    clearAllLabel.classList.remove("disabled");
+    clearAllLabel.removeAttribute("aria-disabled");
+    clearAllLabel.tabIndex = 0;
+    dndLabel.tabIndex = -1;
+  } else {
+    clearAllLabel.classList.add("disabled");
+    clearAllLabel.setAttribute("aria-disabled", "true");
+    clearAllLabel.tabIndex = -1;
+    dndLabel.tabIndex = 0;
+  }
+}
+
+void renderCenter() {
+  ListDom d = centerList as JsValue as ListDom;
+  updateCenterTitle();
+  renderList(d, notes);
+}
+
+void showCenter() {
+  if (centerVisible) {
+    ListDom d = centerList as JsValue as ListDom;
+    if (d.focused < 0 && notes.length > 0) {
+      setFocused(d, 0);
+    }
+    d.list.focus();
+    return;
+  }
+  buildCenter();
+  if (!centerEl.isConnected) {
+    append(workbench, centerEl);
+  }
+  // The toasts make way for the center.
+  removeAllToasts();
+  centerVisible = true;
+  newCount = 0;
+  applyPosition();
+  centerEl.classList.add("visible");
+  ListDom d = centerList as JsValue as ListDom;
+  d.focused = if (notes.length > 0) { 0 } else { -1 };
+  d.scrollTop = 0;
+  renderCenter();
+  d.list.classList.add("last-focused");
+  d.list.focus();
+  setContextBool("notificationCenterVisible", true);
+  updateBell();
+}
+
+void hideCenter() {
+  if (!centerVisible) {
+    return;
+  }
+  bool hadFocus = hasDomFocus(centerEl);
+  centerVisible = false;
+  centerEl.classList.remove("visible");
+  setContextBool("notificationCenterVisible", false);
+  setContextBool("notificationFocus", false);
+  updateBell();
+  if (hadFocus) {
+    focusEditor();
+  }
+}
+
+void focusEditor() {
+  HTMLElement? ta = document.querySelector(".part.editor .monaco-editor textarea");
+  if (ta != null) {
+    HTMLElement t = ta as JsValue as HTMLElement;
+    t.focus();
+  }
+}
+
+void toggleCenter() {
+  if (centerVisible) {
+    hideCenter();
+  } else {
+    showCenter();
+  }
+}
+
+void clearAll() {
+  hideCenter();
+  Note[] all = [];
+  for (Note n of notes) {
+    if (!n.progress) {
+      all.push(n);
+    }
+  }
+  for (Note n of all) {
+    removeNote(n);
+  }
+}
+
+void centerMove(int delta, bool absolute) {
+  if (!centerVisible || notes.length == 0) {
+    return;
+  }
+  ListDom d = centerList as JsValue as ListDom;
+  int target = d.focused + delta;
+  if (absolute) {
+    target = if (delta < 0) { 0 } else { notes.length - 1 };
+  }
+  if (target < 0) {
+    target = 0;
+  }
+  if (target >= notes.length) {
+    target = notes.length - 1;
+  }
+  setFocused(d, target);
+}
+
+void applyPosition() {
+  string cls = match(position) { Pos.BottomRight => "bottom-right", Pos.BottomLeft => "bottom-left", Pos.TopRight => "top-right" };
+  for (HTMLElement e of [toastsRoot, centerEl]) {
+    e.classList.remove("bottom-right");
+    e.classList.remove("bottom-left");
+    e.classList.remove("top-right");
+    e.classList.add(cls);
+  }
+}
+
+void setPosition(Pos p) {
+  position = p;
+  applyPosition();
+}
+
+// ---- the focused notification (NotificationFocusedContext) ----------------------------
+
+Note? focusedNote() {
+  if (centerVisible) {
+    ListDom d = centerList as JsValue as ListDom;
+    if (hasDomFocus(d.list) && d.focused >= 0 && d.focused < notes.length) {
+      return notes[d.focused];
+    }
+  }
+  return focusedToast();
+}
+
+void withFocused(int what) {
+  Note? f = focusedNote();
+  if (f == null) {
+    return;
+  }
+  Note n = f as JsValue as Note;
+  if (what == 0) {
+    if (!n.progress) {
+      removeNote(n);
+    }
+  } else if (what == 1) {
+    setExpanded(n, true);
+  } else if (what == 2) {
+    setExpanded(n, false);
+  } else if (what == 3) {
+    setExpanded(n, !n.expanded);
+  } else if (what == 4) {
+    runAction(n, 0);
+  }
+}
+
+// ---- events (delegated) ---------------------------------------------------------------
+
+// Clicks inside a notification row: toolbar actions, buttons, message links.
+bool handleRowClick(Note n, HTMLElement target, Event e) {
+  HTMLElement? link = target.closest("a[href]");
+  if (link != null) {
+    HTMLElement a = link as JsValue as HTMLElement;
+    string? href = a.getAttribute("href");
+    e.preventDefault();
+    e.stopPropagation();
+    if (href != null) {
+      openLink(href as JsValue as string);
+    }
+    return true;
+  }
+  HTMLElement? button = target.closest("a.monaco-button");
+  if (button != null) {
+    HTMLElement b = button as JsValue as HTMLElement;
+    JsValue p = b.parentElement as JsValue;
+    JsValue kids = p.children;
+    int count = kids.length as JsValue as int;
+    for (int i = 0; i < count; i++) {
+      if ((kids[i] as JsValue as HTMLElement) == b) {
+        e.preventDefault();
+        e.stopPropagation();
+        runAction(n, i);
+        return true;
+      }
+    }
+    return true;
+  }
+  HTMLElement? label = target.closest("a.action-label");
+  if (label != null) {
+    HTMLElement a = label as JsValue as HTMLElement;
+    e.preventDefault();
+    e.stopPropagation();
+    if (a.classList.contains("codicon-notifications-clear")) {
+      removeNote(n);
+    } else if (a.classList.contains("codicon-notifications-expand")) {
+      setExpanded(n, true);
+    } else if (a.classList.contains("codicon-notifications-collapse")) {
+      setExpanded(n, false);
+    }
+    return true;
+  }
+  return false;
+}
+
+void hookToasts() {
+  toastsRoot.addEventListener("mousedown", (Event e) => {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return;
+    }
+    HTMLElement target = t as JsValue as HTMLElement;
+    if (target.closest("a.action-label") != null) {
+      e.preventDefault();
+    }
+  });
+  toastsRoot.addEventListener("click", (Event e) => {
+    HTMLElement? t = eventTarget(e);
+    Note? f = noteForToast(t);
+    if (t == null || f == null) {
+      return;
+    }
+    Note n = f as JsValue as Note;
+    if (!handleRowClick(n, t as JsValue as HTMLElement, e)) {
+      ListDom d = n.toastList as JsValue as ListDom;
+      setFocused(d, 0);
+    }
+  });
+  toastsRoot.addEventListener("dblclick", (Event e) => {
+    HTMLElement? t = eventTarget(e);
+    Note? f = noteForToast(t);
+    if (f == null) {
+      return;
+    }
+    HTMLElement target = t as JsValue as HTMLElement;
+    if (target.closest("a") != null) {
+      return;
+    }
+    Note n = f as JsValue as Note;
+    setExpanded(n, !n.expanded);
+  });
+  toastsRoot.addEventListener("mouseover", (Event e) => {
+    Note? f = noteForToast(eventTarget(e));
+    if (f != null) {
+      Note n = f as JsValue as Note;
+      n.hovered = true;
+    }
+  });
+  toastsRoot.addEventListener("mouseout", (Event e) => {
+    Note? f = noteForToast(eventTarget(e));
+    if (f != null) {
+      Note n = f as JsValue as Note;
+      n.hovered = false;
+    }
+  });
+  toastsRoot.addEventListener("transitionend", (Event e) => {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return;
+    }
+    HTMLElement target = t as JsValue as HTMLElement;
+    if (target.classList.contains("notification-fade-in")) {
+      target.classList.remove("notification-fade-in");
+      target.classList.add("notification-fade-in-done");
+    }
+  });
+  toastsRoot.addEventListener("focusin", (Event e) => { setContextBool("notificationFocus", true); });
+  toastsRoot.addEventListener("focusout", (Event e) => {
+    setContextBool("notificationFocus", false);
+    // The list keeps no focused row once DOM focus leaves it.
+    Note? f = noteForToast(eventTarget(e));
+    if (f != null && (document.hasFocus() as JsValue as bool)) {
+      Note n = f as JsValue as Note;
+      if (n.toastList != null) {
+        ListDom d = n.toastList as JsValue as ListDom;
+        setFocused(d, -1);
+      }
+    }
+  });
+}
+
+void hookCenter() {
+  ListDom d = centerList as JsValue as ListDom;
+  centerEl.addEventListener("mousedown", (Event e) => {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return;
+    }
+    HTMLElement target = t as JsValue as HTMLElement;
+    if (target.closest("a.action-label") != null) {
+      e.preventDefault();
+    }
+  });
+  centerEl.addEventListener("click", (Event e) => {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return;
+    }
+    HTMLElement target = t as JsValue as HTMLElement;
+    if (target == clearAllLabel) {
+      if (!clearAllLabel.classList.contains("disabled")) {
+        clearAll();
+      }
+      return;
+    }
+    if (target == hideLabel) {
+      hideCenter();
+      return;
+    }
+    if (target == dndLabel || target == positionLabel) {
+      MouseEvent m = asMouse(e);
+      JsValue r = target.getBoundingClientRect() as JsValue;
+      int x = r.left as JsValue as int;
+      int y = r.bottom as JsValue as int;
+      if (target == dndLabel) {
+        showContextMenu(dndMenu(), x, y);
+      } else {
+        showContextMenu(positionMenu(), x, y);
+      }
+      return;
+    }
+    HTMLElement? row = target.closest(".monaco-list-row");
+    if (row == null) {
+      return;
+    }
+    HTMLElement r = row as JsValue as HTMLElement;
+    string? idx = r.getAttribute("data-index");
+    if (idx == null) {
+      return;
+    }
+    int i = parseInt(idx as JsValue as string, 10);
+    if (i < 0 || i >= notes.length) {
+      return;
+    }
+    if (!handleRowClick(notes[i], target, e)) {
+      setFocused(d, i);
+      d.list.focus();
+    }
+  });
+  centerEl.addEventListener("dblclick", (Event e) => {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return;
+    }
+    HTMLElement target = t as JsValue as HTMLElement;
+    if (target.closest("a") != null) {
+      return;
+    }
+    HTMLElement? row = target.closest(".monaco-list-row");
+    if (row == null) {
+      return;
+    }
+    HTMLElement r = row as JsValue as HTMLElement;
+    string? idx = r.getAttribute("data-index");
+    if (idx != null) {
+      int i = parseInt(idx as JsValue as string, 10);
+      if (i >= 0 && i < notes.length) {
+        setExpanded(notes[i], !notes[i].expanded);
+      }
+    }
+  });
+  d.list.addEventListener("focus", (Event e) => {
+    d.list.classList.add("last-focused");
+  });
+  centerEl.addEventListener("focusin", (Event e) => { setContextBool("notificationFocus", true); });
+  centerEl.addEventListener("focusout", (Event e) => { setContextBool("notificationFocus", false); });
+  d.list.addEventListener("wheel", (Event e) => {
+    if (d.total <= d.viewport) {
+      return;
+    }
+    WheelEvent w = asWheel(e);
+    e.preventDefault();
+    d.scrollTop = d.scrollTop + (globalThis.Math.round(w.deltaY) as JsValue as int);
+    layoutScroll(d);
+    d.vScrollbar.classList.remove("invisible");
+    d.vScrollbar.classList.remove("fade");
+    d.vScrollbar.classList.add("visible");
+    if (scrollbarTimer >= 0) {
+      clearTimeout(scrollbarTimer);
+    }
+    scrollbarTimer = setTimeout(() => {
+      scrollbarTimer = -1;
+      d.vScrollbar.classList.remove("visible");
+      d.vScrollbar.classList.add("invisible");
+      d.vScrollbar.classList.add("fade");
+    }, 500);
+  });
+}
+
+MenuEntry[] dndMenu() {
+  MenuEntry m = menuItem("Do Not Disturb", () => { setDnd(!dnd); });
+  m.checkbox = true;
+  m.checked = dnd;
+  return [m];
+}
+
+MenuEntry[] positionMenu() {
+  MenuEntry tr = menuItem("Top Right", () => { setPosition(Pos.TopRight); });
+  MenuEntry br = menuItem("Bottom Right", () => { setPosition(Pos.BottomRight); });
+  MenuEntry bl = menuItem("Bottom Left", () => { setPosition(Pos.BottomLeft); });
+  tr.checkbox = true;
+  br.checkbox = true;
+  bl.checkbox = true;
+  tr.checked = position == Pos.TopRight;
+  br.checked = position == Pos.BottomRight;
+  bl.checked = position == Pos.BottomLeft;
+  return [tr, br, bl];
+}
+
+// ---- do not disturb -------------------------------------------------------------------
+
+void setDnd(bool on) {
+  dnd = on;
+  localStorage.setItem(DND_KEY, if (on) { "true" } else { "false" });
+  if (on) {
+    Note[] quiet = [];
+    for (Note n of notes) {
+      if (n.toast != null && n.sev != Sev.Error) {
+        quiet.push(n);
+      }
+    }
+    for (Note n of quiet) {
+      removeToast(n);
+    }
+  }
+  updateBell();
+}
+
+// ---- status bar bell (NotificationsStatus) --------------------------------------------
+
+string bellTooltip(int inProgress) {
+  if (centerVisible) {
+    return "Hide Notifications";
+  }
+  if (notes.length == 0) {
+    return "No Notifications";
+  }
+  if (inProgress == 0) {
+    if (newCount == 0) {
+      return "No New Notifications";
+    }
+    if (newCount == 1) {
+      return "1 New Notification";
+    }
+    return newCount.toString() + " New Notifications";
+  }
+  if (newCount == 0) {
+    return "No New Notifications (" + inProgress.toString() + " in progress)";
+  }
+  if (newCount == 1) {
+    return "1 New Notification (" + inProgress.toString() + " in progress)";
+  }
+  return newCount.toString() + " New Notifications (" + inProgress.toString() + " in progress)";
+}
+
+void updateBell() {
+  HTMLElement? item = document.getElementById("status.notifications");
+  if (item == null) {
+    return;
+  }
+  HTMLElement e = item as JsValue as HTMLElement;
+  HTMLElement? labelEl = e.querySelector(".statusbar-item-label");
+  if (labelEl == null) {
+    return;
+  }
+  HTMLElement label = labelEl as JsValue as HTMLElement;
+  int inProgress = 0;
+  if (!centerVisible && !toastsVisible) {
+    for (Note n of notes) {
+      if (n.progress) {
+        inProgress = inProgress + 1;
+      }
+    }
+  }
+  bool dot = inProgress > 0 || newCount > 0;
+  string text = if (dot) { "$(bell-dot)" } else { "$(bell)" };
+  string aria = "Notifications";
+  string tooltip = bellTooltip(inProgress);
+  if (dnd) {
+    text = if (dot) { "$(bell-slash-dot)" } else { "$(bell-slash)" };
+    aria = "Do Not Disturb";
+    tooltip = "Do Not Disturb Mode is Enabled";
+  }
+  if (text != bellText) {
+    bellText = text;
+    renderLabel(label, text);
+  }
+  label.title = tooltip;
+  e.setAttribute("aria-label", aria);
+  label.setAttribute("aria-label", aria);
+  if (centerVisible) {
+    e.classList.add("has-beak");
+  } else {
+    e.classList.remove("has-beak");
+  }
+}
+
+// ---- service implementation and commands ----------------------------------------------
+
+void notifyImpl(string severity, string message, NotificationAction[] actions) {
+  addNote(parseSev(severity), message, actions, false);
+}
+
+func()->void progressImpl(string title) {
+  Note n = addNote(Sev.Info, title, [], true);
+  return () => {
+    n.progress = false;
+    removeNote(n);
+  };
+}
+
+void registerNotificationCommands() {
+  string cat = "Notifications";
+  registerCommand("notifications.showList", "Show Notifications", cat, (JsValue a) => { showCenter(); });
+  Command hide = registerCommand("notifications.hideList", "Hide Notifications", cat, (JsValue a) => { hideCenter(); });
+  hide.precondition = "notificationCenterVisible";
+  registerHiddenCommand("notifications.toggleList", (JsValue a) => { toggleCenter(); });
+  registerCommand("notifications.clearAll", "Clear All Notifications", cat, (JsValue a) => { clearAll(); });
+  registerCommand("notification.acceptPrimaryAction", "Accept Notification Primary Action", cat, (JsValue a) => {
+    Note? f = focusedNote();
+    if (f == null) {
+      Note[] ts = toastNotes();
+      if (ts.length > 0) {
+        runAction(ts[0], 0);
+      }
+      return;
+    }
+    runAction(f as JsValue as Note, 0);
+  });
+  registerCommand("notifications.toggleDoNotDisturbMode", "Toggle Do Not Disturb Mode", cat, (JsValue a) => { setDnd(!dnd); });
+  Command focus = registerCommand("notifications.focusToasts", "Focus Notification Toast", cat, (JsValue a) => { focusToastAt(-1, true); });
+  focus.precondition = "notificationToastsVisible";
+  registerHiddenCommand("notifications.hideToasts", (JsValue a) => {
+    bool hadFocus = hasDomFocus(toastsRoot);
+    removeAllToasts();
+    if (hadFocus) {
+      focusEditor();
+    }
+  });
+  registerHiddenCommand("notifications.focusNextToast", (JsValue a) => { focusToastAt(1, false); });
+  registerHiddenCommand("notifications.focusPreviousToast", (JsValue a) => { focusToastAt(-1, false); });
+  registerHiddenCommand("notifications.focusFirstToast", (JsValue a) => { focusToastAt(-1, true); });
+  registerHiddenCommand("notifications.focusLastToast", (JsValue a) => { focusToastAt(1, true); });
+  registerHiddenCommand("notification.clear", (JsValue a) => { withFocused(0); });
+  registerHiddenCommand("notification.expand", (JsValue a) => { withFocused(1); });
+  registerHiddenCommand("notification.collapse", (JsValue a) => { withFocused(2); });
+  registerHiddenCommand("notification.toggle", (JsValue a) => { withFocused(3); });
+  registerHiddenCommand("notifications.centerFocusNext", (JsValue a) => { centerMove(1, false); });
+  registerHiddenCommand("notifications.centerFocusPrevious", (JsValue a) => { centerMove(-1, false); });
+  registerHiddenCommand("notifications.centerFocusFirst", (JsValue a) => { centerMove(-1, true); });
+  registerHiddenCommand("notifications.centerFocusLast", (JsValue a) => { centerMove(1, true); });
+
+  registerKeybinding("cmd+k cmd+shift+n", "notifications.showList", "");
+  registerKeybinding("escape", "notifications.hideToasts", "notificationToastsVisible && !inQuickInput");
+  registerKeybinding("escape", "notifications.hideList", "notificationCenterVisible && !inQuickInput");
+  registerKeybinding("escape", "notifications.hideToasts", "notificationToastsVisible && notificationFocus");
+  registerKeybinding("cmd+backspace", "notification.clear", "notificationFocus");
+  registerKeybinding("right", "notification.expand", "notificationFocus");
+  registerKeybinding("left", "notification.collapse", "notificationFocus");
+  registerKeybinding("space", "notification.toggle", "notificationFocus");
+  registerKeybinding("down", "notifications.focusNextToast", "notificationFocus && notificationToastsVisible");
+  registerKeybinding("up", "notifications.focusPreviousToast", "notificationFocus && notificationToastsVisible");
+  registerKeybinding("pageup", "notifications.focusFirstToast", "notificationFocus && notificationToastsVisible");
+  registerKeybinding("pagedown", "notifications.focusLastToast", "notificationFocus && notificationToastsVisible");
+  registerKeybinding("down", "notifications.centerFocusNext", "notificationFocus && notificationCenterVisible");
+  registerKeybinding("up", "notifications.centerFocusPrevious", "notificationFocus && notificationCenterVisible");
+  registerKeybinding("home", "notifications.centerFocusFirst", "notificationFocus && notificationCenterVisible");
+  registerKeybinding("end", "notifications.centerFocusLast", "notificationFocus && notificationCenterVisible");
+}
 
 export void createNotifications() {
+  string? stored = localStorage.getItem(DND_KEY);
+  dnd = stored != null && (stored as JsValue as string) == "true";
+  applyPosition();
+  hookToasts();
+  registerNotificationCommands();
+  installNotifications(notifyImpl, progressImpl);
+  onWindowResize(() => {
+    if (toastsVisible) {
+      layoutToasts();
+    }
+    if (centerVisible) {
+      renderCenter();
+    }
+  });
+  // The bell entry is created by the status bar contributions; fix up its first state.
+  setTimeout(() => { updateBell(); }, 0);
 }
