@@ -1,5 +1,2392 @@
-// Search view (vs/workbench/contrib/search).
-// Placeholder until its owner implements it.
+// Search view (vs/workbench/contrib/search/browser/searchView.ts, searchWidget.ts,
+// patternInputWidget.ts, searchResultsView.ts): the find/replace widget, the include/exclude
+// patterns, the result message and the virtualized results tree, fed by the ripgrep host
+// (src/main/search.lil). Rows are a flat model in parallel arrays; row DOM is pooled per kind.
+
+import { HTMLElement, HTMLInputElement, HTMLTextAreaElement, Event, KeyboardEvent, MouseEvent, WheelEvent, el, append, div, span, toggleClass, asKey, asMouse, asWheel, clearNode, document, window, localStorage, setTimeout, clearTimeout, requestAnimationFrame, eventTarget, isAncestor, getActiveElement, parseFloat, parseInt } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { ContextViewDelegate, anchorOfElement, showContextView, hideContextView } from "vscode-base/src/browser/ui/contextview/contextview";
+import { registerView, ViewPane, ScrollbarDecor } from "../../views";
+import { registerCommand, registerHiddenCommand, executeCommand, registerKeybinding, setContextBool } from "../../../platform/commands";
+import { getValue } from "../../../platform/configuration";
+import { invoke, onHost, sendHost, readFile, writeFile, mkdir } from "../../../base/host";
+import { workspace } from "../../services/workspace";
+import { iconClassString, FILE, FOLDER } from "../../services/fileIcons";
+import { labelDecorationClasses, classesFor, DecorationClasses } from "../../services/decorations";
+import { openFile, openDiff, openCustomEditor, DiffInput, CustomEditorInput, OpenOptions, activeCodeEditor, openFiles, notifyFileChanged } from "../../services/editorService";
+import { notifyError } from "../../services/notification";
+import { repository, Repository, Resource } from "../../services/scm";
+import { tildify, basename, dirname, relativePath, sortBy, compareFileNames } from "vscode-base/src/common/strings";
+import { jsonStringify, jsonParse, objectKeys } from "vscode-base/src/common/js";
+import { CodeEditor, TextModel, Selection, Position } from "../../../lib/monaco";
+import { QueryFlags, SearchQuery, Match, FileMatch, SearchResult, Preview, preview, matchText, splitGlobs, escapeRegex, validateRegex, replacementFor, applyReplace, ReplaceOutcome, serializeForEditor } from "./searchModel";
+
+extern JsValue globalThis;
+
+enum RowKind { Folder, File, Match }
+enum ViewMode { List, Tree }
+enum SearchState { Idle, Searching }
+enum Link { OpenInEditor, SearchAgain, SearchAllFiles, OpenSettings, LearnMore, OpenFolder, EnableIgnores, DisableOnlyOpen }
+enum Box { Search, Replace, Include, Exclude }
+
+int ROW_HEIGHT = 22;
+int searchSeq = 0;
+string HISTORY_KEY = "vscodelil.search.history";
+
+string LIST_STYLE_A = ".monaco-list.list_id_5 .monaco-list-rows { background: var(--vscode-sideBar-background); }\n.monaco-list.list_id_5:focus .monaco-list-row.focused { background-color: var(--vscode-list-focusBackground); }\n.monaco-list.list_id_5:focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-list-focusBackground); }\n.monaco-list.list_id_5:focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }\n.monaco-list.list_id_5:focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); }\n.monaco-list.list_id_5:focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-list-activeSelectionBackground); }\n.monaco-list.list_id_5:focus .monaco-list-row.selected { color: var(--vscode-list-activeSelectionForeground); }\n.monaco-list.list_id_5:focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }\n\n\t\t\t\t.monaco-drag-image.list_id_5,\n\t\t\t\t.monaco-list.list_id_5:focus .monaco-list-row.selected.focused { background-color: var(--vscode-list-activeSelectionBackground); }\n\t\t\t\n\n\t\t\t\t.monaco-drag-image.list_id_5,\n\t\t\t\t.monaco-list.list_id_5:focus .monaco-list-row.selected.focused { color: var(--vscode-list-activeSelectionForeground); }\n\t\t\t\n.monaco-list.list_id_5 .monaco-list-row.focused .codicon { color:  var(--vscode-list-inactiveSelectionIconForeground); }\n.monaco-list.list_id_5 .monaco-list-row.focused { background-color:  var(--vscode-list-inactiveFocusBackground); }\n.monaco-list.list_id_5 .monaco-list-row.focused:is(:hover, .hovered) { background-color:  var(--vscode-list-inactiveFocusBackground); }\n.monaco-list.list_id_5 .monaco-list-row.selected { background-color:  var(--vscode-list-inactiveSelectionBackground); }\n.monaco-list.list_id_5 .monaco-list-row.selected:is(:hover, .hovered) { background-color:  var(--vscode-list-inactiveSelectionBackground); }\n.monaco-list.list_id_5 .monaco-list-row.selected { color: var(--vscode-list-inactiveSelectionForeground); }\n.monaco-list.list_id_5:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); }\n.monaco-list.list_id_5:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { color:  var(--vscode-list-hoverForeground); }\n.monaco-list.list_id_5:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px;}\n\n\t\t\t\t.monaco-drag-image.list_id_5,\n\t\t\t\t.monaco-list.list_id_5:focus .monaco-list-row.focused,\n\t\t\t\t.context-menu-visible .monaco-list.list_id_5.last-focused .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n\t\t\t\n.monaco-list.list_id_5 .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-list-inactiveFocusOutline)); outline-offset: -1px; }\n.monaco-list.list_id_5 .monaco-list-row.selected { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }\n.monaco-list.list_id_5 .monaco-list-row.focused { outline: 1px dotted var(--vscode-list-inactiveFocusOutline); outline-offset: -1px; }\n.monaco-list.list_id_5 .monaco-list-row:is(:hover, .hovered) { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }\n\n\t\t\t\t.monaco-list.list_id_5.drop-target,\n\t\t\t\t.monaco-list.list_id_5 .monaco-list-rows.drop-target,\n\t\t\t\t.monaco-list.list_id_5 .monaco-list-row.drop-target { background-color: var(--vscode-list-dropBackground) !important; color: inherit !important; }\n\t\t\t\n\n\t\t\t.monaco-list.list_id_5 .monaco-list-rows.drop-target-before .monaco-list-row:first-child::before,\n\t\t\t.monaco-list.list_id_5 .monaco-list-row.drop-target-before::before {\n\t\t\t\tcontent: \"\"; position: absolute; top: 0px; left: 0px; width: 100%; height: 1px;\n\t\t\t\tbackground-color: var(--vscode-list-dropBetweenBackground);\n\t\t\t}\n\n\t\t\t.monaco-list.list_id_5 .monaco-list-rows.drop-target-after .monaco-list-row:last-child::after,\n\t\t\t.monaco-list.list_id_5 .monaco-list-row.drop-target-after::after {\n\t\t\t\tcontent: \"\"; position: absolute; bottom: 0px; left: 0px; width: 100%; height: 1px;\n\t\t\t\tbackground-color: var(--vscode-list-dropBetweenBackground);\n\t\t\t}\n\n\t\t\t\t.monaco-table > .monaco-split-view2,\n\t\t\t\t.monaco-table > .monaco-split-view2 .monaco-sash.vertical::before,\n\t\t\t\t.monaco-enable-motion .monaco-table:hover > .monaco-split-view2,\n\t\t\t\t.monaco-enable-motion .monaco-table:hover > .monaco-split-view2 .monaco-sash.vertical::before {\n\t\t\t\t\tborder-color: var(--vscode-tree-tableColumnsBorder);\n\t\t\t\t}\n\n\t\t\t\t.monaco-enable-motion .monaco-table > .monaco-split-view2,\n\t\t\t\t.monaco-enable-motion .monaco-table > .monaco-split-view2 .monaco-sash.vertical::before {\n\t\t\t\t\tborder-color: transparent;\n\t\t\t\t}\n\t\t\t\n\n\t\t\t\t.monaco-table .monaco-list-row[data-parity=odd]:not(.focused):not(.selected):not(:hover) .monaco-table-tr,\n\t\t\t\t.monaco-table .monaco-list:not(:focus) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr,\n\t\t\t\t.monaco-table .monaco-list:not(.focused) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr {\n\t\t\t\t\tbackground-color: var(--vscode-tree-tableOddRowsBackground);\n\t\t\t\t}\n";
+string LIST_STYLE_B = ".monaco-list.list_id_5:hover .monaco-tl-indent > .indent-guide, .monaco-list.list_id_5.always .monaco-tl-indent > .indent-guide  { opacity: 1; border-color: var(--vscode-tree-inactiveIndentGuidesStroke); }\n.monaco-list.list_id_5 .monaco-tl-indent > .indent-guide.active { opacity: 1; border-color: var(--vscode-tree-indentGuidesStroke); }\n.monaco-list.list_id_5 .monaco-scrollable-element .monaco-tree-sticky-container { background-color: var(--vscode-sideBarStickyScroll-background); }\n.monaco-list.list_id_5 .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-row { background-color: var(--vscode-sideBarStickyScroll-background); }\n.monaco-list.list_id_5 .monaco-scrollable-element .monaco-tree-sticky-container { border-bottom: 1px solid var(--vscode-sideBarStickyScroll-border); }\n.monaco-list.list_id_5 .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-container-shadow { box-shadow: var(--vscode-sideBarStickyScroll-shadow) 0 6px 6px -6px inset; height: 3px; }\n.monaco-list.list_id_5.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }\n.monaco-list.list_id_5:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { color: inherit; }\n.monaco-list.list_id_5.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px;}\n.monaco-list.list_id_5:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused.selected { outline: inherit;}\n.monaco-list.list_id_5.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n.monaco-list.list_id_5:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { outline: inherit; }\n.context-menu-visible .monaco-list.list_id_5.last-focused.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.passive-focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n.context-menu-visible .monaco-list.list_id_5.last-focused.sticky-scroll-focused .monaco-list-rows .monaco-list-row.focused { outline: inherit; }\n.context-menu-visible .monaco-list.list_id_5.last-focused:not(.sticky-scroll-focused) .monaco-tree-sticky-container .monaco-list-rows .monaco-list-row.focused { outline: inherit; }\n";
+
+int clampInt(int v, int lo, int hi) {
+  return if (v < lo) { lo } else { if (v > hi) { hi } else { v } };
+}
+
+int floorDiv(float a, float b) {
+  return globalThis.Math.floor(a / b) as JsValue as int;
+}
+
+// dom.getTotalHeight: the height with margins.
+int totalHeight(HTMLElement node) {
+  if (node.style.display == "none") {
+    return 0;
+  }
+  JsValue cs = window.getComputedStyle(node);
+  float h = node.getBoundingClientRect().height + parseFloat(cs.marginTop as string) + parseFloat(cs.marginBottom as string);
+  return globalThis.Math.round(h) as JsValue as int;
+}
+
+void setHover(HTMLElement node) {
+  node.setAttribute("custom-hover", "true");
+}
+
+string plural(int n, string one, string many) {
+  return if (n == 1) { one } else { many };
+}
+
+// ---- history (HistoryInputBox) -----------------------------------------------------------
+
+class History {
+  string[] items = [];
+  int pos = 0;
+  void add(string v) {
+    if (v.length == 0) {
+      return;
+    }
+    string[] out = [];
+    for (string x of this.items) {
+      if (x != v) {
+        out.push(x);
+      }
+    }
+    out.push(v);
+    while (out.length > 50) {
+      out = out.slice(1);
+    }
+    this.items = out;
+    this.pos = out.length;
+  }
+  void reset() {
+    this.pos = this.items.length;
+  }
+  // The previous value, or null at the start.
+  string? previous(string current) {
+    if (this.items.length == 0) {
+      return null;
+    }
+    if (this.pos >= this.items.length && current.length > 0 && current != this.items[this.items.length - 1]) {
+      // the typed value is not in history yet: the last entry comes first
+      this.pos = this.items.length;
+    }
+    if (this.pos > 0) {
+      this.pos = this.pos - 1;
+      return this.items[this.pos];
+    }
+    return null;
+  }
+  // The next value; "" past the end (the input clears).
+  string? next() {
+    if (this.pos < this.items.length - 1) {
+      this.pos = this.pos + 1;
+      return this.items[this.pos];
+    }
+    if (this.pos == this.items.length - 1) {
+      this.pos = this.items.length;
+      return "";
+    }
+    return null;
+  }
+  JsValue toJson() {
+    return this.items as JsValue;
+  }
+  void load(JsValue arr) {
+    if (!arr.truthy()) {
+      return;
+    }
+    int n = arr.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue v = arr[i];
+      if (v is string) {
+        string s = v;
+        this.items.push(s);
+      }
+    }
+    this.pos = this.items.length;
+  }
+}
+
+// ---- Toggle (vs/base/browser/ui/toggle/toggle.ts) -----------------------------------------
+
+class Toggle {
+  HTMLElement el;
+  bool checked;
+  func(bool)->void onChange;
+  init(HTMLElement parent, string icon, string label, bool checked, string extra, func(bool)->void onChange) {
+    this.el = div(parent, "monaco-custom-toggle codicon codicon-" + icon + extra);
+    this.el.tabIndex = 0;
+    this.el.setAttribute("role", "checkbox");
+    this.el.setAttribute("aria-checked", "false");
+    this.el.setAttribute("aria-label", label);
+    this.checked = checked;
+    this.onChange = onChange;
+    this.render();
+    Toggle self = this;
+    this.el.addEventListener("click", (Event e) => {
+      self.setChecked(!self.checked);
+      self.onChange(false);
+      e.preventDefault();
+    });
+    this.el.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == " " || k.key == "Enter") {
+        self.setChecked(!self.checked);
+        self.onChange(true);
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+  }
+  void setChecked(bool c) {
+    this.checked = c;
+    this.render();
+  }
+  void render() {
+    toggleClass(this.el, "checked", this.checked);
+    this.el.setAttribute("aria-checked", if (this.checked) { "true" } else { "false" });
+    if (this.checked) {
+      this.el.setAttribute("style", "--monaco-custom-toggle-border-color: var(--vscode-inputOption-activeBorder); color: var(--vscode-inputOption-activeForeground); background-color: var(--vscode-inputOption-activeBackground);");
+    } else {
+      this.el.setAttribute("style", "color: inherit;");
+    }
+  }
+}
+
+// ---- input boxes --------------------------------------------------------------------------
+
+// The find and replace inputs: a flexible-height textarea with a mirror (inputBox.ts).
+class FindBox {
+  Box which;
+  HTMLElement root;          // .monaco-findInput
+  HTMLElement scrollable;
+  HTMLElement box;           // .monaco-inputbox
+  HTMLTextAreaElement input;
+  HTMLElement mirror;
+  ScrollbarDecor bars;
+  HTMLElement controls;
+  int controlsWidth;
+  bool focused = false;
+  string error = "";
+  History history = new History();
+  init(Box which, HTMLElement parent, string ariaLabel, string placeholder, int controlsWidth) {
+    this.which = which;
+    this.controlsWidth = controlsWidth;
+    this.root = div(parent, "monaco-findInput");
+    this.scrollable = div(this.root, "monaco-scrollable-element  mac");
+    this.scrollable.setAttribute("role", "presentation");
+    this.scrollable.setAttribute("style", "position: relative; overflow: hidden;");
+    this.box = div(this.scrollable, "monaco-inputbox idle");
+    this.box.setAttribute("style", "overflow: hidden; background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent);");
+    HTMLElement wrapper = div(this.box, "ibwrapper");
+    HTMLElement ta = el("textarea", "input empty");
+    ta.setAttribute("autocorrect", "off");
+    ta.setAttribute("autocapitalize", "off");
+    ta.setAttribute("spellcheck", "false");
+    ta.setAttribute("aria-label", ariaLabel);
+    ta.setAttribute("placeholder", placeholder);
+    append(wrapper, ta);
+    this.input = ta as JsValue as HTMLTextAreaElement;
+    this.mirror = div(wrapper, "mirror");
+    this.mirror.setAttribute("style", `padding-right: ${controlsWidth}px;`);
+    this.mirror.textContent = " ";
+    this.bars = new ScrollbarDecor(this.scrollable);
+    this.controls = div(this.root, "controls");
+    this.layout();
+  }
+  string value() {
+    return this.input.value;
+  }
+  void setValue(string v) {
+    this.input.value = v;
+    this.sync();
+  }
+  // Mirror, empty class and height after a value change.
+  void sync() {
+    string v = this.input.value;
+    toggleClass(this.input as JsValue as HTMLElement, "empty", v.length == 0);
+    this.mirror.textContent = if (v.length == 0) { " " } else { if (v.endsWith("\n")) { v + " " } else { v } };
+    this.layout();
+  }
+  void layout() {
+    int mh = totalHeight(this.mirror);
+    int h = if (mh > 134) { 134 } else { mh };
+    (this.input as JsValue as HTMLElement).setAttribute("style", `background-color: inherit; color: var(--vscode-input-foreground); width: calc(100% - ${this.controlsWidth}px); height: ${h}px;`);
+    this.bars.layout(0, 8, 8, h);
+  }
+  void updateClass() {
+    bool err = this.error.length > 0;
+    this.box.className = "monaco-inputbox" + if (err) { "" } else { " idle" } + if (this.focused) { " synthetic-focus" } else { "" } + if (err) { " error" } else { "" };
+    this.box.style.setProperty("border", if (err) { "1px solid var(--vscode-inputValidation-errorBorder)" } else { "1px solid var(--vscode-input-border, transparent)" });
+  }
+  void setError(string msg) {
+    if (msg == this.error) {
+      return;
+    }
+    this.error = msg;
+    this.updateClass();
+    if (msg.length > 0 && this.focused) {
+      this.showMessage();
+    } else if (msg.length == 0) {
+      hideContextView();
+    }
+  }
+  void showMessage() {
+    string text = this.error;
+    HTMLElement b = this.box;
+    showContextView(ContextViewDelegate{
+      getAnchor: () => anchorOfElement(b),
+      render: (HTMLElement container) => {
+        HTMLElement c = div(container, "monaco-inputbox-container");
+        HTMLElement m = div(c, "monaco-inputbox-message error");
+        m.setAttribute("style", "border: 1px solid var(--vscode-inputValidation-errorBorder); background-color: var(--vscode-inputValidation-errorBackground); color: var(--vscode-inputValidation-errorForeground);");
+        m.textContent = text;
+        c.style.width = `${b.getBoundingClientRect().width as JsValue as int}px`;
+      },
+      anchorAlignment: 0,
+      anchorPosition: 0
+    });
+  }
+  void focus() {
+    this.input.focus();
+  }
+  void selectAll() {
+    this.input.select();
+  }
+  bool caretOnFirstLine() {
+    return this.input.value.slice(0, this.input.selectionStart).indexOf("\n") < 0;
+  }
+  bool caretOnLastLine() {
+    return this.input.value.slice(this.input.selectionEnd).indexOf("\n") < 0;
+  }
+}
+
+// The include/exclude inputs: a single-line input with toggles (patternInputWidget.ts).
+class PatternBox {
+  Box which;
+  HTMLElement root;
+  HTMLElement box;
+  HTMLInputElement input;
+  HTMLElement controls;
+  bool focused = false;
+  History history = new History();
+  init(Box which, HTMLElement parent, string ariaLabel) {
+    this.which = which;
+    this.root = div(parent, "monaco-findInput");
+    this.box = div(this.root, "monaco-inputbox idle");
+    this.box.setAttribute("style", "background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent);");
+    HTMLElement wrapper = div(this.box, "ibwrapper");
+    HTMLElement inp = el("input", "input empty");
+    inp.setAttribute("autocorrect", "off");
+    inp.setAttribute("autocapitalize", "off");
+    inp.setAttribute("spellcheck", "false");
+    inp.setAttribute("type", "text");
+    inp.setAttribute("wrap", "off");
+    inp.setAttribute("aria-label", ariaLabel);
+    append(wrapper, inp);
+    this.input = inp as JsValue as HTMLInputElement;
+    this.controls = div(this.root, "controls");
+    this.setWidth(0);
+  }
+  string value() {
+    return this.input.value;
+  }
+  void setValue(string v) {
+    this.input.value = v;
+    this.sync();
+  }
+  void sync() {
+    toggleClass(this.input as JsValue as HTMLElement, "empty", this.input.value.length == 0);
+  }
+  void setWidth(int w) {
+    (this.input as JsValue as HTMLElement).setAttribute("style", `background-color: inherit; color: var(--vscode-input-foreground); width: ${w}px;`);
+  }
+  void updateClass() {
+    this.box.className = "monaco-inputbox idle" + if (this.focused) { " synthetic-focus" } else { "" };
+  }
+}
+
+// ---- folder tree (tree view mode) --------------------------------------------------------
+
+class FolderNode {
+  string rel;
+  string label;
+  FolderNode[] folders = [];
+  int[] files = [];
+  int count = 0;
+  init(string rel, string label) {
+    this.rel = rel;
+    this.label = label;
+  }
+}
+
+// ---- pooled row views --------------------------------------------------------------------
+
+class RowView {
+  RowKind kind;
+  HTMLElement row;
+  HTMLElement indent;
+  HTMLElement twistie;
+  HTMLElement contents;
+  HTMLElement holder;        // .filematch / .foldermatch
+  HTMLElement label;
+  HTMLElement nameEl;
+  HTMLElement descContainer;
+  HTMLElement desc;
+  HTMLElement badge;
+  HTMLElement before;
+  HTMLElement found;
+  HTMLElement repl;
+  HTMLElement after;
+  HTMLElement actions;       // ul.actions-container
+  int actionsCode = -1;
+  int guides = 0;
+  int boundIndex = -1;
+  int boundGen = -1;
+  bool descShown = true;
+  init(RowKind kind) {
+    this.kind = kind;
+    this.row = el("div", "monaco-list-row");
+    this.row.setAttribute("role", "treeitem");
+    this.row.setAttribute("data-index", "0");
+    this.row.setAttribute("data-last-element", "false");
+    this.row.setAttribute("data-parity", "even");
+    this.row.setAttribute("aria-setsize", "1");
+    this.row.setAttribute("aria-posinset", "1");
+    this.row.setAttribute("id", "");
+    this.row.setAttribute("aria-selected", "false");
+    this.row.setAttribute("aria-label", "");
+    this.row.setAttribute("aria-level", "1");
+    if (kind != RowKind.Match) {
+      this.row.setAttribute("aria-expanded", "true");
+    }
+    this.row.setAttribute("draggable", "true");
+    HTMLElement tl = div(this.row, "monaco-tl-row");
+    this.indent = div(tl, "monaco-tl-indent");
+    this.twistie = div(tl, "monaco-tl-twistie");
+    this.contents = div(tl, "monaco-tl-contents");
+    HTMLElement r = this.row;
+    this.holder = r;
+    this.label = r;
+    this.nameEl = r;
+    this.descContainer = r;
+    this.desc = r;
+    this.badge = r;
+    this.before = r;
+    this.found = r;
+    this.repl = r;
+    this.after = r;
+    if (kind == RowKind.Match) {
+      this.contents.classList.add("linematch");
+      setHover(span(this.contents, "matchLineNum", ""));
+      HTMLElement a = append(this.contents, el("a", "plain match"));
+      setHover(a);
+      this.before = span(a, "", "");
+      this.found = span(a, "findInFileMatch", "");
+      this.repl = span(a, "replaceMatch", "");
+      this.after = span(a, "", "");
+      HTMLElement bar = span(this.contents, "actionBarContainer", "");
+      this.actions = toolbarList(bar);
+    } else {
+      this.holder = div(this.contents, if (kind == RowKind.File) { "filematch" } else { "foldermatch" });
+      this.label = div(this.holder, "monaco-icon-label");
+      setHover(this.label);
+      HTMLElement lc = div(this.label, "monaco-icon-label-container");
+      HTMLElement nc = span(lc, "monaco-icon-name-container", "");
+      this.nameEl = append(nc, el("a", "label-name"));
+      this.descContainer = span(lc, "monaco-icon-description-container", "");
+      this.desc = span(this.descContainer, "label-description", "");
+      HTMLElement bw = div(this.holder, "badge");
+      this.badge = div(bw, "monaco-count-badge");
+      this.badge.setAttribute("style", "background-color: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border: 1px solid var(--vscode-contrastBorder);");
+      HTMLElement bar = div(this.holder, "actionBarContainer");
+      this.actions = toolbarList(bar);
+    }
+  }
+  void setDescription(string text) {
+    if (text.length == 0) {
+      if (this.descShown) {
+        this.descContainer.remove();
+        this.descShown = false;
+      }
+      return;
+    }
+    this.desc.textContent = text;
+    if (!this.descShown) {
+      HTMLElement? lc = this.nameEl.parentElement;
+      if (lc != null) {
+        HTMLElement? container = lc.parentElement;
+        if (container != null) {
+          append(container, this.descContainer);
+        }
+      }
+      this.descShown = true;
+    }
+  }
+  void setLevel(int level) {
+    int want = level - 1;
+    while (this.guides < want) {
+      HTMLElement g = div(this.indent, "indent-guide");
+      g.setAttribute("style", "width: 8px");
+      this.guides = this.guides + 1;
+    }
+    while (this.guides > want) {
+      HTMLElement? last = this.indent.lastElementChild;
+      if (last != null) {
+        last.remove();
+      }
+      this.guides = this.guides - 1;
+    }
+    this.indent.setAttribute("style", `width: ${want * 8}px;`);
+  }
+}
+
+// Single-child folder chains shown as one row ("a/b/c"), as the compressed tree does.
+void compressFolder(FolderNode node) {
+  while (node.folders.length == 1 && node.files.length == 0) {
+    FolderNode c = node.folders[0];
+    node.label = node.label + "/" + c.label;
+    node.rel = c.rel;
+    node.folders = c.folders;
+    node.files = c.files;
+  }
+  for (FolderNode c of node.folders) {
+    compressFolder(c);
+  }
+}
+
+HTMLElement toolbarList(HTMLElement bar) {
+  HTMLElement tb = div(bar, "monaco-toolbar");
+  HTMLElement ab = div(tb, "monaco-action-bar");
+  HTMLElement ul = append(ab, el("ul", "actions-container"));
+  ul.setAttribute("role", "toolbar");
+  return ul;
+}
+
+void rowAction(HTMLElement ul, string icon, string label) {
+  HTMLElement li = append(ul, el("li", "action-item menu-entry"));
+  li.setAttribute("role", "presentation");
+  setHover(li);
+  HTMLElement a = append(li, el("a", "action-label codicon codicon-" + icon));
+  a.setAttribute("role", "button");
+  a.setAttribute("aria-label", label);
+  a.tabIndex = 0;
+}
+
+int kindCode(RowKind k) {
+  return match (k) {
+    RowKind.Folder => 0,
+    RowKind.File => 2,
+    RowKind.Match => 4,
+  };
+}
+
+// ---- the view ----------------------------------------------------------------------------
+
+SearchView? current = null;
+
+class SearchView {
+  ViewPane pane;
+  HTMLElement container;     // .search-view
+  HTMLElement widgets;       // .search-widgets-container
+  HTMLElement toggleReplace;
+  HTMLElement replaceContainer;
+  HTMLElement replaceAllItem;
+  HTMLElement replaceAllLabel;
+  HTMLElement queryDetails;
+  HTMLElement messages;
+  HTMLElement resultsEl;
+  HTMLElement list;          // .monaco-list
+  HTMLElement scrollEl;
+  HTMLElement rowsEl;
+  ScrollbarDecor listBars;
+  string listId;
+  FindBox searchBox;
+  FindBox replaceBox;
+  PatternBox includeBox;
+  PatternBox excludeBox;
+  Toggle caseToggle;
+  Toggle wordToggle;
+  Toggle regexToggle;
+  Toggle preserveToggle;
+  Toggle changedToggle;
+  Toggle openToggle;
+  Toggle ignoresToggle;
+  Action refreshAction;
+  Action clearAction;
+  Action newEditorAction;
+  Action viewModeAction;
+  Action collapseAction;
+  // state
+  bool replaceShown = false;
+  bool detailsShown = false;
+  ViewMode mode = ViewMode.List;
+  SearchState state = SearchState.Idle;
+  SearchQuery query = new SearchQuery();
+  SearchResult result = new SearchResult();
+  string searchId = "";
+  bool pendingClear = false;
+  bool cancelled = false;
+  bool limitHit = false;
+  bool completed = false;
+  int debounce = -1;
+  bool collapsedAll = false;
+  Map<string, bool> folderCollapsed = new Map();
+  // rows
+  RowKind[] kinds = [];
+  int[] levels = [];
+  int[] fileIdx = [];
+  int[] matchIdx = [];
+  int[] folderIdx = [];
+  int[] setSize = [];
+  int[] posInSet = [];
+  FolderNode[] folderList = [];
+  int gen = 0;
+  RowView[] active = [];
+  int activeStart = 0;
+  RowView[] poolFolder = [];
+  RowView[] poolFile = [];
+  RowView[] poolMatch = [];
+  int scrollTop = 0;
+  int listH = 0;
+  int width = 0;
+  int height = 0;
+  int raf = -1;
+  int focused = -1;
+  int selected = -1;
+  bool visible = true;
+
+  init(ViewPane pane) {
+    this.pane = pane;
+    SearchView self = this;
+    this.container = div(pane.body, "search-view actions-right");
+    this.widgets = div(this.container, "search-widgets-container");
+    HTMLElement widget = div(this.widgets, "search-widget");
+    widget.setAttribute("style", "position: relative;");
+    // toggle replace
+    this.toggleReplace = append(widget, el("a", "monaco-button toggle-replace-button codicon codicon-search-hide-replace"));
+    this.toggleReplace.tabIndex = 0;
+    this.toggleReplace.setAttribute("role", "button");
+    setHover(this.toggleReplace);
+    this.toggleReplace.setAttribute("aria-disabled", "false");
+    this.toggleReplace.setAttribute("aria-expanded", "false");
+    this.toggleReplace.setAttribute("aria-label", "Toggle Replace");
+    this.toggleReplace.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      self.setReplaceShown(!self.replaceShown, false);
+    });
+    this.toggleReplace.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter" || k.key == " ") {
+        e.preventDefault();
+        self.setReplaceShown(!self.replaceShown, false);
+      }
+    });
+    // search input
+    HTMLElement sc = div(widget, "search-container input-box");
+    this.searchBox = new FindBox(Box.Search, sc, "Search: Type Search Term and press Enter to search", "Search", 66);
+    this.caseToggle = new Toggle(this.searchBox.controls, "case-sensitive", "Match Case (⌥⌘C)", false, "", (bool kb) => { self.onOptionChanged(self.searchBox, kb); });
+    this.wordToggle = new Toggle(this.searchBox.controls, "whole-word", "Match Whole Word (⌥⌘W)", false, "", (bool kb) => { self.onOptionChanged(self.searchBox, kb); });
+    this.regexToggle = new Toggle(this.searchBox.controls, "regex", "Use Regular Expression (⌥⌘R)", false, "", (bool kb) => { self.onOptionChanged(self.searchBox, kb); });
+    buildFilterButton(this.searchBox.controls);
+    // replace input
+    this.replaceContainer = div(widget, "replace-container disabled");
+    HTMLElement ri = div(this.replaceContainer, "replace-input");
+    this.replaceBox = new FindBox(Box.Replace, ri, "Replace: Type replace term and press Enter to preview", "Replace", 22);
+    this.replaceBox.controls.setAttribute("style", "display: block;");
+    this.preserveToggle = new Toggle(this.replaceBox.controls, "preserve-case", "Preserve Case (⌥⌘P)", false, "", (bool kb) => { self.onReplaceOptionChanged(kb); });
+    HTMLElement rab = div(this.replaceContainer, "monaco-action-bar");
+    HTMLElement raul = append(rab, el("ul", "actions-container"));
+    raul.setAttribute("role", "toolbar");
+    this.replaceAllItem = append(raul, el("li", "action-item"));
+    this.replaceAllItem.setAttribute("role", "presentation");
+    setHover(this.replaceAllItem);
+    this.replaceAllLabel = append(this.replaceAllItem, el("a", "action-label codicon codicon-search-replace-all"));
+    this.replaceAllLabel.setAttribute("role", "button");
+    this.replaceAllLabel.setAttribute("aria-label", "Replace All (⌥⌘Enter)");
+    this.replaceAllLabel.tabIndex = 0;
+    this.replaceAllItem.addEventListener("mousedown", (Event e) => { e.preventDefault(); });
+    this.replaceAllItem.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      if (!self.replaceAllItem.classList.contains("disabled")) {
+        self.replaceAll();
+      }
+    });
+    // query details
+    this.queryDetails = div(this.widgets, "query-details");
+    HTMLElement more = div(this.queryDetails, "more codicon codicon-search-details");
+    more.tabIndex = 0;
+    more.setAttribute("role", "button");
+    more.setAttribute("aria-label", "Toggle Search Details");
+    setHover(more);
+    more.addEventListener("click", (Event e) => { self.toggleDetails(true); });
+    more.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter" || k.key == " ") {
+        e.preventDefault();
+        self.toggleDetails(true);
+      }
+    });
+    HTMLElement inc = div(this.queryDetails, "file-types includes");
+    append(inc, el("h4", "")).textContent = "files to include";
+    this.includeBox = new PatternBox(Box.Include, inc, "files to include");
+    this.changedToggle = new Toggle(this.includeBox.controls, "edit-code", "Search only in Changed Files (Source Control)", false, "", (bool kb) => { self.onPatternOptionChanged(); });
+    this.changedToggle.el.setAttribute("aria-disabled", "false");
+    this.openToggle = new Toggle(this.includeBox.controls, "book", "Search only in Open Editors", false, "", (bool kb) => { self.onPatternOptionChanged(); });
+    HTMLElement exc = div(this.queryDetails, "file-types excludes");
+    append(exc, el("h4", "")).textContent = "files to exclude";
+    this.excludeBox = new PatternBox(Box.Exclude, exc, "files to exclude");
+    this.ignoresToggle = new Toggle(this.excludeBox.controls, "exclude", "Use Exclude Settings and Ignore Files", true, " useExcludesAndIgnoreFiles", (bool kb) => { self.onPatternOptionChanged(); });
+    // messages
+    this.messages = div(this.container, "messages text-search-provider-messages");
+    this.messages.style.display = "none";
+    // results list
+    this.resultsEl = div(this.container, "results show-file-icons file-icon-themable-tree");
+    // upstream's search tree is the workbench's second list (the explorer's is list_id_1)
+    this.listId = "list_id_2";
+    this.list = div(this.resultsEl, "monaco-list " + this.listId + " mouse-support selection-none");
+    this.list.tabIndex = 0;
+    this.list.setAttribute("role", "tree");
+    this.list.setAttribute("aria-label", "Search");
+    this.list.setAttribute("aria-multiselectable", "true");
+    this.scrollEl = div(this.list, "monaco-scrollable-element  mac");
+    this.scrollEl.setAttribute("role", "presentation");
+    this.scrollEl.setAttribute("style", "position: relative; overflow: hidden;");
+    this.rowsEl = div(this.scrollEl, "monaco-list-rows");
+    this.listBars = new ScrollbarDecor(this.scrollEl);
+    HTMLElement sticky = div(this.scrollEl, "monaco-tree-sticky-container empty");
+    div(sticky, "monaco-tree-sticky-container-shadow");
+    for (string css of [LIST_STYLE_A, LIST_STYLE_B]) {
+      HTMLElement st = append(this.list, el("style", ""));
+      st.setAttribute("type", "text/css");
+      st.setAttribute("media", "screen");
+      st.textContent = css.split("list_id_5").join(this.listId);
+    }
+    // title actions
+    this.refreshAction = new Action("search.action.refreshSearchResults", "Refresh", "search-refresh", () => { self.refresh(); });
+    this.clearAction = new Action("search.action.clearSearchResults", "Clear Search Results", "search-clear-results", () => { self.clearSearch(); });
+    this.newEditorAction = new Action("search.action.openNewEditor", "Open New Search Editor", "search-new-editor", () => { self.openInEditor(); });
+    this.viewModeAction = new Action("search.action.viewAsTree", "View as Tree", "search-list", () => { self.toggleViewMode(); });
+    this.collapseAction = new Action("search.action.collapseSearchResults", "Collapse All", "search-collapse-results", () => { self.toggleCollapseAll(); });
+    pane.setActions([this.refreshAction, this.clearAction, this.newEditorAction, this.viewModeAction, this.collapseAction], []);
+    this.fixHeader();
+    this.updateActions();
+    this.loadHistory();
+    this.wireInputs();
+    this.wireList();
+    this.container.addEventListener("focusin", (Event e) => { setContextBool("searchViewletFocus", true); });
+    this.container.addEventListener("focusout", (Event e) => {
+      setTimeout(() => {
+        setContextBool("searchViewletFocus", isAncestor(getActiveElement(), self.container));
+      }, 0);
+    });
+    pane.onLayout((int w, int h) => { self.layout(w, h); });
+    pane.onVisibility((bool v) => {
+      self.visible = v;
+      if (v) {
+        self.fixHeader();
+        self.layout(self.pane.width, self.pane.height);
+      }
+    });
+    this.layout(pane.width, pane.height);
+  }
+
+  // The pane header as upstream renders it (custom hover instead of titles, roving tabindex).
+  void fixHeader() {
+    HTMLElement icon = this.pane.iconEl;
+    setHover(icon);
+    icon.setAttribute("aria-label", "Search");
+    icon.setAttribute("style", "color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));");
+    setHover(this.pane.titleEl);
+    this.pane.titleEl.removeAttribute("title");
+    Action[] acts = [this.refreshAction, this.clearAction, this.newEditorAction, this.viewModeAction, this.collapseAction];
+    for (int i = 0; i < acts.length; i++) {
+      HTMLElement? li = acts[i].item;
+      HTMLElement? l = acts[i].labelEl;
+      if (li != null) {
+        setHover(li);
+      }
+      if (l != null) {
+        l.removeAttribute("title");
+        l.tabIndex = if (i == 0) { 0 } else { -1 };
+      }
+    }
+  }
+
+  void setActionLabel(Action a, string label, string icon) {
+    a.label = label;
+    a.setTooltip(label);
+    a.setIcon(icon);
+    HTMLElement? l = a.labelEl;
+    if (l != null) {
+      l.removeAttribute("title");
+    }
+  }
+
+  void updateActions() {
+    bool hasPattern = this.searchBox.value().length > 0;
+    bool hasResults = !this.result.isEmpty();
+    this.refreshAction.setEnabled(hasPattern);
+    this.clearAction.setEnabled(hasResults || hasPattern || this.messages.style.display != "none");
+    this.collapseAction.setEnabled(hasResults);
+    this.viewModeAction.setEnabled(true);
+    this.newEditorAction.setEnabled(true);
+    setContextBool("hasSearchResult", hasResults);
+    setContextBool("searchInProgress", this.state == SearchState.Searching);
+    setContextBool("replaceActive", this.replaceShown);
+    this.updateReplaceAll();
+  }
+
+  void updateReplaceAll() {
+    bool on = this.result.count() > 0 && this.replaceShown;
+    toggleClass(this.replaceAllItem, "disabled", !on);
+    toggleClass(this.replaceAllLabel, "disabled", !on);
+    if (on) {
+      this.replaceAllLabel.removeAttribute("aria-disabled");
+    } else {
+      this.replaceAllLabel.setAttribute("aria-disabled", "true");
+    }
+  }
+
+  // ---- inputs -------------------------------------------------------------------------
+
+  void wireInputs() {
+    SearchView self = this;
+    for (FindBox fb of [this.searchBox, this.replaceBox]) {
+      FindBox b = fb;
+      HTMLElement inp = b.input as JsValue as HTMLElement;
+      inp.addEventListener("input", (Event e) => {
+        b.sync();
+        b.history.reset();
+        if (b.which == Box.Search) {
+          self.onSearchInput();
+        } else {
+          self.onReplaceInput();
+        }
+      });
+      inp.addEventListener("focus", (Event e) => {
+        b.focused = true;
+        b.updateClass();
+        setContextBool(if (b.which == Box.Search) { "searchInputBoxFocus" } else { "replaceInputBoxFocus" }, true);
+        if (b.error.length > 0) {
+          b.showMessage();
+        }
+      });
+      inp.addEventListener("blur", (Event e) => {
+        b.focused = false;
+        b.updateClass();
+        setContextBool(if (b.which == Box.Search) { "searchInputBoxFocus" } else { "replaceInputBoxFocus" }, false);
+        if (b.error.length > 0) {
+          hideContextView();
+        }
+      });
+      inp.addEventListener("keydown", (Event e) => {
+        KeyboardEvent k = asKey(e);
+        if (k.key == "Enter" && !k.shiftKey && !k.altKey && !k.metaKey) {
+          e.preventDefault();
+          if (k.ctrlKey) {
+            self.insertNewline(b);
+            return;
+          }
+          if (b.which == Box.Search) {
+            self.startSearch(true);
+          } else {
+            self.onReplaceSubmit();
+          }
+        } else if (k.key == "ArrowUp" && !k.metaKey && !k.altKey && b.caretOnFirstLine()) {
+          string? v = b.history.previous(b.value());
+          if (v != null) {
+            e.preventDefault();
+            b.setValue(v);
+            self.afterHistory(b);
+          }
+        } else if (k.key == "ArrowDown" && !k.metaKey && !k.altKey && b.caretOnLastLine()) {
+          string? v = b.history.next();
+          if (v != null) {
+            e.preventDefault();
+            b.setValue(v);
+            self.afterHistory(b);
+          }
+        } else if (k.key == "Tab" && !k.shiftKey && b.which == Box.Search && !self.replaceShown && !self.detailsShown) {
+          // next stop: the results
+        }
+      });
+    }
+    for (PatternBox pb of [this.includeBox, this.excludeBox]) {
+      PatternBox b = pb;
+      HTMLElement inp = b.input as JsValue as HTMLElement;
+      inp.addEventListener("input", (Event e) => {
+        b.sync();
+        b.history.reset();
+        self.scheduleSearch();
+      });
+      inp.addEventListener("focus", (Event e) => {
+        b.focused = true;
+        b.updateClass();
+        setContextBool("patternInputBoxFocus", true);
+      });
+      inp.addEventListener("blur", (Event e) => {
+        b.focused = false;
+        b.updateClass();
+        setContextBool("patternInputBoxFocus", false);
+      });
+      inp.addEventListener("keydown", (Event e) => {
+        KeyboardEvent k = asKey(e);
+        if (k.key == "Enter") {
+          e.preventDefault();
+          self.startSearch(true);
+        } else if (k.key == "ArrowUp" && !k.metaKey) {
+          string? v = b.history.previous(b.value());
+          if (v != null) {
+            e.preventDefault();
+            b.setValue(v);
+          }
+        } else if (k.key == "ArrowDown" && !k.metaKey) {
+          string? v = b.history.next();
+          if (v != null) {
+            e.preventDefault();
+            b.setValue(v);
+          }
+        }
+      });
+    }
+  }
+
+  void insertNewline(FindBox b) {
+    HTMLTextAreaElement ta = b.input;
+    int s = ta.selectionStart;
+    int e = ta.selectionEnd;
+    ta.value = ta.value.slice(0, s) + "\n" + ta.value.slice(e);
+    ta.setSelectionRange(s + 1, s + 1);
+    b.sync();
+    this.relayout();
+    this.onSearchInput();
+  }
+
+  void afterHistory(FindBox b) {
+    this.relayout();
+    if (b.which == Box.Search) {
+      this.onSearchInput();
+    } else {
+      this.onReplaceInput();
+    }
+  }
+
+  void onSearchInput() {
+    this.relayout();
+    this.validate();
+    this.updateActions();
+    this.scheduleSearch();
+  }
+
+  void onReplaceInput() {
+    this.relayout();
+    this.rebind();
+  }
+
+  void onReplaceSubmit() {
+    this.replaceBox.history.add(this.replaceBox.value());
+    this.saveHistory();
+    this.rebind();
+  }
+
+  void onOptionChanged(FindBox b, bool viaKeyboard) {
+    if (!viaKeyboard) {
+      b.focus();
+    }
+    this.validate();
+    this.startSearch(false);
+  }
+
+  void onReplaceOptionChanged(bool viaKeyboard) {
+    if (!viaKeyboard) {
+      this.replaceBox.focus();
+    }
+    this.rebind();
+  }
+
+  void onPatternOptionChanged() {
+    if (this.openToggle.checked && this.changedToggle.checked) {
+      // upstream keeps both; the query uses both lists
+    }
+    this.startSearch(false);
+  }
+
+  // "" or the regex error, shown under the search input.
+  bool validate() {
+    string v = this.searchBox.value();
+    string err = "";
+    if (this.regexToggle.checked && v.length > 0) {
+      err = validateRegex(v);
+    }
+    this.searchBox.setError(err);
+    return err.length == 0;
+  }
+
+  void scheduleSearch() {
+    if (this.debounce >= 0) {
+      clearTimeout(this.debounce);
+    }
+    SearchView self = this;
+    this.debounce = setTimeout(() => {
+      self.debounce = -1;
+      self.startSearch(false);
+    }, 300);
+  }
+
+  void setReplaceShown(bool shown, bool focus) {
+    this.replaceShown = shown;
+    toggleClass(this.replaceContainer, "disabled", !shown);
+    this.toggleReplace.classList.remove(if (shown) { "codicon-search-hide-replace" } else { "codicon-search-show-replace" });
+    this.toggleReplace.classList.add(if (shown) { "codicon-search-show-replace" } else { "codicon-search-hide-replace" });
+    this.toggleReplace.setAttribute("aria-expanded", if (shown) { "true" } else { "false" });
+    this.replaceBox.layout();
+    this.relayout();
+    this.updateActions();
+    this.rebind();
+    if (focus && shown) {
+      this.replaceBox.focus();
+    }
+  }
+
+  void toggleDetails(bool moveFocus) {
+    this.detailsShown = !this.detailsShown;
+    toggleClass(this.queryDetails, "more", this.detailsShown);
+    this.relayout();
+    if (moveFocus && this.detailsShown) {
+      this.includeBox.input.focus();
+    }
+  }
+
+  // ---- history storage ------------------------------------------------------------------
+
+  void loadHistory() {
+    string? raw = localStorage.getItem(HISTORY_KEY);
+    if (raw == null) {
+      return;
+    }
+    string text = raw;
+    try {
+      JsValue h = jsonParse(text);
+      this.searchBox.history.load(h.search);
+      this.replaceBox.history.load(h.replace);
+      this.includeBox.history.load(h.include);
+      this.excludeBox.history.load(h.exclude);
+    } catch (auto e) {
+    }
+  }
+
+  void saveHistory() {
+    JsValue h = object {
+      search: this.searchBox.history.toJson(),
+      replace: this.replaceBox.history.toJson(),
+      include: this.includeBox.history.toJson(),
+      exclude: this.excludeBox.history.toJson()
+    };
+    localStorage.setItem(HISTORY_KEY, jsonStringify(h));
+  }
+
+  // ---- layout -----------------------------------------------------------------------------
+
+  void layout(int w, int h) {
+    if (w <= 0) {
+      return;
+    }
+    this.width = w;
+    this.height = h;
+    int W = w - 28;
+    this.replaceBox.root.setAttribute("style", `width: ${W - 28}px;`);
+    this.includeBox.setWidth(W - 2 - 44);
+    this.excludeBox.setWidth(W - 2 - 22);
+    this.searchBox.layout();
+    this.replaceBox.layout();
+    this.relayout();
+  }
+
+  void relayout() {
+    if (this.width <= 0) {
+      return;
+    }
+    int lh = this.height - totalHeight(this.widgets) - totalHeight(this.messages);
+    this.listH = if (lh < 0) { 0 } else { lh };
+    this.renderNow();
+  }
+
+  // ---- search -----------------------------------------------------------------------------
+
+  SearchQuery buildQuery() {
+    SearchQuery q = new SearchQuery();
+    q.pattern = this.searchBox.value();
+    QueryFlags f = QueryFlags.Regex ^ QueryFlags.Regex;
+    if (this.regexToggle.checked) {
+      f = f | QueryFlags.Regex;
+    }
+    if (this.caseToggle.checked) {
+      f = f | QueryFlags.CaseSensitive;
+    }
+    if (this.wordToggle.checked) {
+      f = f | QueryFlags.WordMatch;
+    }
+    if (this.ignoresToggle.checked) {
+      f = f | QueryFlags.UseIgnores;
+    }
+    if (this.openToggle.checked) {
+      f = f | QueryFlags.OnlyOpenEditors;
+    }
+    if (this.changedToggle.checked) {
+      f = f | QueryFlags.OnlyChanged;
+    }
+    q.flags = f;
+    q.includes = this.includeBox.value();
+    q.excludes = this.excludeBox.value();
+    return q;
+  }
+
+  void cancelRunning() {
+    if (this.state == SearchState.Searching && this.searchId.length > 0) {
+      sendHost("search.cancel", object { id: this.searchId });
+    }
+    this.state = SearchState.Idle;
+  }
+
+  void startSearch(bool submitted) {
+    if (this.debounce >= 0) {
+      clearTimeout(this.debounce);
+      this.debounce = -1;
+    }
+    if (!this.validate()) {
+      return;
+    }
+    string pattern = this.searchBox.value();
+    if (submitted) {
+      this.searchBox.history.add(pattern);
+      this.includeBox.history.add(this.includeBox.value());
+      this.excludeBox.history.add(this.excludeBox.value());
+      this.saveHistory();
+    }
+    this.cancelRunning();
+    if (pattern.length == 0) {
+      this.searchId = "";
+      this.result.clear();
+      this.query = this.buildQuery();
+      this.setMessagesShown(false);
+      this.list.setAttribute("aria-label", "Search");
+      this.rebuild();
+      this.updateActions();
+      return;
+    }
+    SearchQuery q = this.buildQuery();
+    this.query = q;
+    searchSeq = searchSeq + 1;
+    string id = "search-" + searchSeq;
+    this.searchId = id;
+    this.state = SearchState.Searching;
+    this.pendingClear = true;
+    this.cancelled = false;
+    this.limitHit = false;
+    this.completed = false;
+    this.result.root = workspace.folder;
+    this.updateActions();
+    string folder = workspace.folder;
+    JsValue includes = globalThis.Array.of();
+    for (string g of splitGlobs(q.includes)) {
+      includes.push(g);
+    }
+    bool restricted = false;
+    if (q.has(QueryFlags.OnlyOpenEditors)) {
+      restricted = true;
+      JsValue only = globalThis.Array.of();
+      for (string p of openFiles()) {
+        if (folder.length > 0 && p.startsWith(folder + "/")) {
+          only.push("./" + relativePath(folder, p));
+        }
+      }
+      includes = only;
+    }
+    if (q.has(QueryFlags.OnlyChanged)) {
+      JsValue changed = globalThis.Array.of();
+      Repository? r = repository;
+      if (r != null) {
+        for (Resource[] group of [r.merge, r.index, r.workingTree, r.untracked]) {
+          for (Resource res of group) {
+            if (folder.length > 0 && res.path.startsWith(folder + "/")) {
+              changed.push("./" + relativePath(folder, res.path));
+            }
+          }
+        }
+      }
+      if (restricted) {
+        // both: the changed files that are also open
+        JsValue both = globalThis.Array.of();
+        int n = changed.length as JsValue as int;
+        for (int i = 0; i < n; i++) {
+          if (includes.includes(changed[i]) as bool) {
+            both.push(changed[i]);
+          }
+        }
+        includes = both;
+      } else {
+        includes = changed;
+      }
+      restricted = true;
+    }
+    if (restricted && (includes.length as JsValue as int) == 0) {
+      this.onDone(id, false, "");
+      return;
+    }
+    JsValue excludes = globalThis.Array.of();
+    for (string g of splitGlobs(q.excludes)) {
+      excludes.push(g);
+    }
+    if (q.has(QueryFlags.UseIgnores)) {
+      for (string key of ["files.exclude", "search.exclude"]) {
+        JsValue cfg = getValue(key);
+        if (cfg.truthy()) {
+          for (string g of objectKeys(cfg)) {
+            if (cfg[g].truthy() && (cfg[g] as JsValue).constructor != globalThis.Object) {
+              excludes.push(g);
+            } else if (cfg[g] == true as JsValue) {
+              excludes.push(g);
+            }
+          }
+        }
+      }
+    }
+    sendHost("search.start", object {
+      id: id,
+      folder: folder,
+      pattern: pattern,
+      isRegex: q.has(QueryFlags.Regex),
+      isCaseSensitive: q.has(QueryFlags.CaseSensitive),
+      isWordMatch: q.has(QueryFlags.WordMatch),
+      includes: includes,
+      excludes: excludes,
+      useIgnores: q.has(QueryFlags.UseIgnores),
+      maxResults: 20000
+    });
+  }
+
+  void onResult(string id, JsValue files) {
+    if (id != this.searchId) {
+      return;
+    }
+    if (this.pendingClear) {
+      this.pendingClear = false;
+      this.result.clear();
+      this.scrollTop = 0;
+      this.focused = -1;
+      this.selected = -1;
+    }
+    if (this.result.addBatch(files)) {
+      if (this.collapsedAll) {
+        for (FileMatch f of this.result.files) {
+          f.collapsed = true;
+        }
+      }
+      this.rebuild();
+      this.updateReplaceAll();
+    }
+  }
+
+  void onDone(string id, bool limitHit, string error) {
+    if (id != this.searchId) {
+      return;
+    }
+    this.state = SearchState.Idle;
+    this.completed = true;
+    this.limitHit = limitHit;
+    if (this.pendingClear) {
+      this.pendingClear = false;
+      this.result.clear();
+      this.scrollTop = 0;
+      this.focused = -1;
+      this.selected = -1;
+      this.rebuild();
+    }
+    if (error.length > 0 && this.result.isEmpty()) {
+      this.showTextMessage(error);
+    } else {
+      this.showResultMessage();
+    }
+    this.updateActions();
+  }
+
+  void cancelSearch() {
+    if (this.state != SearchState.Searching) {
+      return;
+    }
+    this.cancelRunning();
+    this.cancelled = true;
+    if (this.pendingClear) {
+      this.pendingClear = false;
+      this.result.clear();
+      this.rebuild();
+    }
+    this.showResultMessage();
+    this.updateActions();
+  }
+
+  void refresh() {
+    this.startSearch(false);
+  }
+
+  void clearSearch() {
+    this.cancelRunning();
+    this.searchId = "";
+    this.searchBox.setValue("");
+    this.searchBox.setError("");
+    this.result.clear();
+    this.rebuild();
+    this.setMessagesShown(false);
+    this.list.setAttribute("aria-label", "Empty Search");
+    this.updateActions();
+    this.relayout();
+    this.searchBox.focus();
+  }
+
+  // ---- messages ---------------------------------------------------------------------------
+
+  void setMessagesShown(bool shown) {
+    if (!shown) {
+      clearNode(this.messages);
+    }
+    this.messages.style.display = if (shown) { "" } else { "none" };
+    this.relayout();
+  }
+
+  HTMLElement newMessage() {
+    clearNode(this.messages);
+    this.messages.style.display = "";
+    return div(this.messages, "message");
+  }
+
+  void link(HTMLElement parent, string text, Link kind) {
+    HTMLElement a = append(parent, el("a", "pointer"));
+    a.tabIndex = 0;
+    setHover(a);
+    a.textContent = text;
+    SearchView self = this;
+    a.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      self.runLink(kind);
+    });
+    a.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter" || k.key == " ") {
+        e.preventDefault();
+        self.runLink(kind);
+      }
+    });
+  }
+
+  void runLink(Link kind) {
+    if (kind == Link.OpenInEditor) {
+      this.openInEditor();
+    } else if (kind == Link.SearchAgain) {
+      this.startSearch(false);
+    } else if (kind == Link.SearchAllFiles) {
+      this.includeBox.setValue("");
+      this.excludeBox.setValue("");
+      this.openToggle.setChecked(false);
+      this.changedToggle.setChecked(false);
+      this.startSearch(false);
+    } else if (kind == Link.OpenSettings) {
+      executeCommand("workbench.action.openSettings", "search.exclude" as JsValue);
+    } else if (kind == Link.LearnMore) {
+      sendHost("shell.openExternal", "https://go.microsoft.com/fwlink/?linkid=853977" as JsValue);
+    } else if (kind == Link.OpenFolder) {
+      executeCommand("workbench.action.files.openFolder", null as JsValue);
+    } else if (kind == Link.EnableIgnores) {
+      this.ignoresToggle.setChecked(true);
+      this.startSearch(false);
+    } else if (kind == Link.DisableOnlyOpen) {
+      this.openToggle.setChecked(false);
+      this.startSearch(false);
+    }
+  }
+
+  void text(HTMLElement parent, string t) {
+    (parent as JsValue).append(t);
+  }
+
+  void showTextMessage(string t) {
+    HTMLElement m = this.newMessage();
+    this.text(m, t);
+    this.relayout();
+  }
+
+  void showResultMessage() {
+    int n = this.result.count();
+    int files = this.result.files.length;
+    string pattern = this.query.pattern;
+    if (workspace.folder.length == 0 && !this.query.has(QueryFlags.OnlyOpenEditors)) {
+      HTMLElement m = this.newMessage();
+      this.text(m, "You have not opened or specified a folder. Only open files are currently searched - ");
+      this.link(m, "Open Folder", Link.OpenFolder);
+      this.list.setAttribute("aria-label", "Search");
+      this.relayout();
+      return;
+    }
+    if (files == 0) {
+      HTMLElement m = this.newMessage();
+      string inc = this.query.includes.trim();
+      string exc = this.query.excludes.trim();
+      bool openOnly = this.query.has(QueryFlags.OnlyOpenEditors);
+      if (this.cancelled) {
+        this.text(m, "Search was canceled before any results could be found - ");
+        this.link(m, "Search again", Link.SearchAgain);
+      } else if (inc.length > 0 || exc.length > 0 || openOnly) {
+        string where = if (openOnly) { "No results found in open editors" } else { "No results found" };
+        string msg = where + " - ";
+        if (inc.length > 0 && exc.length > 0) {
+          msg = where + " in '" + inc + "' excluding '" + exc + "' - ";
+        } else if (inc.length > 0) {
+          msg = where + " in '" + inc + "' - ";
+        } else if (exc.length > 0) {
+          msg = where + " excluding '" + exc + "' - ";
+        }
+        if (openOnly && inc.length > 0) {
+          msg = "No results found in open editors matching '" + inc + "'" + if (exc.length > 0) { " excluding '" + exc + "'" } else { "" } + " - ";
+        }
+        this.text(m, msg);
+        this.link(m, "Search again in all files", Link.SearchAllFiles);
+      } else {
+        this.text(m, "No results found. Review your settings for configured exclusions and check your gitignore files - ");
+        this.link(m, "Open Settings", Link.OpenSettings);
+      }
+      if (this.completed && !this.cancelled) {
+        span(m, "", " - ");
+        this.link(m, "Learn More", Link.LearnMore);
+      }
+      this.list.setAttribute("aria-label", "No results found. - Search: " + pattern);
+      this.relayout();
+      return;
+    }
+    string msg = if (n == 1) {
+      if (files == 1) { "1 result in 1 file" } else { `1 result in ${files} files` }
+    } else {
+      if (files == 1) { `${n} results in 1 file` } else { `${n} results in ${files} files` }
+    };
+    HTMLElement m = this.newMessage();
+    this.text(m, msg);
+    if (!this.query.has(QueryFlags.UseIgnores)) {
+      HTMLElement s = span(m, "", "");
+      this.text(s, " - exclude settings and ignore files are disabled (");
+      this.link(s, "enable", Link.EnableIgnores);
+      this.text(s, ")");
+    }
+    if (this.query.has(QueryFlags.OnlyOpenEditors)) {
+      HTMLElement s = span(m, "", "");
+      this.text(s, " - searching only in open files (");
+      this.link(s, "disable", Link.DisableOnlyOpen);
+      this.text(s, ")");
+    }
+    this.text(m, " - ");
+    this.link(m, "Open in editor", Link.OpenInEditor);
+    if (this.limitHit) {
+      HTMLElement l = div(this.messages, "message");
+      this.text(l, "The result set only contains a subset of all matches. Be more specific in your search to narrow down the results.");
+    }
+    this.list.setAttribute("aria-label", msg + " - Search: " + pattern);
+    this.relayout();
+  }
+
+  void openInEditor() {
+    string content = serializeForEditor(this.query, this.result);
+    string name = if (this.query.pattern.length > 0) { "Search: " + this.query.pattern } else { "Search" };
+    searchSeq = searchSeq + 1;
+    CustomEditorInput input = new CustomEditorInput("search.editor", "search-editor-" + searchSeq, name, (HTMLElement host) => {
+      HTMLElement pre = append(host, el("pre", "search-editor-text"));
+      pre.setAttribute("style", "margin: 0; padding: 8px 16px; overflow: auto; height: 100%; box-sizing: border-box; font-family: var(--monaco-monospace-font, Menlo, Monaco, monospace); font-size: 12px; line-height: 18px; color: var(--vscode-editor-foreground); background: var(--vscode-editor-background);");
+      pre.textContent = content;
+    });
+    input.icon = "search";
+    OpenOptions o = new OpenOptions();
+    o.preview = false;
+    o.pinned = true;
+    openCustomEditor(input, o);
+  }
+
+  // ---- rows -------------------------------------------------------------------------------
+
+  bool replaceMode() {
+    return this.replaceShown && this.query.pattern.length > 0 && this.searchBox.error.length == 0;
+  }
+
+  void pushRow(RowKind k, int level, int fi, int mi, int di, int size, int pos) {
+    this.kinds.push(k);
+    this.levels.push(level);
+    this.fileIdx.push(fi);
+    this.matchIdx.push(mi);
+    this.folderIdx.push(di);
+    this.setSize.push(size);
+    this.posInSet.push(pos);
+  }
+
+  void pushFile(int i, int level, int size, int pos) {
+    FileMatch f = this.result.files[i];
+    this.pushRow(RowKind.File, level, i, -1, -1, size, pos);
+    if (!f.collapsed) {
+      int n = f.matches.length;
+      for (int j = 0; j < n; j++) {
+        this.pushRow(RowKind.Match, level + 1, i, j, -1, n, j + 1);
+      }
+    }
+  }
+
+  FolderNode buildTree() {
+    FolderNode root = new FolderNode("", "");
+    Map<string, FolderNode> byRel = new Map();
+    byRel.set("", root);
+    FileMatch[] files = this.result.files;
+    for (int i = 0; i < files.length; i++) {
+      FolderNode node = this.ensureFolder(byRel, files[i].folder);
+      node.files.push(i);
+    }
+    this.countTree(root);
+    for (FolderNode c of root.folders) {
+      compressFolder(c);
+    }
+    return root;
+  }
+
+  FolderNode ensureFolder(Map<string, FolderNode> byRel, string rel) {
+    FolderNode? existing = byRel.get(rel);
+    if (existing != null) {
+      return existing;
+    }
+    string d = dirname(rel);
+    string parentRel = if (d == "." || d == "/" || d == rel) { "" } else { d };
+    FolderNode parent = this.ensureFolder(byRel, parentRel);
+    FolderNode node = new FolderNode(rel, basename(rel));
+    parent.folders.push(node);
+    byRel.set(rel, node);
+    return node;
+  }
+
+  int countTree(FolderNode node) {
+    int n = 0;
+    for (int i of node.files) {
+      n = n + this.result.files[i].matches.length;
+    }
+    for (FolderNode c of node.folders) {
+      n = n + this.countTree(c);
+    }
+    node.count = n;
+    node.folders = sortBy(node.folders, (FolderNode a, FolderNode b) => compareFileNames(a.label, b.label));
+    return n;
+  }
+
+  void pushFolderChildren(FolderNode node, int level) {
+    int size = node.folders.length + node.files.length;
+    int pos = 1;
+    for (FolderNode c of node.folders) {
+      int di = this.folderList.length;
+      this.folderList.push(c);
+      this.pushRow(RowKind.Folder, level, -1, -1, di, size, pos);
+      pos = pos + 1;
+      bool collapsed = this.folderCollapsed.get(c.rel) == true;
+      if (!collapsed) {
+        this.pushFolderChildren(c, level + 1);
+      }
+    }
+    for (int i of node.files) {
+      this.pushFile(i, level, size, pos);
+      pos = pos + 1;
+    }
+  }
+
+  void rebuild() {
+    this.kinds = [];
+    this.levels = [];
+    this.fileIdx = [];
+    this.matchIdx = [];
+    this.folderIdx = [];
+    this.setSize = [];
+    this.posInSet = [];
+    this.folderList = [];
+    if (this.mode == ViewMode.List) {
+      int n = this.result.files.length;
+      for (int i = 0; i < n; i++) {
+        this.pushFile(i, 1, n, i + 1);
+      }
+    } else {
+      this.pushFolderChildren(this.buildTree(), 1);
+    }
+    int total = this.kinds.length;
+    if (this.focused >= total) {
+      this.focused = total - 1;
+    }
+    if (this.selected >= total) {
+      this.selected = -1;
+    }
+    this.gen = this.gen + 1;
+    this.scheduleRender();
+  }
+
+  // Rebinds visible rows (replace mode or text changed) without rebuilding the model.
+  void rebind() {
+    this.gen = this.gen + 1;
+    this.scheduleRender();
+  }
+
+  void scheduleRender() {
+    if (this.raf >= 0) {
+      return;
+    }
+    SearchView self = this;
+    this.raf = requestAnimationFrame((float t) => {
+      self.raf = -1;
+      self.renderNow();
+    });
+  }
+
+  RowView acquire(RowKind k) {
+    RowView[] pool = match (k) {
+      RowKind.Folder => this.poolFolder,
+      RowKind.File => this.poolFile,
+      RowKind.Match => this.poolMatch,
+    };
+    if (pool.length > 0) {
+      RowView? v = pool.pop();
+      if (v != null) {
+        return v;
+      }
+    }
+    return new RowView(k);
+  }
+
+  void release(RowView v) {
+    v.row.remove();
+    v.boundIndex = -1;
+    if (v.kind == RowKind.Folder) {
+      this.poolFolder.push(v);
+    } else if (v.kind == RowKind.File) {
+      this.poolFile.push(v);
+    } else if (v.kind == RowKind.Match) {
+      this.poolMatch.push(v);
+    }
+  }
+
+  void renderNow() {
+    int n = this.kinds.length;
+    int total = n * ROW_HEIGHT;
+    int h = this.listH;
+    int maxScroll = if (total > h) { total - h } else { 0 };
+    this.scrollTop = clampInt(this.scrollTop, 0, maxScroll);
+    this.rowsEl.setAttribute("style", `transform: translate3d(0px, 0px, 0px); overflow: hidden; contain: strict; left: 0px; top: ${0 - this.scrollTop}px; height: ${total}px;`);
+    int first = this.scrollTop / ROW_HEIGHT;
+    int last = (this.scrollTop + h + ROW_HEIGHT - 1) / ROW_HEIGHT;
+    if (last > n) {
+      last = n;
+    }
+    if (h <= 0) {
+      last = first;
+    }
+    Map<int, RowView> keep = new Map();
+    for (int k = 0; k < this.active.length; k++) {
+      int idx = this.activeStart + k;
+      RowView v = this.active[k];
+      if (idx < first || idx >= last || this.kinds[idx] != v.kind) {
+        this.release(v);
+      } else {
+        keep.set(idx, v);
+      }
+    }
+    RowView[] next = [];
+    bool reorder = false;
+    bool replace = this.replaceMode();
+    for (int idx = first; idx < last; idx++) {
+      RowView? kv = keep.get(idx);
+      RowView v = if (kv != null) { kv } else { this.acquire(this.kinds[idx]) };
+      if (kv == null) {
+        reorder = true;
+      }
+      if (v.boundIndex != idx || v.boundGen != this.gen) {
+        this.bind(v, idx, replace);
+      }
+      next.push(v);
+    }
+    if (reorder) {
+      for (RowView v of next) {
+        this.rowsEl.appendChild(v.row);
+      }
+    }
+    this.active = next;
+    this.activeStart = first;
+    this.layoutScrollbar(total, h);
+  }
+
+  void layoutScrollbar(int total, int h) {
+    this.listBars.layout(0, 8, 8, h);
+    if (total > h && h > 0) {
+      int sh = (h * h) / total;
+      if (sh < 20) {
+        sh = 20;
+      }
+      int top = (this.scrollTop * (h - sh)) / (total - h);
+      this.listBars.vSlider.setAttribute("style", `position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, ${top}px, 0px); contain: strict; height: ${sh}px;`);
+    }
+  }
+
+  void bind(RowView v, int idx, bool replace) {
+    v.boundIndex = idx;
+    v.boundGen = this.gen;
+    int n = this.kinds.length;
+    int level = this.levels[idx];
+    HTMLElement row = v.row;
+    row.className = this.rowClass(idx);
+    row.setAttribute("data-index", "" + idx);
+    row.setAttribute("data-last-element", if (idx == n - 1) { "true" } else { "false" });
+    row.setAttribute("data-parity", if (idx % 2 == 0) { "even" } else { "odd" });
+    row.setAttribute("aria-setsize", "" + this.setSize[idx]);
+    row.setAttribute("aria-posinset", "" + this.posInSet[idx]);
+    row.setAttribute("id", this.listId + "_" + idx);
+    row.setAttribute("aria-selected", if (idx == this.selected) { "true" } else { "false" });
+    row.setAttribute("aria-level", "" + level);
+    row.setAttribute("style", `top: ${idx * ROW_HEIGHT}px; height: ${ROW_HEIGHT}px; line-height: ${ROW_HEIGHT}px;`);
+    v.setLevel(level);
+    int pad = 8 + (level - 1) * 8;
+    int code = kindCode(v.kind) + if (replace) { 1 } else { 0 };
+    if (v.actionsCode != code) {
+      v.actionsCode = code;
+      clearNode(v.actions);
+      if (replace) {
+        if (v.kind == RowKind.Match) {
+          rowAction(v.actions, "search-replace", "Replace (⇧⌘1)");
+        } else {
+          rowAction(v.actions, "search-replace-all", "Replace All (⇧⌘1)");
+        }
+      }
+      rowAction(v.actions, "search-remove", "Dismiss (⌘Backspace)");
+    }
+    if (v.kind == RowKind.Match) {
+      v.twistie.setAttribute("style", `padding-left: ${pad}px;`);
+      FileMatch f = this.result.files[this.fileIdx[idx]];
+      Match m = f.matches[this.matchIdx[idx]];
+      Preview p = preview(m);
+      string found = matchText(m);
+      string rtext = this.replaceBox.value();
+      bool showReplace = replace && rtext.length > 0;
+      string replacement = if (replace) { replacementFor(this.query, rtext, this.preserveToggle.checked, found) } else { "" };
+      v.before.textContent = p.before;
+      v.found.textContent = p.inside;
+      v.found.className = if (showReplace) { "findInFileMatch replace" } else { "findInFileMatch" };
+      v.repl.textContent = if (showReplace) { replacement } else { "" };
+      v.after.textContent = p.after;
+      string full = p.fullBefore + p.inside + p.after;
+      if (replace) {
+        row.setAttribute("aria-label", `'${full}' at column ${m.start + 1} replace ${found} with ${replacement}`);
+      } else {
+        row.setAttribute("aria-label", `'${full}' at column ${m.start + 1} found ${found}`);
+      }
+    } else if (v.kind == RowKind.File) {
+      FileMatch f = this.result.files[this.fileIdx[idx]];
+      this.bindTwistie(v, pad, f.collapsed);
+      v.holder.setAttribute("data-resource", "file://" + f.path);
+      this.bindLabel(v, f.path, false, f.name);
+      v.setDescription(if (this.mode == ViewMode.List) { f.folder } else { "" });
+      v.badge.textContent = "" + f.matches.length;
+      row.setAttribute("aria-label", `${f.matches.length} matches in file ${f.name} of folder ${if (f.folder.length > 0) { f.folder } else { "." }}, Search result`);
+      row.setAttribute("aria-expanded", if (f.collapsed) { "false" } else { "true" });
+    } else if (v.kind == RowKind.Folder) {
+      FolderNode d = this.folderList[this.folderIdx[idx]];
+      bool collapsed = this.folderCollapsed.get(d.rel) == true;
+      this.bindTwistie(v, pad, collapsed);
+      string path = workspace.folder + "/" + d.rel;
+      v.holder.setAttribute("data-resource", "file://" + path);
+      this.bindLabel(v, path, true, d.label);
+      v.setDescription("");
+      v.badge.textContent = "" + d.count;
+      row.setAttribute("aria-label", `${d.count} matches in folder ${d.label}, Search result`);
+      row.setAttribute("aria-expanded", if (collapsed) { "false" } else { "true" });
+    }
+  }
+
+  void bindTwistie(RowView v, int pad, bool collapsed) {
+    v.twistie.className = "monaco-tl-twistie codicon codicon-tree-item-expanded collapsible force-twistie" + if (collapsed) { " collapsed" } else { "" };
+    v.twistie.setAttribute("style", `padding-left: ${pad}px;`);
+  }
+
+  void bindLabel(RowView v, string path, bool isFolder, string name) {
+    DecorationClasses dc = classesFor(path, isFolder);
+    string deco = labelDecorationClasses(path, isFolder, true, true);
+    v.label.className = "monaco-icon-label " + iconClassString(path, if (isFolder) { FOLDER } else { FILE }) + if (deco.length > 0) { " " + deco } else { "" };
+    string tip = tildify(path, workspace.home);
+    v.label.setAttribute("aria-label", if (dc.tooltip.length > 0) { tip + " • " + dc.tooltip } else { tip });
+    v.nameEl.textContent = name;
+  }
+
+  string rowClass(int idx) {
+    return "monaco-list-row" + if (idx == this.focused) { " focused" } else { "" } + if (idx == this.selected) { " selected" } else { "" };
+  }
+
+  void updateRowStates() {
+    for (int k = 0; k < this.active.length; k++) {
+      int idx = this.activeStart + k;
+      RowView v = this.active[k];
+      v.row.className = this.rowClass(idx);
+      v.row.setAttribute("aria-selected", if (idx == this.selected) { "true" } else { "false" });
+    }
+    this.list.className = "monaco-list " + this.listId + " mouse-support " + if (this.selected >= 0) { "selection-single" } else { "selection-none" };
+    if (this.focused >= 0) {
+      this.list.setAttribute("aria-activedescendant", this.listId + "_" + this.focused);
+    } else {
+      this.list.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  void setFocus(int idx, bool select) {
+    this.focused = idx;
+    if (select) {
+      this.selected = idx;
+    }
+    this.reveal(idx);
+    this.updateRowStates();
+  }
+
+  void reveal(int idx) {
+    if (idx < 0) {
+      return;
+    }
+    int top = idx * ROW_HEIGHT;
+    if (top < this.scrollTop) {
+      this.scrollTop = top;
+      this.renderNow();
+    } else if (top + ROW_HEIGHT > this.scrollTop + this.listH) {
+      this.scrollTop = top + ROW_HEIGHT - this.listH;
+      this.renderNow();
+    }
+  }
+
+  // ---- list events ------------------------------------------------------------------------
+
+  int rowIndexOf(Event e) {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return -1;
+    }
+    HTMLElement? row = t.closest(".monaco-list-row");
+    if (row == null) {
+      return -1;
+    }
+    string? di = row.getAttribute("data-index");
+    if (di == null) {
+      return -1;
+    }
+    return parseInt(di, 10);
+  }
+
+  string actionOf(Event e) {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return "";
+    }
+    HTMLElement? a = t.closest(".action-label");
+    if (a == null) {
+      return "";
+    }
+    if (a.classList.contains("codicon-search-remove")) {
+      return "remove";
+    }
+    if (a.classList.contains("codicon-search-replace-all") || a.classList.contains("codicon-search-replace")) {
+      return "replace";
+    }
+    return "";
+  }
+
+  void wireList() {
+    SearchView self = this;
+    this.rowsEl.addEventListener("mousedown", (Event e) => {
+      int idx = self.rowIndexOf(e);
+      if (idx >= 0 && self.actionOf(e).length == 0) {
+        self.list.focus();
+        self.setFocus(idx, true);
+      }
+    });
+    this.rowsEl.addEventListener("click", (Event e) => {
+      int idx = self.rowIndexOf(e);
+      if (idx < 0 || idx >= self.kinds.length) {
+        return;
+      }
+      string act = self.actionOf(e);
+      if (act == "remove") {
+        e.stopPropagation();
+        self.removeAt(idx);
+        return;
+      }
+      if (act == "replace") {
+        e.stopPropagation();
+        self.replaceAt(idx);
+        return;
+      }
+      MouseEvent m = asMouse(e);
+      if (m.detail >= 2) {
+        return;
+      }
+      if (self.kinds[idx] == RowKind.Match) {
+        self.openMatch(idx, true, false);
+      } else {
+        HTMLElement? t = eventTarget(e);
+        self.toggleCollapse(idx);
+      }
+    });
+    this.rowsEl.addEventListener("dblclick", (Event e) => {
+      int idx = self.rowIndexOf(e);
+      if (idx < 0 || idx >= self.kinds.length || self.actionOf(e).length > 0) {
+        return;
+      }
+      if (self.kinds[idx] == RowKind.Match) {
+        self.openMatch(idx, false, true);
+      } else if (self.kinds[idx] == RowKind.File) {
+        FileMatch f = self.result.files[self.fileIdx[idx]];
+        openFile(f.path, pinnedOrPreview(false, false));
+        self.toggleCollapse(idx);
+      }
+    });
+    this.list.addEventListener("keydown", (Event e) => {
+      self.onListKey(asKey(e), e);
+    });
+    this.list.addEventListener("focus", (Event e) => {
+      self.list.classList.add("last-focused");
+      if (self.focused < 0 && self.kinds.length > 0) {
+        self.setFocus(0, false);
+      }
+    });
+    this.list.addEventListener("focusin", (Event e) => { setContextBool("searchResultsFocus", true); });
+    this.list.addEventListener("focusout", (Event e) => { setContextBool("searchResultsFocus", false); });
+    this.scrollEl.addEventListener("wheel", (Event e) => {
+      WheelEvent w = asWheel(e);
+      int total = self.kinds.length * ROW_HEIGHT;
+      if (total <= self.listH) {
+        return;
+      }
+      e.preventDefault();
+      self.scrollTop = clampInt(self.scrollTop + (globalThis.Math.round(w.deltaY) as JsValue as int), 0, total - self.listH);
+      self.renderNow();
+    });
+    this.listBars.vSlider.addEventListener("mousedown", (Event e) => {
+      MouseEvent m = asMouse(e);
+      e.preventDefault();
+      e.stopPropagation();
+      float startY = m.clientY;
+      int startTop = self.scrollTop;
+      JsValue holder = object { move: null, up: null };
+      func(Event)->void move = (Event ev) => {
+        MouseEvent mm = asMouse(ev);
+        int total = self.kinds.length * ROW_HEIGHT;
+        int h = self.listH;
+        if (total <= h) {
+          return;
+        }
+        int sh = (h * h) / total;
+        if (sh < 20) {
+          sh = 20;
+        }
+        float num = total - h;
+        float den = h - sh;
+        float ratio = num / den;
+        int dy = globalThis.Math.round((mm.clientY - startY) * ratio) as JsValue as int;
+        self.scrollTop = clampInt(startTop + dy, 0, total - h);
+        self.renderNow();
+      };
+      func(Event)->void up = (Event ev) => {
+        document.removeEventListener("mousemove", holder.move as JsValue as func(Event)->void, true);
+        document.removeEventListener("mouseup", holder.up as JsValue as func(Event)->void, true);
+      };
+      holder.move = move as JsValue;
+      holder.up = up as JsValue;
+      document.addEventListener("mousemove", move, true);
+      document.addEventListener("mouseup", up, true);
+    });
+  }
+
+  void onListKey(KeyboardEvent k, Event e) {
+    int n = this.kinds.length;
+    if (n == 0 || k.metaKey || k.ctrlKey || k.altKey) {
+      return;
+    }
+    int f = this.focused;
+    int page = if (this.listH > ROW_HEIGHT) { this.listH / ROW_HEIGHT } else { 1 };
+    string key = k.key;
+    if (key == "ArrowDown") {
+      this.setFocus(if (f < 0) { 0 } else { clampInt(f + 1, 0, n - 1) }, false);
+    } else if (key == "ArrowUp") {
+      this.setFocus(if (f < 0) { 0 } else { clampInt(f - 1, 0, n - 1) }, false);
+    } else if (key == "Home") {
+      this.setFocus(0, false);
+    } else if (key == "End") {
+      this.setFocus(n - 1, false);
+    } else if (key == "PageDown") {
+      this.setFocus(clampInt(f + page - 1, 0, n - 1), false);
+    } else if (key == "PageUp") {
+      this.setFocus(clampInt(f - page + 1, 0, n - 1), false);
+    } else if (key == "ArrowLeft" && f >= 0) {
+      if (this.kinds[f] != RowKind.Match && !this.isCollapsed(f)) {
+        this.toggleCollapse(f);
+      } else {
+        int p = this.parentOf(f);
+        if (p >= 0) {
+          this.setFocus(p, false);
+        }
+      }
+    } else if (key == "ArrowRight" && f >= 0) {
+      if (this.kinds[f] != RowKind.Match) {
+        if (this.isCollapsed(f)) {
+          this.toggleCollapse(f);
+        } else if (f + 1 < n && this.levels[f + 1] > this.levels[f]) {
+          this.setFocus(f + 1, false);
+        }
+      }
+    } else if ((key == "Enter" || key == " ") && f >= 0) {
+      this.selected = f;
+      this.updateRowStates();
+      if (this.kinds[f] == RowKind.Match) {
+        this.openMatch(f, key == " ", key == "Enter");
+      } else {
+        this.toggleCollapse(f);
+      }
+    } else if (key == "Escape") {
+      this.selected = -1;
+      this.updateRowStates();
+    } else {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
+  int parentOf(int idx) {
+    int level = this.levels[idx];
+    int i = idx - 1;
+    while (i >= 0) {
+      if (this.levels[i] < level) {
+        return i;
+      }
+      i = i - 1;
+    }
+    return -1;
+  }
+
+  bool isCollapsed(int idx) {
+    return match (this.kinds[idx]) {
+      RowKind.File => this.result.files[this.fileIdx[idx]].collapsed,
+      RowKind.Folder => this.folderCollapsed.get(this.folderList[this.folderIdx[idx]].rel) == true,
+      RowKind.Match => false,
+    };
+  }
+
+  void toggleCollapse(int idx) {
+    if (this.kinds[idx] == RowKind.File) {
+      FileMatch f = this.result.files[this.fileIdx[idx]];
+      f.collapsed = !f.collapsed;
+    } else if (this.kinds[idx] == RowKind.Folder) {
+      string rel = this.folderList[this.folderIdx[idx]].rel;
+      this.folderCollapsed.set(rel, !(this.folderCollapsed.get(rel) == true));
+    } else if (this.kinds[idx] == RowKind.Match) {
+    }
+    this.focused = idx;
+    this.rebuild();
+    this.renderNow();
+    this.updateRowStates();
+  }
+
+  void toggleCollapseAll() {
+    this.collapsedAll = !this.collapsedAll;
+    for (FileMatch f of this.result.files) {
+      f.collapsed = this.collapsedAll;
+    }
+    this.folderCollapsed = new Map();
+    if (this.collapsedAll && this.mode == ViewMode.Tree) {
+      for (FolderNode d of this.folderList) {
+        this.folderCollapsed.set(d.rel, true);
+      }
+    }
+    if (this.collapsedAll) {
+      this.setActionLabel(this.collapseAction, "Expand All", "search-expand-results");
+    } else {
+      this.setActionLabel(this.collapseAction, "Collapse All", "search-collapse-results");
+    }
+    this.focused = -1;
+    this.selected = -1;
+    this.rebuild();
+  }
+
+  void toggleViewMode() {
+    if (this.mode == ViewMode.List) {
+      this.mode = ViewMode.Tree;
+      this.setActionLabel(this.viewModeAction, "View as List", "search-tree");
+    } else {
+      this.mode = ViewMode.List;
+      this.setActionLabel(this.viewModeAction, "View as Tree", "search-list");
+    }
+    this.focused = -1;
+    this.selected = -1;
+    this.rebuild();
+  }
+
+  void openMatch(int idx, bool preserveFocus, bool pinned) {
+    FileMatch f = this.result.files[this.fileIdx[idx]];
+    int mi = this.matchIdx[idx];
+    Match m = f.matches[mi];
+    if (this.replaceMode()) {
+      this.openReplacePreview(f, preserveFocus, pinned);
+      return;
+    }
+    OpenOptions o = pinnedOrPreview(pinned, preserveFocus);
+    o.line = m.line + 1;
+    o.column = m.start + 1;
+    o.endLine = m.line + 1;
+    o.endColumn = m.end + 1;
+    openFile(f.path, o);
+  }
+
+  async void openReplacePreview(FileMatch f, bool preserveFocus, bool pinned) {
+    string original = await readFile(f.path);
+    ReplaceOutcome out = applyReplace(original, f.matches, this.query, this.replaceBox.value(), this.preserveToggle.checked);
+    string previewPath = workspace.userData + "/replace-preview/" + f.rel;
+    await mkdir(dirname(previewPath));
+    await writeFile(previewPath, out.content);
+    DiffInput input = new DiffInput("search-replace:" + f.path, f.name + " ↔ " + f.name + " (Replace Preview)", original, previewPath);
+    openDiff(input, pinnedOrPreview(pinned, preserveFocus));
+  }
+
+  // ---- remove and replace -----------------------------------------------------------------
+
+  void removeAt(int idx) {
+    if (this.kinds[idx] == RowKind.Match) {
+      this.result.removeMatch(this.result.files[this.fileIdx[idx]], this.matchIdx[idx]);
+    } else if (this.kinds[idx] == RowKind.File) {
+      this.result.removeFile(this.result.files[this.fileIdx[idx]]);
+    } else if (this.kinds[idx] == RowKind.Folder) {
+      for (FileMatch f of this.filesUnder(this.folderList[this.folderIdx[idx]].rel)) {
+        this.result.removeFile(f);
+      }
+    }
+    this.focused = idx;
+    this.rebuild();
+    this.afterResultChange();
+  }
+
+  FileMatch[] filesUnder(string rel) {
+    FileMatch[] out = [];
+    for (FileMatch f of this.result.files) {
+      if (f.folder == rel || f.folder.startsWith(rel + "/")) {
+        out.push(f);
+      }
+    }
+    return out;
+  }
+
+  void afterResultChange() {
+    if (this.result.isEmpty()) {
+      this.setMessagesShown(false);
+    } else {
+      this.showResultMessage();
+    }
+    this.updateActions();
+  }
+
+  async void replaceAt(int idx) {
+    if (!this.replaceMode()) {
+      return;
+    }
+    RowKind k = this.kinds[idx];
+    if (k == RowKind.Match) {
+      FileMatch f = this.result.files[this.fileIdx[idx]];
+      int mi = this.matchIdx[idx];
+      Match[] one = [f.matches[mi]];
+      await this.replaceIn(f, one);
+      this.result.removeMatch(f, mi);
+    } else if (k == RowKind.File) {
+      FileMatch f = this.result.files[this.fileIdx[idx]];
+      await this.replaceIn(f, f.matches);
+      this.result.removeFile(f);
+    } else {
+      for (FileMatch f of this.filesUnder(this.folderList[this.folderIdx[idx]].rel)) {
+        await this.replaceIn(f, f.matches);
+        this.result.removeFile(f);
+      }
+    }
+    this.focused = idx;
+    this.rebuild();
+    this.afterResultChange();
+  }
+
+  async int replaceIn(FileMatch f, Match[] matches) {
+    string content = await readFile(f.path);
+    ReplaceOutcome out = applyReplace(content, matches, this.query, this.replaceBox.value(), this.preserveToggle.checked);
+    if (out.replaced > 0) {
+      await writeFile(f.path, out.content);
+      notifyFileChanged(f.path);
+    }
+    return out.replaced;
+  }
+
+  async void replaceAll() {
+    int n = this.result.count();
+    int files = this.result.files.length;
+    if (n == 0 || !this.replaceShown) {
+      return;
+    }
+    string r = this.replaceBox.value();
+    string occ = if (n == 1) { "1 occurrence" } else { `${n} occurrences` };
+    string fl = if (files == 1) { "1 file" } else { `${files} files` };
+    string message = "Replace " + occ + " across " + fl + if (r.length > 0) { " with '" + r + "'?" } else { "?" };
+    JsValue choice = await invoke("window.messageBox", object {
+      type: "warning",
+      message: message,
+      detail: "",
+      buttons: ["Replace", "Cancel"] as JsValue,
+      defaultId: 0,
+      cancelId: 1
+    });
+    if ((choice as JsValue as float) != 0.0) {
+      return;
+    }
+    int replaced = 0;
+    FileMatch[] all = this.result.files;
+    for (FileMatch f of all) {
+      replaced = replaced + (await this.replaceIn(f, f.matches));
+    }
+    this.result.clear();
+    this.rebuild();
+    HTMLElement m = this.newMessage();
+    string done = "Replaced " + occ + " across " + fl + if (r.length > 0) { " with '" + r + "'." } else { "." };
+    this.text(m, done);
+    this.list.setAttribute("aria-label", done);
+    this.relayout();
+    this.updateActions();
+  }
+
+  // ---- commands ---------------------------------------------------------------------------
+
+  void focusAndSeed() {
+    CodeEditor? ce = activeCodeEditor();
+    if (ce != null) {
+      string seed = seedFrom(ce);
+      if (seed.length > 0) {
+        string v = if (this.regexToggle.checked) { escapeRegex(seed) } else { seed };
+        if (v != this.searchBox.value()) {
+          this.searchBox.setValue(v);
+          this.onSearchInput();
+        }
+      }
+    }
+    this.searchBox.focus();
+    this.searchBox.selectAll();
+  }
+
+  void nextResult(bool forward) {
+    int n = this.kinds.length;
+    if (n == 0) {
+      return;
+    }
+    int i = this.focused;
+    for (int step = 0; step < n; step++) {
+      i = if (forward) { (i + 1) % n } else { (i - 1 + n) % n };
+      if (i < 0) {
+        i = 0;
+      }
+      if (this.kinds[i] == RowKind.Match) {
+        this.setFocus(i, true);
+        this.openMatch(i, true, false);
+        return;
+      }
+    }
+  }
+
+  void focusNextInput(bool forward) {
+    HTMLElement? a = getActiveElement();
+    HTMLElement[] order = [this.searchBox.input as JsValue as HTMLElement];
+    if (this.replaceShown) {
+      order.push(this.replaceBox.input as JsValue as HTMLElement);
+    }
+    if (this.detailsShown) {
+      order.push(this.includeBox.input as JsValue as HTMLElement);
+      order.push(this.excludeBox.input as JsValue as HTMLElement);
+    }
+    int at = -1;
+    for (int i = 0; i < order.length; i++) {
+      if (a != null && order[i] == a) {
+        at = i;
+      }
+    }
+    if (forward) {
+      if (at >= 0 && at + 1 < order.length) {
+        order[at + 1].focus();
+      } else if (at == order.length - 1 && this.kinds.length > 0) {
+        this.list.focus();
+      }
+    } else if (at > 0) {
+      order[at - 1].focus();
+    } else if (at < 0 && isAncestor(a, this.list)) {
+      order[order.length - 1].focus();
+    }
+  }
+
+  void toggleOption(Toggle t) {
+    t.setChecked(!t.checked);
+    if (t == this.preserveToggle) {
+      this.rebind();
+    } else {
+      this.validate();
+      this.startSearch(false);
+    }
+  }
+}
+
+void buildFilterButton(HTMLElement controls) {
+  HTMLElement b = div(controls, "find-filter-button monaco-custom-toggle");
+  b.setAttribute("style", "display: none; border-width: 1px; border-style: solid; border-image: none; border-radius: 3px; color: inherit;");
+  HTMLElement ab = div(b, "monaco-action-bar");
+  HTMLElement ul = append(ab, el("ul", "actions-container"));
+  ul.setAttribute("role", "toolbar");
+  HTMLElement li = append(ul, el("li", "action-item"));
+  li.setAttribute("role", "presentation");
+  HTMLElement dd = div(li, "monaco-dropdown");
+  HTMLElement lbl = div(dd, "dropdown-label");
+  HTMLElement a = append(lbl, el("a", "action-label notebook-filters codicon codicon-extensions-filter"));
+  a.setAttribute("role", "button");
+  a.setAttribute("aria-haspopup", "true");
+  a.setAttribute("aria-expanded", "false");
+  a.setAttribute("aria-label", "Notebook Find Filters");
+  setHover(a);
+  a.setAttribute("aria-disabled", "false");
+  a.tabIndex = 0;
+}
+
+OpenOptions pinnedOrPreview(bool pinned, bool preserveFocus) {
+  OpenOptions o = new OpenOptions();
+  o.preview = !pinned;
+  o.pinned = pinned;
+  o.preserveFocus = preserveFocus;
+  return o;
+}
+
+// The editor selection (single line), else the word at the cursor
+// (editor.find.seedSearchStringFromSelection: "always").
+string seedFrom(CodeEditor ce) {
+  TextModel? model = ce.getModel();
+  Selection? sel = ce.getSelection();
+  if (model == null || sel == null) {
+    return "";
+  }
+  if (sel.startLineNumber != sel.endLineNumber) {
+    return "";
+  }
+  string line = model.getLineContent(sel.startLineNumber);
+  if (sel.startColumn != sel.endColumn) {
+    return line.slice(sel.startColumn - 1, sel.endColumn - 1);
+  }
+  int c = sel.startColumn - 1;
+  JsValue word = new (globalThis.RegExp)("[A-Za-z0-9_$\\u00C0-\\uFFFF]", "");
+  int s = c;
+  while (s > 0 && (word.test(line.slice(s - 1, s)) as bool)) {
+    s = s - 1;
+  }
+  int e = c;
+  while (e < line.length && (word.test(line.slice(e, e + 1)) as bool)) {
+    e = e + 1;
+  }
+  return line.slice(s, e);
+}
+
+void withView(func(SearchView)->void fn) {
+  SearchView? v = current;
+  if (v != null) {
+    fn(v);
+  }
+}
+
+void openSearch(bool replace) {
+  executeCommand("workbench.view.search", null as JsValue);
+  SearchView? v = current;
+  if (v != null) {
+    if (replace && !v.replaceShown) {
+      v.setReplaceShown(true, false);
+    }
+    v.focusAndSeed();
+    if (replace) {
+      v.replaceBox.focus();
+    }
+  }
+}
 
 export void registerSearchView() {
+  registerView("workbench.view.search", "Search", "workbench.view.search", "search-view-icon", 0, (ViewPane p) => {
+    current = new SearchView(p);
+  });
+  onHost("search.result", (JsValue a) => {
+    withView((SearchView v) => { v.onResult(a.id as string, a.files); });
+  });
+  onHost("search.done", (JsValue a) => {
+    JsValue err = a.error;
+    string error = if (err is string) { err as JsValue as string } else { "" };
+    withView((SearchView v) => { v.onDone(a.id as string, a.limitHit as bool, error); });
+  });
+  registerCommand("workbench.action.findInFiles", "Find in Files", "Search", (JsValue a) => { openSearch(false); });
+  registerCommand("workbench.action.replaceInFiles", "Replace in Files", "Search", (JsValue a) => { openSearch(true); });
+  registerCommand("search.action.refreshSearchResults", "Refresh", "Search", (JsValue a) => { withView((SearchView v) => { v.refresh(); }); });
+  registerCommand("search.action.clearSearchResults", "Clear Search Results", "Search", (JsValue a) => { withView((SearchView v) => { v.clearSearch(); }); });
+  registerCommand("search.action.collapseSearchResults", "Collapse All", "Search", (JsValue a) => { withView((SearchView v) => { if (!v.collapsedAll) { v.toggleCollapseAll(); } }); });
+  registerCommand("search.action.expandSearchResults", "Expand All", "Search", (JsValue a) => { withView((SearchView v) => { if (v.collapsedAll) { v.toggleCollapseAll(); } }); });
+  registerCommand("search.action.viewAsTree", "View as Tree", "Search", (JsValue a) => { withView((SearchView v) => { if (v.mode == ViewMode.List) { v.toggleViewMode(); } }); });
+  registerCommand("search.action.viewAsList", "View as List", "Search", (JsValue a) => { withView((SearchView v) => { if (v.mode == ViewMode.Tree) { v.toggleViewMode(); } }); });
+  registerCommand("search.action.openNewEditor", "Open New Search Editor", "Search Editor", (JsValue a) => { withView((SearchView v) => { v.openInEditor(); }); });
+  registerCommand("search.action.cancel", "Cancel Search", "Search", (JsValue a) => { withView((SearchView v) => { v.cancelSearch(); }); });
+  registerCommand("search.action.replaceAll", "Replace All", "Search", (JsValue a) => { withView((SearchView v) => { v.replaceAll(); }); });
+  registerCommand("workbench.action.search.toggleQueryDetails", "Toggle Search Details", "Search", (JsValue a) => { withView((SearchView v) => { v.toggleDetails(true); }); });
+  registerCommand("search.action.focusNextSearchResult", "Focus Next Search Result", "Search", (JsValue a) => { withView((SearchView v) => { v.nextResult(true); }); });
+  registerCommand("search.action.focusPreviousSearchResult", "Focus Previous Search Result", "Search", (JsValue a) => { withView((SearchView v) => { v.nextResult(false); }); });
+  registerHiddenCommand("toggleSearchCaseSensitive", (JsValue a) => { withView((SearchView v) => { v.toggleOption(v.caseToggle); }); });
+  registerHiddenCommand("toggleSearchWholeWord", (JsValue a) => { withView((SearchView v) => { v.toggleOption(v.wordToggle); }); });
+  registerHiddenCommand("toggleSearchRegex", (JsValue a) => { withView((SearchView v) => { v.toggleOption(v.regexToggle); }); });
+  registerHiddenCommand("toggleSearchPreserveCase", (JsValue a) => { withView((SearchView v) => { v.toggleOption(v.preserveToggle); }); });
+  registerHiddenCommand("search.action.replace", (JsValue a) => { withView((SearchView v) => { if (v.focused >= 0) { v.replaceAt(v.focused); } }); });
+  registerHiddenCommand("search.action.remove", (JsValue a) => { withView((SearchView v) => { if (v.focused >= 0) { v.removeAt(v.focused); } }); });
+  registerHiddenCommand("search.focus.nextInputBox", (JsValue a) => { withView((SearchView v) => { v.focusNextInput(true); }); });
+  registerHiddenCommand("search.focus.previousInputBox", (JsValue a) => { withView((SearchView v) => { v.focusNextInput(false); }); });
+  // registered after the container's own cmd+shift+f, so these win
+  registerKeybinding("cmd+shift+f", "workbench.action.findInFiles", "");
+  registerKeybinding("cmd+shift+h", "workbench.action.replaceInFiles", "");
+  registerKeybinding("alt+cmd+c", "toggleSearchCaseSensitive", "searchViewletFocus");
+  registerKeybinding("alt+cmd+w", "toggleSearchWholeWord", "searchViewletFocus");
+  registerKeybinding("alt+cmd+r", "toggleSearchRegex", "searchViewletFocus");
+  registerKeybinding("alt+cmd+p", "toggleSearchPreserveCase", "searchViewletFocus");
+  registerKeybinding("alt+cmd+enter", "search.action.replaceAll", "searchViewletFocus && replaceActive");
+  registerKeybinding("shift+cmd+1", "search.action.replace", "searchResultsFocus && replaceActive");
+  registerKeybinding("cmd+backspace", "search.action.remove", "searchResultsFocus");
+  registerKeybinding("shift+cmd+j", "workbench.action.search.toggleQueryDetails", "searchViewletFocus");
+  registerKeybinding("f4", "search.action.focusNextSearchResult", "hasSearchResult");
+  registerKeybinding("shift+f4", "search.action.focusPreviousSearchResult", "hasSearchResult");
+  registerKeybinding("cmd+down", "search.focus.nextInputBox", "searchInputBoxFocus || replaceInputBoxFocus || patternInputBoxFocus");
+  registerKeybinding("cmd+up", "search.focus.previousInputBox", "replaceInputBoxFocus || patternInputBoxFocus || searchResultsFocus");
+  registerKeybinding("escape", "search.action.cancel", "searchViewletFocus && searchInProgress");
 }

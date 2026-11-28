@@ -1,0 +1,461 @@
+// Search model (vs/workbench/contrib/search/browser/searchTreeModel/*, replace.ts,
+// vs/workbench/services/search/common/replace.ts, searchEditorSerialization.ts): the results of
+// one text search, match previews, replace strings and file rewrites.
+
+import { basename, dirname, relativePath, sortBy, compareFileNames } from "vscode-base/src/common/strings";
+
+extern JsValue globalThis;
+
+export int MAX_PREVIEW_CHARS = 250;
+
+export flags enum QueryFlags: int { Regex = 1, CaseSensitive = 2, WordMatch = 4, UseIgnores = 8, OnlyOpenEditors = 16, OnlyChanged = 32 }
+
+export class SearchQuery {
+  string pattern = "";
+  QueryFlags flags = QueryFlags.UseIgnores;
+  string includes = "";
+  string excludes = "";
+  bool has(QueryFlags f) {
+    return this.flags.has(f);
+  }
+}
+
+// One match: a value, stored flat in its file's array.
+export class Match {
+  int line;          // 0-based
+  int start;         // UTF-16 offsets into text
+  int end;
+  string text;       // the whole line (first line of a multiline match)
+  init(int line, int start, int end, string text) {
+    this.line = line;
+    this.start = start;
+    this.end = end;
+    this.text = text;
+  }
+}
+
+export string matchText(Match m) {
+  return m.text.slice(m.start, m.end);
+}
+
+export class FileMatch {
+  string path;
+  string rel;        // relative to the workspace folder
+  string name;
+  string folder;     // the folder part of rel ("" at the root)
+  Match[] matches = [];
+  bool collapsed = false;
+  init(string path, string rel) {
+    this.path = path;
+    this.rel = rel;
+    this.name = basename(path);
+    string d = dirname(rel);
+    this.folder = if (d == "." || d == "/") { "" } else { d };
+  }
+}
+
+export class SearchResult {
+  FileMatch[] files = [];
+  Map<string, FileMatch> byPath = new Map();   // only at the host crossing, per batch
+  string root = "";
+  int total = 0;
+  int count() {
+    return this.total;
+  }
+  bool isEmpty() {
+    return this.files.length == 0;
+  }
+  void clear() {
+    this.files = [];
+    this.byPath = new Map();
+    this.total = 0;
+  }
+  // Adds one streamed batch from the host; returns true if anything changed.
+  bool addBatch(JsValue files) {
+    int n = files.length as JsValue as int;
+    bool added = false;
+    bool newFile = false;
+    for (int i = 0; i < n; i++) {
+      JsValue f = files[i];
+      string path = f.path as string;
+      FileMatch? existing = this.byPath.get(path);
+      FileMatch fm = if (existing != null) { existing } else { new FileMatch(path, relativePath(this.root, path)) };
+      if (existing == null) {
+        this.byPath.set(path, fm);
+        this.files.push(fm);
+        newFile = true;
+      }
+      JsValue ms = f.matches;
+      int nm = ms.length as JsValue as int;
+      for (int j = 0; j < nm; j++) {
+        JsValue m = ms[j];
+        fm.matches.push(new Match(m.line as JsValue as int, m.start as JsValue as int, m.end as JsValue as int, m.text as string));
+        added = true;
+      }
+      this.total = this.total + nm;
+    }
+    if (newFile) {
+      this.sort();
+    }
+    return added;
+  }
+  void sort() {
+    this.files = sortBy(this.files, (FileMatch a, FileMatch b) => comparePaths(a.rel, b.rel));
+  }
+  int indexOf(FileMatch f) {
+    for (int i = 0; i < this.files.length; i++) {
+      if (this.files[i] == f) {
+        return i;
+      }
+    }
+    return -1;
+  }
+  void removeFile(FileMatch f) {
+    FileMatch[] out = [];
+    for (FileMatch x of this.files) {
+      if (x != f) {
+        out.push(x);
+      }
+    }
+    this.files = out;
+    this.byPath.delete(f.path);
+    this.total = this.total - f.matches.length;
+  }
+  void removeMatch(FileMatch f, int index) {
+    Match[] out = [];
+    for (int i = 0; i < f.matches.length; i++) {
+      if (i != index) {
+        out.push(f.matches[i]);
+      }
+    }
+    f.matches = out;
+    this.total = this.total - 1;
+    if (out.length == 0) {
+      this.removeFile(f);
+    }
+  }
+}
+
+// Folder-first, segment by segment, like the search tree's default sort order.
+int comparePaths(string a, string b) {
+  string[] pa = a.split("/");
+  string[] pb = b.split("/");
+  int i = 0;
+  while (i < pa.length && i < pb.length) {
+    bool lastA = i == pa.length - 1;
+    bool lastB = i == pb.length - 1;
+    if (lastA != lastB) {
+      return if (lastA) { 1 } else { -1 };
+    }
+    int c = compareFileNames(pa[i], pb[i]);
+    if (c != 0) {
+      return c;
+    }
+    i = i + 1;
+  }
+  return pa.length - pb.length;
+}
+
+// ---- previews (searchTreeModel/match.ts) --------------------------------------------------
+
+export struct Preview {
+  string before;
+  string fullBefore;
+  string inside;
+  string after;
+}
+
+string trimStart(string s) {
+  return (s as JsValue).trimStart() as string;
+}
+
+// vs/base/common/strings.ts lcut: the end of `text`, at most n characters, cut at a word boundary.
+export string lcut(string text, int n, string prefix) {
+  string trimmed = trimStart(text);
+  if (trimmed.length < n) {
+    return trimmed;
+  }
+  JsValue re = new (globalThis.RegExp)("\\b", "g");
+  int i = 0;
+  while (re.test(trimmed) as bool) {
+    int li = re.lastIndex as JsValue as int;
+    if (trimmed.length - li < n) {
+      break;
+    }
+    i = li;
+    globalThis.Reflect.set(re, "lastIndex", li + 1);
+  }
+  if (i == 0) {
+    return trimmed;
+  }
+  return prefix + trimStart(trimmed.slice(i));
+}
+
+export Preview preview(Match m) {
+  string fullBefore = m.text.slice(0, m.start);
+  string before = lcut(fullBefore, 26, "…");
+  string inside = matchText(m);
+  string after = m.text.slice(m.end);
+  int remaining = MAX_PREVIEW_CHARS - before.length;
+  if (remaining < 0) {
+    remaining = 0;
+  }
+  inside = inside.slice(0, remaining);
+  remaining = remaining - inside.length;
+  after = after.slice(0, remaining);
+  return Preview{before, fullBefore, inside, after};
+}
+
+// ---- patterns ---------------------------------------------------------------------------
+
+// "a, {b,c}, d" -> ["a", "{b,c}", "d"] (commas inside braces stay).
+export string[] splitGlobs(string value) {
+  string[] out = [];
+  string cur = "";
+  int depth = 0;
+  for (int i = 0; i < value.length; i++) {
+    string c = value.slice(i, i + 1);
+    if (c == "{") {
+      depth = depth + 1;
+    } else if (c == "}" && depth > 0) {
+      depth = depth - 1;
+    }
+    if (c == "," && depth == 0) {
+      if (cur.trim().length > 0) {
+        out.push(cur.trim());
+      }
+      cur = "";
+    } else {
+      cur = cur + c;
+    }
+  }
+  if (cur.trim().length > 0) {
+    out.push(cur.trim());
+  }
+  return out;
+}
+
+export string escapeRegex(string s) {
+  return (s as JsValue).replace(new (globalThis.RegExp)("[\\\\^$.*+?()[\\]{}|/-]", "g"), "\\$&") as string;
+}
+
+// The JS RegExp the search runs as, for validation and for regex replace.
+export JsValue queryRegExp(SearchQuery q, bool global) {
+  string src = if (q.has(QueryFlags.Regex)) { q.pattern } else { escapeRegex(q.pattern) };
+  if (q.has(QueryFlags.WordMatch)) {
+    src = "\\b(?:" + src + ")\\b";
+  }
+  string flags = "m";
+  if (!q.has(QueryFlags.CaseSensitive)) {
+    flags = flags + "i";
+  }
+  if (global) {
+    flags = flags + "g";
+  }
+  return new (globalThis.RegExp)(src, flags);
+}
+
+// "" when the pattern is fine, otherwise the RegExp error.
+export string validateRegex(string pattern) {
+  try {
+    JsValue a = new (globalThis.RegExp)(pattern, "mu");
+  } catch (auto e) {
+    try {
+      JsValue b = new (globalThis.RegExp)(pattern, "m");
+    } catch (auto e2) {
+      string? msg = e2.message;
+      if (msg != null) {
+        return msg;
+      }
+      return "Invalid regular expression";
+    }
+  }
+  return "";
+}
+
+// ---- replace (vs/workbench/services/search/common/replace.ts) ---------------------------
+
+// The replace text as a JS replacement pattern: \n, \t, \\ and $0 understood as VS Code does.
+export string jsReplacePattern(string replace) {
+  string out = "";
+  int i = 0;
+  while (i < replace.length) {
+    string c = replace.slice(i, i + 1);
+    if (c == "\\" && i + 1 < replace.length) {
+      string n = replace.slice(i + 1, i + 2);
+      if (n == "n") {
+        out = out + "\n";
+        i = i + 2;
+        continue;
+      }
+      if (n == "t") {
+        out = out + "\t";
+        i = i + 2;
+        continue;
+      }
+      if (n == "\\") {
+        out = out + "\\";
+        i = i + 2;
+        continue;
+      }
+    }
+    if (c == "$" && i + 1 < replace.length && replace.slice(i + 1, i + 2) == "0") {
+      out = out + "$&";
+      i = i + 2;
+      continue;
+    }
+    out = out + c;
+    i = i + 1;
+  }
+  return out;
+}
+
+bool hasUpper(string s) {
+  return s.toLowerCase() != s;
+}
+
+bool sameSplit(string matched, string pattern, string ch) {
+  return matched.indexOf(ch) >= 0 && pattern.indexOf(ch) >= 0 && matched.split(ch).length == pattern.split(ch).length;
+}
+
+// vs/base/common/search.ts buildReplaceStringWithCasePreserved
+export string preserveCase(string matched, string pattern) {
+  if (matched.length == 0) {
+    return pattern;
+  }
+  bool hyphens = sameSplit(matched, pattern, "-");
+  bool underscores = sameSplit(matched, pattern, "_");
+  if (hyphens != underscores) {
+    string ch = if (hyphens) { "-" } else { "_" };
+    string[] ms = matched.split(ch);
+    string[] ps = pattern.split(ch);
+    string[] out = [];
+    for (int i = 0; i < ps.length; i++) {
+      out.push(preserveCase(ms[i], ps[i]));
+    }
+    return out.join(ch);
+  }
+  if (matched.toUpperCase() == matched) {
+    return pattern.toUpperCase();
+  }
+  if (matched.toLowerCase() == matched) {
+    return pattern.toLowerCase();
+  }
+  if (pattern.length == 0) {
+    return pattern;
+  }
+  string first = matched.slice(0, 1);
+  if (hasUpper(first)) {
+    return pattern.slice(0, 1).toUpperCase() + pattern.slice(1);
+  }
+  if (first.toUpperCase() != first) {
+    return pattern.slice(0, 1).toLowerCase() + pattern.slice(1);
+  }
+  return pattern;
+}
+
+// What one match becomes.
+export string replacementFor(SearchQuery q, string replace, bool keepCase, string matched) {
+  string result = replace;
+  if (q.has(QueryFlags.Regex)) {
+    try {
+      JsValue re = queryRegExp(q, false);
+      result = (matched as JsValue).replace(re, jsReplacePattern(replace)) as string;
+    } catch (auto e) {
+      result = replace;
+    }
+  }
+  if (keepCase) {
+    result = preserveCase(matched, result);
+  }
+  return result;
+}
+
+// Applies replacements for `matches` (all in one file) to `content`. Matches whose text no
+// longer matches the file are skipped. Returns the new content and how many were replaced.
+export class ReplaceOutcome {
+  string content = "";
+  int replaced = 0;
+}
+
+export ReplaceOutcome applyReplace(string content, Match[] matches, SearchQuery q, string replace, bool keepCase) {
+  string[] lines = content.split("\n");
+  // last first, so earlier offsets stay valid
+  Match[] ordered = sortBy(matches, (Match a, Match b) => if (a.line != b.line) { b.line - a.line } else { b.start - a.start });
+  ReplaceOutcome out = new ReplaceOutcome();
+  for (Match m of ordered) {
+    if (m.line >= lines.length) {
+      continue;
+    }
+    string line = lines[m.line];
+    string found = line.slice(m.start, m.end);
+    if (found != matchText(m)) {
+      continue;
+    }
+    lines[m.line] = line.slice(0, m.start) + replacementFor(q, replace, keepCase, found) + line.slice(m.end);
+    out.replaced = out.replaced + 1;
+  }
+  out.content = lines.join("\n");
+  return out;
+}
+
+// ---- search editor text (searchEditorSerialization.ts) ---------------------------------
+
+string pluralize(int n, string one, string many) {
+  return if (n == 1) { one } else { many };
+}
+
+export string serializeForEditor(SearchQuery q, SearchResult r) {
+  string[] out = ["# Query: " + q.pattern];
+  string[] flags = [];
+  if (q.has(QueryFlags.Regex)) {
+    flags.push("RegExp");
+  }
+  if (q.has(QueryFlags.CaseSensitive)) {
+    flags.push("CaseSensitive");
+  }
+  if (q.has(QueryFlags.WordMatch)) {
+    flags.push("WordMatch");
+  }
+  if (!q.has(QueryFlags.UseIgnores)) {
+    flags.push("IgnoreExcludeSettings");
+  }
+  if (flags.length > 0) {
+    out.push("# Flags: " + flags.join(" "));
+  }
+  if (q.includes.trim().length > 0) {
+    out.push("# Including: " + q.includes);
+  }
+  if (q.excludes.trim().length > 0) {
+    out.push("# Excluding: " + q.excludes);
+  }
+  out.push("");
+  int count = r.count();
+  out.push(`${count} ` + pluralize(count, "result", "results") + ` - ${r.files.length} ` + pluralize(r.files.length, "file", "files"));
+  for (FileMatch f of r.files) {
+    out.push("");
+    out.push(f.rel + ":");
+    int width = 0;
+    for (Match m of f.matches) {
+      int l = `${m.line + 1}`.length;
+      if (l > width) {
+        width = l;
+      }
+    }
+    int last = -1;
+    for (Match m of f.matches) {
+      if (m.line == last) {
+        continue;
+      }
+      last = m.line;
+      string num = `${m.line + 1}`;
+      while (num.length < width) {
+        num = " " + num;
+      }
+      out.push("  " + num + ": " + m.text);
+    }
+  }
+  out.push("");
+  return out.join("\n");
+}
+

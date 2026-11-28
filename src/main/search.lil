@@ -1,5 +1,338 @@
-// placeholder: implemented by its owner
-import { ipcMain } from "./node";
+// Text search (vs/workbench/services/search/node/ripgrepTextSearchEngine.ts): the main process
+// runs ripgrep with VS Code's arguments and streams its JSON output to the window.
+//   renderer -> main  "search.start"  { id, folder, pattern, isRegex, isCaseSensitive, isWordMatch,
+//                                       includes[], excludes[], useIgnores, maxResults }
+//   renderer -> main  "search.cancel" { id }
+//   main -> renderer  "search.result" { id, files: [{ path, matches: [{ line, text, start, end }] }] }
+//   main -> renderer  "search.done"   { id, limitHit, error }
+// Offsets are UTF-16 (JS string) offsets into the line; lines are 0-based.
+
+import { ipcMain, spawn, existsSync, join, setTimeout, ChildProcess } from "./node";
+import { jsonParse } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+
+string RG_BUNDLED = "/Applications/Visual Studio Code.app/Contents/Resources/app/node_modules.asar.unpacked/@vscode/ripgrep-universal/bin/darwin-arm64/rg";
+
+string rgPath() {
+  JsValue env = globalThis.process.env.VSCODELIL_RG;
+  if (env is string) {
+    string e = env;
+    if (e.length > 0) {
+      return e;
+    }
+  }
+  for (string p of [RG_BUNDLED, "/opt/homebrew/bin/rg", "/usr/local/bin/rg"]) {
+    if (existsSync(p)) {
+      return p;
+    }
+  }
+  return "rg";
+}
+
+bool hasGlobChars(string p) {
+  for (string c of ["*", "?", "[", "{", "/"]) {
+    if (p.indexOf(c) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// VS Code expands a bare name ("src") to "**/src" and "**/src/**"; "./x" is relative to the folder.
+string[] expandGlob(string raw) {
+  string p = raw.trim();
+  string[] out = [];
+  if (p.length == 0) {
+    return out;
+  }
+  if (p.startsWith("./")) {
+    p = p.slice(2);
+    out.push(p);
+    if (!p.endsWith("**")) {
+      out.push(p + "/**");
+    }
+    return out;
+  }
+  if (p.endsWith("/")) {
+    p = p.slice(0, p.length - 1);
+  }
+  if (!hasGlobChars(p)) {
+    out.push("**/" + p);
+    out.push("**/" + p + "/**");
+    return out;
+  }
+  if (!p.startsWith("**") && !p.startsWith("/")) {
+    out.push("**/" + p);
+  } else {
+    out.push(p);
+  }
+  if (!p.endsWith("**")) {
+    out.push(out[out.length - 1] + "/**");
+  }
+  return out;
+}
+
+string[] DEFAULT_EXCLUDES = ["**/.git", "**/.svn", "**/.hg", "**/.DS_Store", "**/Thumbs.db", "**/node_modules", "**/bower_components", "**/*.code-search"];
+
+JsValue rgArgs(JsValue q) {
+  JsValue args = globalThis.Array.of("--hidden", "--no-require-git");
+  args.push(if (q.isCaseSensitive as bool) { "--case-sensitive" } else { "--ignore-case" });
+  JsValue includes = q.includes;
+  int ni = includes.length as JsValue as int;
+  for (int i = 0; i < ni; i++) {
+    for (string g of expandGlob(includes[i] as string)) {
+      args.push("-g");
+      args.push(g);
+    }
+  }
+  bool useIgnores = q.useIgnores as bool;
+  if (useIgnores) {
+    for (string g of DEFAULT_EXCLUDES) {
+      args.push("-g");
+      args.push("!" + g);
+    }
+  }
+  JsValue excludes = q.excludes;
+  int ne = excludes.length as JsValue as int;
+  for (int i = 0; i < ne; i++) {
+    for (string g of expandGlob(excludes[i] as string)) {
+      args.push("-g");
+      args.push("!" + g);
+    }
+  }
+  if (useIgnores) {
+    args.push("--no-ignore-parent");
+  } else {
+    args.push("--no-ignore");
+  }
+  args.push("--follow");
+  args.push("--no-config");
+  args.push("--crlf");
+  if (q.isWordMatch as bool) {
+    args.push("--word-regexp");
+  }
+  if (q.isRegex as bool) {
+    string pat = q.pattern as string;
+    if (pat.indexOf("\\n") >= 0 || pat.indexOf("\n") >= 0) {
+      args.push("--multiline");
+    }
+    args.push("--regexp");
+    args.push(pat);
+  } else {
+    args.push("--fixed-strings");
+    args.push("--regexp");
+    args.push(q.pattern);
+  }
+  args.push("--json");
+  args.push("--");
+  args.push(".");
+  return args;
+}
+
+int utf16Offset(string text, JsValue buf, int byteOffset) {
+  if (!buf.truthy()) {
+    return byteOffset;
+  }
+  return (buf.subarray(0, byteOffset).toString("utf8") as string).length;
+}
+
+Map<string, Running> running = new Map();
+
+class Running {
+  string id;
+  ChildProcess child;
+  JsValue sender;
+  string folder;
+  JsValue pending;          // files not yet sent
+  JsValue byPath;           // path -> pending file entry
+  int timer = -1;
+  int count = 0;
+  int max;
+  bool limitHit = false;
+  bool finished = false;
+  string rest = "";
+  string stderr = "";
+  init(string id, ChildProcess child, JsValue sender, string folder, int max) {
+    this.id = id;
+    this.child = child;
+    this.sender = sender;
+    this.folder = folder;
+    this.max = max;
+    this.pending = globalThis.Array.of();
+    this.byPath = new (globalThis.Map)();
+  }
+
+  void flush() {
+    this.timer = -1;
+    if ((this.pending.length as JsValue as int) == 0) {
+      return;
+    }
+    if (!(this.sender.isDestroyed() as bool)) {
+      this.sender.send("search.result", object { id: this.id, files: this.pending });
+    }
+    this.pending = globalThis.Array.of();
+    this.byPath = new (globalThis.Map)();
+  }
+
+  void schedule() {
+    if (this.timer >= 0) {
+      return;
+    }
+    Running self = this;
+    this.timer = setTimeout(() => { self.flush(); }, 30);
+  }
+
+  void onLine(string line) {
+    if (line.length == 0 || this.limitHit) {
+      return;
+    }
+    JsValue m = null as JsValue;
+    try {
+      m = jsonParse(line);
+    } catch (auto e) {
+      return;
+    }
+    if ((m.type as string) != "match") {
+      return;
+    }
+    JsValue data = m.data;
+    JsValue textV = data.lines.text;
+    JsValue pathV = data.path.text;
+    if (!(textV is string) || !(pathV is string)) {
+      return;
+    }
+    string text = textV;
+    string rel = pathV;
+    if (rel.startsWith("./")) {
+      rel = rel.slice(2);
+    }
+    string path = join(this.folder, rel);
+    JsValue buf = null as JsValue;
+    JsValue Buffer = globalThis.Buffer;
+    if ((Buffer.byteLength(text, "utf8") as JsValue as int) != text.length) {
+      buf = Buffer.from(text, "utf8");
+    }
+    int lineNo = (data.line_number as JsValue as int) - 1;
+    // ripgrep keeps the line terminator; the preview does not.
+    string shown = text;
+    while (shown.endsWith("\n") || shown.endsWith("\r")) {
+      shown = shown.slice(0, shown.length - 1);
+    }
+    JsValue entry = this.byPath.get(path);
+    if (!entry.truthy()) {
+      entry = object { path: path, matches: globalThis.Array.of() };
+      this.byPath.set(path, entry);
+      this.pending.push(entry);
+    }
+    JsValue subs = data.submatches;
+    int n = subs.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue s = subs[i];
+      int start = utf16Offset(text, buf, s.start as JsValue as int);
+      int end = utf16Offset(text, buf, s.end as JsValue as int);
+      // A multiline match ends on a later line; the row previews its first line.
+      string firstLine = shown;
+      int nl = text.indexOf("\n");
+      if (nl >= 0 && end > nl) {
+        firstLine = text.slice(0, nl);
+        while (firstLine.endsWith("\r")) {
+          firstLine = firstLine.slice(0, firstLine.length - 1);
+        }
+        end = firstLine.length;
+      }
+      entry.matches.push(object { line: lineNo, text: firstLine, start: start, end: end });
+      this.count = this.count + 1;
+      if (this.count >= this.max) {
+        this.limitHit = true;
+        this.child.kill("SIGTERM");
+        break;
+      }
+    }
+    this.schedule();
+  }
+
+  void onData(string chunk) {
+    string all = this.rest + chunk;
+    string[] lines = all.split("\n");
+    this.rest = lines[lines.length - 1];
+    for (int i = 0; i < lines.length - 1; i++) {
+      this.onLine(lines[i]);
+    }
+  }
+
+  void finish(int code) {
+    if (this.finished) {
+      return;
+    }
+    this.finished = true;
+    if (this.rest.length > 0) {
+      this.onLine(this.rest);
+      this.rest = "";
+    }
+    this.flush();
+    running.delete(this.id);
+    // ripgrep exits 1 for "no matches"; 2 with a message for a bad pattern.
+    string error = "";
+    if (code == 2 && !this.limitHit) {
+      string[] parts = this.stderr.trim().split("\n");
+      for (string p of parts) {
+        if (p.trim().length > 0 && error.length == 0 && p.indexOf("regex parse error") >= 0) {
+          error = "Regex parse error";
+        }
+      }
+      if (error.length == 0 && this.count == 0 && this.stderr.indexOf("error parsing glob") >= 0) {
+        error = "Error parsing glob";
+      }
+    }
+    if (!(this.sender.isDestroyed() as bool)) {
+      this.sender.send("search.done", object { id: this.id, limitHit: this.limitHit, error: error });
+    }
+  }
+}
+
+void start(JsValue sender, JsValue q) {
+  JsValue idv = q.id;
+  JsValue fv = q.folder;
+  if (!(idv is string)) {
+    return;
+  }
+  string id = idv as JsValue as string;
+  string folder = if (fv is string) { fv as JsValue as string } else { "" };
+  JsValue max = q.maxResults;
+  int maxResults = if (max is float) { max as JsValue as int } else { 20000 };
+  JsValue pv = q.pattern;
+  if (folder.length == 0 || !(pv is string) || !existsSync(folder)) {
+    sender.send("search.done", object { id: id, limitHit: false, error: "" });
+    return;
+  }
+  ChildProcess child = spawn(rgPath(), rgArgs(q), object { cwd: folder, stdio: globalThis.Array.of("ignore", "pipe", "pipe") });
+  Running r = new Running(id, child, sender, folder, maxResults);
+  running.set(id, r);
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (string chunk) => { r.onData(chunk); });
+  child.stderr.on("data", (string chunk) => { r.stderr = r.stderr + chunk; });
+  child.on("error", (JsValue e) => { r.finish(1); });
+  child.on("close", (JsValue code) => {
+    r.finish(if (code is float) { code as JsValue as int } else { 0 });
+  });
+}
+
+void cancel(string id) {
+  Running? r = running.get(id);
+  if (r != null) {
+    r.finished = true;
+    running.delete(id);
+    r.child.kill("SIGTERM");
+  }
+}
 
 export void registerSearch() {
+  ipcMain.on("search.start", (JsValue event, JsValue arg) => {
+    start(event.sender, arg);
+  });
+  ipcMain.on("search.cancel", (JsValue event, JsValue arg) => {
+    cancel(arg.id as string);
+  });
 }
