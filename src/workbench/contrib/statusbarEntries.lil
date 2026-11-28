@@ -3,7 +3,7 @@
 // notifications bell. Editor entries (Ln/Col, indentation, encoding, EOL, language) belong to
 // the editor part.
 
-import { addStatusEntry, StatusEntry } from "../parts/statusbar/statusbar";
+import { addStatusEntry, StatusEntry, setCompactLocation, hookStatusbarStyles } from "../parts/statusbar/statusbar";
 import { countSeverity, onDidChangeMarkers } from "../services/markers";
 import { repository, onDidChangeStatus, Repository } from "../services/scm";
 
@@ -62,7 +62,10 @@ export void registerStatusbarEntries() {
   remote.update("$(remote)", "Open a Remote Window", "workbench.action.remote.showMenu");
 
   branchEntry = addStatusEntry("status.scm.0", "left", 10000.0, "", "", "git.checkout");
-  syncEntry = addStatusEntry("status.scm.1", "left", 9999.0, "", "", "git.sync");
+  StatusEntry sync = addStatusEntry("status.scm.1", "left", 9999.0, "", "", "git.sync");
+  // The git extension places sync right of the branch, compact (statusbar.ts).
+  setCompactLocation(sync, "status.scm.0", "right");
+  syncEntry = sync;
   updateGit();
   onDidChangeStatus.on(() => { updateGit(); });
 
@@ -77,4 +80,5 @@ export void registerStatusbarEntries() {
   onDidChangeMarkers.on(updateProblems);
 
   addStatusEntry("status.notifications", "right", -100000.0, "$(bell)", "No Notifications", "notifications.toggleList");
+  hookStatusbarStyles();
 }

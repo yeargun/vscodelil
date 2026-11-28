@@ -5,6 +5,8 @@ import { HTMLElement, Event, el, append, div, toggleClass, span, document } from
 import { statusbarPart } from "../../layout";
 import { executeCommand } from "../../../platform/commands";
 import { sortBy } from "vscode-base/src/common/strings";
+import { onDidColorThemeChange, ColorTheme } from "../../../platform/theme";
+import { hasFolder, onDidChangeWorkspace } from "../../services/workspace";
 
 export class StatusEntry {
   string id;
@@ -15,6 +17,10 @@ export class StatusEntry {
   string command = "";
   string extraClass = "";
   bool visible = true;
+  // Compact placement next to another entry (IStatusbarEntryLocation with compact: true):
+  // the id of that entry and which side of it this one sits on.
+  string compactLocation = "";
+  string compactAlignment = "";
   string backgroundColor = "";
   string color = "";
   HTMLElement element;
@@ -35,6 +41,8 @@ export class StatusEntry {
         executeCommand(self.command, null as JsValue);
       }
     });
+    this.label.addEventListener("mouseover", (Event e) => { compactHover(self, true); });
+    this.label.addEventListener("mouseout", (Event e) => { compactHover(self, false); });
   }
   void update(string text, string tooltip, string command) {
     this.text = text;
@@ -129,6 +137,250 @@ void layoutEntries() {
     rightOrdered.push(right[i]);
   }
   placeAll(rightItems, rightOrdered);
+  updateCompactEntries();
+}
+
+// Makes `entry` sit tight against the entry `locationId`, on its `alignment` side
+// ("left" | "right"), with shared hover feedback (statusbarPart.updateCompactEntries).
+export void setCompactLocation(StatusEntry entry, string locationId, string alignment) {
+  entry.compactLocation = locationId;
+  entry.compactAlignment = alignment;
+  layoutEntries();
+}
+
+StatusEntry? entryById(string id) {
+  for (StatusEntry e of entries) {
+    if (e.id == id) {
+      return e;
+    }
+  }
+  return null;
+}
+
+void updateCompactEntries() {
+  for (StatusEntry e of entries) {
+    e.element.classList.remove("compact-left");
+    e.element.classList.remove("compact-right");
+  }
+  for (StatusEntry e of entries) {
+    if (!e.visible || e.compactLocation.length == 0) {
+      continue;
+    }
+    StatusEntry? found = entryById(e.compactLocation);
+    if (found != null) {
+      StatusEntry loc = found;
+      if (loc.visible) {
+        if (e.compactAlignment == "left") {
+          loc.element.classList.add("compact-left");
+          e.element.classList.add("compact-right");
+        } else {
+          loc.element.classList.add("compact-right");
+          e.element.classList.add("compact-left");
+        }
+      }
+    }
+  }
+}
+
+// The entry a compact chain ends at (entries reference each other by location).
+StatusEntry compactRoot(StatusEntry e) {
+  StatusEntry r = e;
+  for (int guard = 0; guard < 10 && r.compactLocation.length > 0; guard++) {
+    StatusEntry? next = entryById(r.compactLocation);
+    if (next != null) {
+      r = next;
+    } else {
+      return r;
+    }
+  }
+  return r;
+}
+
+// Every visible entry in the compact group of `e`.
+StatusEntry[] compactGroup(StatusEntry e) {
+  StatusEntry root = compactRoot(e);
+  StatusEntry[] out = [];
+  for (StatusEntry x of entries) {
+    if (x.visible && compactRoot(x) == root) {
+      out.push(x);
+    }
+  }
+  return out;
+}
+
+void compactHover(StatusEntry e, bool over) {
+  if (e.command.length == 0) {
+    return;
+  }
+  StatusEntry[] group = compactGroup(e);
+  if (group.length < 2) {
+    return;
+  }
+  for (StatusEntry g of group) {
+    g.label.style.backgroundColor = if (over) { "var(--vscode-statusBarItem-hoverBackground)" } else { "" };
+  }
+  if (over) {
+    e.label.style.backgroundColor = "var(--vscode-statusBarItem-compactHoverBackground)";
+  }
+}
+
+// ---- styles (statusbarPart.updateStyles) -----------------------------------------------------
+
+extern JsValue globalThis;
+
+// A theme colour as RGBA (0..255, alpha 0..1), or [] when the theme leaves it unset.
+float[] themeColor(string id) {
+  string v = (globalThis.getComputedStyle(statusbarPart.element).getPropertyValue("--vscode-" + id.split(".").join("-")) as string).trim();
+  return parseColor(v);
+}
+
+float hexByte(string h) {
+  return globalThis.parseInt(h, 16) as JsValue as float;
+}
+
+float[] parseColor(string v) {
+  if (v.startsWith("#")) {
+    string h = v.slice(1);
+    if (h.length == 3 || h.length == 4) {
+      string full = "";
+      for (int i = 0; i < h.length; i++) {
+        full = full + h.charAt(i) + h.charAt(i);
+      }
+      h = full;
+    }
+    float a = if (h.length == 8) { hexByte(h.slice(6, 8)) / 255.0 } else { 1.0 };
+    return [hexByte(h.slice(0, 2)), hexByte(h.slice(2, 4)), hexByte(h.slice(4, 6)), a];
+  }
+  if (v.startsWith("rgb")) {
+    string[] parts = v.slice(v.indexOf("(") + 1, v.lastIndexOf(")")).split(",");
+    float[] out = [];
+    for (string p of parts) {
+      out.push(globalThis.parseFloat(p.trim()) as JsValue as float);
+    }
+    if (out.length == 3) {
+      out.push(1.0);
+    }
+    return out;
+  }
+  return [];
+}
+
+// Color.makeOpaque: blends a translucent colour over an opaque background (RGBA truncates).
+float[] makeOpaque(float[] c, float[] bg) {
+  if (c.length < 4 || c[3] >= 1.0) {
+    return c;
+  }
+  float a = c[3];
+  return [trunc(bg[0] - a * (bg[0] - c[0])), trunc(bg[1] - a * (bg[1] - c[1])), trunc(bg[2] - a * (bg[2] - c[2])), 1.0];
+}
+
+float trunc(float x) {
+  return globalThis.Math.trunc(x) as JsValue as float;
+}
+
+bool sameColor(float[] a, float[] b) {
+  return a.length == 4 && b.length == 4 && a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+string cssColor(float[] c) {
+  if (c.length < 4) {
+    return "";
+  }
+  return "rgba(" + c[0] + ", " + c[1] + ", " + c[2] + ", " + c[3] + ")";
+}
+
+bool floatingPanels() {
+  JsValue wb = statusbarPart.element.closest(".monaco-workbench") as JsValue;
+  return wb.truthy() && (wb.classList.contains("floating-panels") as JsValue as bool);
+}
+
+bool highContrast() {
+  return document.body.classList.contains("hc-black") || document.body.classList.contains("hc-light");
+}
+
+// getModernUIShellBackground: the opaque shell colour around the floating surfaces.
+float[] shellBackground(bool inactive) {
+  string wbHex = "#252526";
+  if (document.body.classList.contains("vs")) {
+    wbHex = "#F3F3F3";
+  } else if (document.body.classList.contains("hc-light")) {
+    wbHex = "#FFFFFF";
+  } else if (document.body.classList.contains("hc-black")) {
+    wbHex = "#000000";
+  }
+  float[] wbBg = parseColor(wbHex);
+  string[] ids = if (inactive) { ["modernUI.inactiveShellBackground", "modernUI.shellBackground", "titleBar.inactiveBackground", "titleBar.activeBackground"] } else { ["modernUI.shellBackground", "titleBar.activeBackground"] };
+  for (string id of ids) {
+    float[] c = themeColor(id);
+    if (c.length == 4) {
+      return makeOpaque(c, wbBg);
+    }
+  }
+  return [];
+}
+
+HTMLElement? styleElement = null;
+
+export void updateStatusbarStyles() {
+  HTMLElement c = statusbarPart.element;
+  bool folder = hasFolder();
+  string background = if (folder) { "statusBar.background" } else { "statusBar.noFolderBackground" };
+  bool inactive = !(document.hasFocus() as JsValue as bool);
+  float[] inactiveBg = if (inactive && folder) { themeColor("statusBar.inactiveBackground") } else { [] };
+  float[] bg = if (inactiveBg.length == 4) { inactiveBg } else { themeColor(background) };
+  string bgCss = cssColor(bg);
+  c.style.backgroundColor = bgCss;
+  c.style.boxShadow = if (floatingPanels() && !highContrast() && bgCss.length > 0) { "0 1px 0 " + bgCss } else { "" };
+  bool matches = false;
+  if (floatingPanels()) {
+    float[] shell = shellBackground(inactive);
+    if (shell.length == 4) {
+      float[] painted = if (bg.length == 4) { makeOpaque(bg, shell) } else { shell };
+      matches = sameColor(painted, shell);
+    }
+  }
+  toggleClass(c, "matches-shell-background", matches);
+  c.style.color = cssColor(themeColor(if (folder) { "statusBar.foreground" } else { "statusBar.noFolderForeground" }));
+  float[] border = themeColor(if (folder) { "statusBar.border" } else { "statusBar.noFolderBorder" });
+  if (border.length < 4) {
+    border = themeColor("contrastBorder");
+  }
+  if (border.length == 4) {
+    c.classList.add("status-border-top");
+    c.style.setProperty("--status-border-top-color", cssColor(border));
+  } else {
+    c.classList.remove("status-border-top");
+    c.style.removeProperty("--status-border-top-color");
+  }
+  HTMLElement? existing = styleElement;
+  HTMLElement s = el("style", "");
+  if (existing != null) {
+    s = existing;
+  } else {
+    s.setAttribute("type", "text/css");
+    s.setAttribute("media", "screen");
+    c.appendChild(s);
+    styleElement = s;
+  }
+  float[] activeContrast = themeColor("contrastActiveBorder");
+  string itemFocus = if (activeContrast.length == 4) { cssColor(activeContrast) } else { cssColor(themeColor("statusBarItem.focusBorder")) };
+  string beak = if (border.length == 4) { cssColor(border) } else { bgCss };
+  s.textContent = "\n\n\t\t\t\t/* Status bar focus outline */\n\t\t\t\t.monaco-workbench .part.statusbar:focus {\n\t\t\t\t\toutline-color: " + cssColor(themeColor("statusBar.focusBorder")) + ";\n\t\t\t\t}\n\n\t\t\t\t/* Status bar item focus outline */\n\t\t\t\t.monaco-workbench .part.statusbar > .items-container > .statusbar-item a:focus-visible {\n\t\t\t\t\toutline: 1px solid " + itemFocus + ";\n\t\t\t\t\toutline-offset: " + if (border.length == 4) { "-2px" } else { "-1px" } + ";\n\t\t\t\t}\n\n\t\t\t\t/* Notification Beak */\n\t\t\t\t.monaco-workbench .part.statusbar > .items-container > .statusbar-item.has-beak > .status-bar-item-beak-container:before {\n\t\t\t\t\tborder-bottom-color: " + beak + ";\n\t\t\t\t}\n\t\t\t";
+}
+
+bool stylesHooked = false;
+
+// Re-applies the status bar colours on theme, folder and window focus changes.
+export void hookStatusbarStyles() {
+  if (stylesHooked) {
+    return;
+  }
+  stylesHooked = true;
+  updateStatusbarStyles();
+  onDidColorThemeChange.event((ColorTheme t) => { globalThis.requestAnimationFrame(() => { updateStatusbarStyles(); }); });
+  onDidChangeWorkspace.on(() => { updateStatusbarStyles(); });
+  globalThis.addEventListener("focus", () => { updateStatusbarStyles(); });
+  globalThis.addEventListener("blur", () => { updateStatusbarStyles(); });
 }
 
 void placeAll(HTMLElement container, StatusEntry[] list) {
