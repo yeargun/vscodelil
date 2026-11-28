@@ -1,0 +1,154 @@
+// View welcome content (vs/workbench/browser/parts/views/viewPane.ts, WelcomeView.render):
+// lines of text with [label](target) links. A line that is only a link becomes a button;
+// other lines are paragraphs with inline links. Targets are "command:<id>" or URLs.
+
+import { HTMLElement, Event, el, append, div, span } from "vscode-base/src/browser/dom";
+import { executeCommand } from "../platform/commands";
+import { invoke } from "../base/host";
+
+class LinkNode {
+  string label;
+  string href;
+  init(string label, string href) {
+    this.label = label;
+    this.href = href;
+  }
+}
+
+// Splits "text [a](b) more" into nodes; text nodes have href "".
+LinkNode[] parseLinkedText(string line) {
+  LinkNode[] out = [];
+  Regex re = new Regex("\\[([^\\]]+)\\]\\(([^\\)\\s]+)(?: \"[^\"]*\")?\\)", "g");
+  int last = 0;
+  JsValue m = re.exec(line) as JsValue;
+  while (m.truthy()) {
+    int index = m.index as JsValue as int;
+    if (index > last) {
+      out.push(new LinkNode(line.slice(last, index), ""));
+    }
+    out.push(new LinkNode(m[1] as string, m[2] as string));
+    last = index + ((m[0] as string).length);
+    m = re.exec(line) as JsValue;
+  }
+  if (last < line.length) {
+    out.push(new LinkNode(line.slice(last), ""));
+  }
+  return out;
+}
+
+export void openLink(string href) {
+  if (href.startsWith("command:")) {
+    string rest = href.slice(8);
+    int q = rest.indexOf("?");
+    if (q >= 0) {
+      string id = rest.slice(0, q);
+      JsValue arg = null as JsValue;
+      try {
+        JsValue parsed = (globalThis.JSON.parse(globalThis.decodeURIComponent(rest.slice(q + 1)))) as JsValue;
+        arg = if (parsed.isArray() && (parsed.length as JsValue as float) == 1.0) { parsed[0] } else { parsed };
+      } catch (auto e) {
+      }
+      executeCommand(id, arg);
+    } else {
+      executeCommand(rest, null as JsValue);
+    }
+    return;
+  }
+  invoke("shell.openExternal", href as JsValue);
+}
+
+extern JsValue globalThis;
+
+// Text with $(codicon) segments (renderLabelWithIcons).
+export void appendLabelWithIcons(HTMLElement parent, string text) {
+  int i = 0;
+  string buf = "";
+  while (i < text.length) {
+    if (text.charAt(i) == "$" && i + 1 < text.length && text.charAt(i + 1) == "(") {
+      int close = text.indexOf(")", i);
+      if (close > 0) {
+        if (buf.length > 0) {
+          span(parent, "", buf);
+          buf = "";
+        }
+        append(parent, el("span", "codicon codicon-" + text.slice(i + 2, close)));
+        i = close + 1;
+        continue;
+      }
+    }
+    buf = buf + text.charAt(i);
+    i = i + 1;
+  }
+  if (buf.length > 0) {
+    span(parent, "", buf);
+  }
+}
+
+// The welcome button (defaultButtonStyles).
+export HTMLElement textButton(HTMLElement parent, string label, string title, func()->void run) {
+  HTMLElement a = append(parent, el("a", "monaco-button monaco-text-button"));
+  a.tabIndex = 0;
+  a.setAttribute("role", "button");
+  if (title.length > 0) {
+    a.title = title;
+  }
+  a.setAttribute("style", "color: var(--vscode-button-foreground); background-color: var(--vscode-button-background); border: 1px solid var(--vscode-button-border);");
+  appendLabelWithIcons(a, label);
+  a.addEventListener("click", (Event e) => {
+    e.preventDefault();
+    run();
+  });
+  return a;
+}
+
+// Fills `body` (the pane body) with welcome content. Returns the .welcome-view element.
+export HTMLElement renderWelcome(HTMLElement body, string content) {
+  body.classList.add("welcome");
+  HTMLElement view = div(body, "welcome-view");
+  HTMLElement scroll = div(view, "monaco-scrollable-element  mac");
+  scroll.setAttribute("role", "presentation");
+  scroll.setAttribute("style", "position: relative; overflow: hidden;");
+  HTMLElement contentEl = div(scroll, "welcome-view-content");
+  contentEl.tabIndex = 0;
+  contentEl.setAttribute("role", "region");
+  contentEl.setAttribute("aria-label", "Welcome");
+  contentEl.setAttribute("style", "overflow: hidden;");
+  for (string raw of content.split("\n")) {
+    string line = raw.trim();
+    if (line.length == 0) {
+      continue;
+    }
+    LinkNode[] nodes = parseLinkedText(line);
+    if (nodes.length == 1 && nodes[0].href.length > 0) {
+      LinkNode n = nodes[0];
+      HTMLElement bc = div(contentEl, "button-container");
+      textButton(bc, n.label, "", () => { openLink(n.href); });
+      continue;
+    }
+    HTMLElement p = append(contentEl, el("p", ""));
+    for (LinkNode n of nodes) {
+      if (n.href.length > 0) {
+        HTMLElement a = append(p, el("a", "monaco-link"));
+        a.tabIndex = 0;
+        a.setAttribute("href", n.href);
+        a.title = n.href;
+        a.textContent = n.label;
+        a.addEventListener("click", (Event e) => {
+          e.preventDefault();
+          openLink(n.href);
+        });
+      } else {
+        appendLabelWithIcons(p, n.label);
+      }
+    }
+  }
+  return view;
+}
+
+export void clearWelcome(HTMLElement body) {
+  body.classList.remove("welcome");
+  JsValue old = (body as JsValue).querySelector(":scope > .welcome-view");
+  if (old.truthy()) {
+    old.remove();
+  }
+}

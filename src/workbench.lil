@@ -31,6 +31,8 @@ import { registerChat } from "./workbench/contrib/chat/chatView";
 import { registerPreferences } from "./workbench/contrib/preferences/preferences";
 import { registerThemes } from "./workbench/contrib/themes/themes";
 import { registerWelcome } from "./workbench/contrib/welcome/welcome";
+import { registerStatusbarEntries } from "./workbench/contrib/statusbarEntries";
+import { initScm } from "./workbench/services/scm";
 
 async void main() {
   installNativeContextMenu();
@@ -59,6 +61,7 @@ async void main() {
   registerCoreActions();
   registerPreferences();
   registerThemes();
+  registerStatusbarEntries();
 
   createTitlebar();
   createEditorPart();
@@ -70,6 +73,7 @@ async void main() {
   sidebar.open("workbench.view.explorer");
   auxiliarybar.open("workbench.panel.chat");
   registerWelcome();
+  initScm();
 
   onHost("menu.command", (JsValue id) => { executeCommand(id as string, null as JsValue); });
   onHost("window.focus", (JsValue focused) => { setTitlebarActive(focused.truthy()); });

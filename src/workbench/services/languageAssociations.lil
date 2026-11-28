@@ -1,0 +1,109 @@
+// File name → language id, as contributed by VS Code's built-in language extensions
+// (extensions/*/package.json "languages": filenames, then extensions). These are VS Code's ids,
+// which the file icon theme keys on (`<id>-lang-file-icon`).
+
+Map<string, string> byFilename = new Map();
+Map<string, string> byExtension = new Map();
+bool loaded = false;
+
+void add(string id, string exts, string filenames) {
+  if (exts.length > 0) {
+    for (string e of exts.split(" ")) {
+      byExtension.set(e, id);
+    }
+  }
+  if (filenames.length > 0) {
+    for (string f of filenames.split(" ")) {
+      byFilename.set(f.toLowerCase(), id);
+    }
+  }
+}
+
+void load() {
+  loaded = true;
+  add("typescript", ".ts .cts .mts", "");
+  add("typescriptreact", ".tsx", "");
+  add("javascript", ".js .es6 .mjs .cjs .pac", "jakefile");
+  add("javascriptreact", ".jsx", "");
+  add("json", ".json .bowerrc .jscsrc .webmanifest .js.map .css.map .ts.map .har .jslintrc .jsonld .geojson .ipynb .vuerc", "composer.lock .watchmanconfig");
+  add("jsonc", ".jsonc .eslintrc .eslintrc.json .jsfmtrc .jshintrc .swcrc .hintrc .babelrc .code-workspace .language-configuration.json .code-snippets .code-profile", "babel.config.json bun.lock .babelrc.json .ember-cli typedoc.json tsconfig.json jsconfig.json settings.json launch.json tasks.json keybindings.json extensions.json argv.json profiles.json devcontainer.json .devcontainer.json");
+  add("jsonl", ".jsonl .ndjson", "");
+  add("markdown", ".md .mkd .mdwn .mdown .markdown .markdn .mdtxt .mdtext .workbook", "");
+  add("python", ".py .rpy .pyw .cpy .gyp .gypi .pyi .ipy .pyt", "SConstruct SConscript");
+  add("html", ".html .htm .shtml .xhtml .xht .mdoc .jsp .asp .aspx .jshtm .volt .ejs .rhtml", "");
+  add("css", ".css", "");
+  add("scss", ".scss", "");
+  add("less", ".less", "");
+  add("yaml", ".yaml .yml .eyaml .eyml .cff .yaml-tmlanguage .yaml-tmpreferences .yaml-tmtheme .winget", "");
+  add("dockercompose", "", "compose.yaml compose.yml docker-compose.yaml docker-compose.yml");
+  add("xml", ".xml .xsd .ascx .atom .axml .axaml .bpmn .cpt .csl .csproj .dita .ditamap .dtd .ent .mod .dtml .fsproj .fxml .iml .isml .jmx .launch .menu .mxml .nuspec .opml .owl .proj .props .pt .publishsettings .pubxml .rdf .rng .rss .shproj .storyboard .targets .tld .tmx .vbproj .vcxproj .wsdl .wxi .wxl .wxs .xaml .xbl .xib .xlf .xliff .xpdl .xul .xoml .plist .svg", "");
+  add("xsl", ".xsl .xslt", "");
+  add("shellscript", ".sh .bash .bashrc .bash_aliases .bash_profile .bash_login .ebuild .profile .bash_logout .xprofile .xsession .xsessionrc .zsh .zshrc .zprofile .zlogin .zlogout .zshenv .zsh-theme .fish .ksh .csh .cshrc .tcshrc .yashrc .yash_profile", "APKBUILD PKGBUILD .envrc .hushlogin zshrc zshenv zlogin zprofile zlogout bashrc_Apple_Terminal zshrc_Apple_Terminal");
+  add("dockerfile", ".dockerfile .containerfile", "Dockerfile Containerfile");
+  add("makefile", ".mak .mk", "Makefile makefile GNUmakefile OCamlMakefile");
+  add("go", ".go", "");
+  add("rust", ".rs", "");
+  add("java", ".java .jav", "");
+  add("c", ".c .i", "");
+  add("cpp", ".cpp .cppm .cc .ccm .cxx .cxxm .c++ .c++m .hpp .hh .hxx .h++ .h .ii .ino .inl .ipp .ixx .tpp .txx .hpp.in .h.in", "");
+  add("csharp", ".cs .csx .cake", "");
+  add("objective-c", ".m", "");
+  add("objective-cpp", ".mm", "");
+  add("swift", ".swift", "");
+  add("php", ".php .php4 .php5 .phtml .ctp", "");
+  add("ruby", ".rb .rbx .rjs .gemspec .rake .ru .erb .podspec .rbi", "rakefile gemfile guardfile podfile capfile cheffile hobofile vagrantfile appraisals rantfile berksfile berksfile.lock thorfile puppetfile dangerfile brewfile fastfile appfile deliverfile matchfile scanfile snapfile gymfile");
+  add("lua", ".lua", "");
+  add("sql", ".sql .dsql", "");
+  add("ini", ".ini", "");
+  add("properties", ".conf .properties .cfg .directory .gitattributes .gitconfig .gitmodules .editorconfig .repo", "gitattributes gitconfig gitmodules .npmrc");
+  add("ignore", ".gitignore_global .gitignore .git-blame-ignore-revs", ".vscodeignore .npmignore .dockerignore .eslintignore .prettierignore");
+  add("bat", ".bat .cmd", "");
+  add("powershell", ".ps1 .psm1 .psd1 .pssc .psrc", "");
+  add("perl", ".pl .pm .pod .t .PL .psgi", "");
+  add("raku", ".raku .rakumod .rakutest .rakudoc .nqp .p6 .pl6 .pm6", "");
+  add("r", ".r .rhistory .rprofile .rt", "");
+  add("dart", ".dart", "");
+  add("groovy", ".groovy .gvy .gradle .jenkinsfile .nf", "Jenkinsfile");
+  add("handlebars", ".handlebars .hbs .hjs", "");
+  add("pug", ".pug .jade", "");
+  add("fsharp", ".fs .fsi .fsx .fsscript", "");
+  add("julia", ".jl", "");
+  add("latex", ".tex .ltx .ctx", "");
+  add("tex", ".sty .cls .bbx .cbx", "");
+  add("bibtex", ".bib", "");
+  add("restructuredtext", ".rst", "");
+  add("coffeescript", ".coffee .cson .iced", "");
+  add("clojure", ".clj .cljs .cljc .cljx .clojure .edn", "");
+  add("razor", ".cshtml .razor", "");
+  add("vb", ".vb .brs .vbs .bas .vba", "");
+  add("hlsl", ".hlsl .hlsli .fx .fxh .vsh .psh .cginc .compute", "");
+  add("shaderlab", ".shader", "");
+  add("diff", ".diff .patch .rej", "");
+  add("log", ".log", "");
+  add("git-commit", "", "COMMIT_EDITMSG MERGE_MSG");
+  add("git-rebase", "", "git-rebase-todo");
+  add("snippets", ".code-snippets", "");
+  add("search-result", ".code-search", "");
+  add("plaintext", ".txt", "");
+}
+
+// "" when nothing matches. Filenames win over extensions; longer extensions win.
+export string languageForFileName(string name) {
+  if (!loaded) {
+    load();
+  }
+  string lower = name.toLowerCase();
+  string? f = byFilename.get(lower);
+  if (f != null) {
+    return f;
+  }
+  int dot = lower.indexOf(".");
+  while (dot >= 0) {
+    string? e = byExtension.get(lower.slice(dot));
+    if (e != null) {
+      return e;
+    }
+    dot = lower.indexOf(".", dot + 1);
+  }
+  return "";
+}

@@ -41,7 +41,7 @@ export void notifyError(string message) {
 // Shows a progress notification/status; returns a function that ends it.
 export func()->void startProgress(string title) {
   if (progressHandler != null) {
-    func(string)->func()->void f = progressHandler as func(string)->func()->void;
+    func(string)->func()->void f = progressHandler as JsValue as func(string)->func()->void;
     return f(title);
   }
   return () => {};

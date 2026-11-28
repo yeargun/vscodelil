@@ -68,7 +68,7 @@ export void renderLabel(HTMLElement target, string text) {
           buf = "";
         }
         string name = text.slice(i + 2, close);
-        string cls = "codicon codicon-" + name.replace("~spin", "");
+        string cls = "codicon codicon-" + name.split("~spin").join("");
         if (name.endsWith("~spin")) {
           cls = cls + " codicon-modifier-spin";
         }

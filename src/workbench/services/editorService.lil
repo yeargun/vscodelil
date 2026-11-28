@@ -115,7 +115,7 @@ export string activeFile() {
 
 export CodeEditor? activeCodeEditor() {
   if (activeCodeEditorHandler != null) {
-    func()->CodeEditor? f = activeCodeEditorHandler as func()->CodeEditor?;
+    func()->CodeEditor? f = activeCodeEditorHandler as JsValue as func()->CodeEditor?;
     return f();
   }
   return null;
@@ -124,7 +124,7 @@ export CodeEditor? activeCodeEditor() {
 // Paths of every open file editor (all groups).
 export string[] openFiles() {
   if (openFilesHandler != null) {
-    func()->string[] f = openFilesHandler as func()->string[];
+    func()->string[] f = openFilesHandler as JsValue as func()->string[];
     return f();
   }
   return [];

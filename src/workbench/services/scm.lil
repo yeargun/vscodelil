@@ -1,0 +1,637 @@
+// Git repository model (extensions/git/src/repository.ts + git.ts, in the renderer). Runs git
+// through the main process (`git.run`), parses `status --porcelain=v2`, keeps the resource
+// groups (Merge Changes, Staged Changes, Changes) and the HEAD state, and feeds the file
+// decorations. The Source Control view and the status bar render from it.
+
+import { invoke, onHost, watchFolder } from "../../base/host";
+import { Signal } from "vscode-base/src/common/event";
+import { setTimeout, clearTimeout } from "vscode-base/src/browser/dom";
+import { toStr, toInt } from "vscode-base/src/common/js";
+import { sortBy } from "vscode-base/src/common/strings";
+extern JsValue globalThis;
+import { workspace, onDidChangeWorkspace } from "./workspace";
+import { Decoration, setDecorations } from "./decorations";
+import { setContext, setContextBool } from "../../platform/commands";
+
+// Status (extensions/git/src/api/git.d.ts)
+export int INDEX_MODIFIED = 0;
+export int INDEX_ADDED = 1;
+export int INDEX_DELETED = 2;
+export int INDEX_RENAMED = 3;
+export int INDEX_COPIED = 4;
+export int MODIFIED = 5;
+export int DELETED = 6;
+export int UNTRACKED = 7;
+export int IGNORED = 8;
+export int INTENT_TO_ADD = 9;
+export int INTENT_TO_RENAME = 10;
+export int TYPE_CHANGED = 11;
+export int ADDED_BY_US = 12;
+export int ADDED_BY_THEM = 13;
+export int DELETED_BY_US = 14;
+export int DELETED_BY_THEM = 15;
+export int BOTH_ADDED = 16;
+export int BOTH_DELETED = 17;
+export int BOTH_MODIFIED = 18;
+
+export class Resource {
+  string group;          // "merge" | "index" | "workingTree" | "untracked"
+  string path;           // absolute
+  string relPath;        // relative to the repository root
+  string origPath = "";  // renames: where it came from (absolute)
+  int status;
+  init(string group, string path, string relPath, int status) {
+    this.group = group;
+    this.path = path;
+    this.relPath = relPath;
+    this.status = status;
+  }
+  string letter() {
+    return statusLetter(this.status);
+  }
+  string tooltip() {
+    return statusTooltip(this.status);
+  }
+  string color() {
+    return statusColor(this.status);
+  }
+  bool strikethrough() {
+    return this.status == DELETED || this.status == INDEX_DELETED || this.status == BOTH_DELETED || this.status == DELETED_BY_THEM || this.status == DELETED_BY_US;
+  }
+}
+
+export string statusLetter(int s) {
+  if (s == INDEX_MODIFIED || s == MODIFIED) { return "M"; }
+  if (s == INDEX_ADDED || s == INTENT_TO_ADD) { return "A"; }
+  if (s == INDEX_DELETED || s == DELETED) { return "D"; }
+  if (s == INDEX_RENAMED || s == INTENT_TO_RENAME) { return "R"; }
+  if (s == TYPE_CHANGED) { return "T"; }
+  if (s == UNTRACKED) { return "U"; }
+  if (s == IGNORED) { return "I"; }
+  if (s == INDEX_COPIED) { return "C"; }
+  return "!";
+}
+
+export string statusTooltip(int s) {
+  if (s == INDEX_MODIFIED) { return "Index Modified"; }
+  if (s == MODIFIED) { return "Modified"; }
+  if (s == INDEX_ADDED) { return "Index Added"; }
+  if (s == INDEX_DELETED) { return "Index Deleted"; }
+  if (s == DELETED) { return "Deleted"; }
+  if (s == INDEX_RENAMED) { return "Index Renamed"; }
+  if (s == INDEX_COPIED) { return "Index Copied"; }
+  if (s == UNTRACKED) { return "Untracked"; }
+  if (s == IGNORED) { return "Ignored"; }
+  if (s == INTENT_TO_ADD) { return "Intent to Add"; }
+  if (s == INTENT_TO_RENAME) { return "Intent to Rename"; }
+  if (s == TYPE_CHANGED) { return "Type Changed"; }
+  if (s == BOTH_DELETED) { return "Conflict: Both Deleted"; }
+  if (s == ADDED_BY_US) { return "Conflict: Added By Us"; }
+  if (s == DELETED_BY_THEM) { return "Conflict: Deleted By Them"; }
+  if (s == ADDED_BY_THEM) { return "Conflict: Added By Them"; }
+  if (s == DELETED_BY_US) { return "Conflict: Deleted By Us"; }
+  if (s == BOTH_ADDED) { return "Conflict: Both Added"; }
+  return "Conflict: Both Modified";
+}
+
+export string statusColor(int s) {
+  if (s == INDEX_MODIFIED) { return "gitDecoration.stageModifiedResourceForeground"; }
+  if (s == MODIFIED || s == TYPE_CHANGED) { return "gitDecoration.modifiedResourceForeground"; }
+  if (s == INDEX_DELETED) { return "gitDecoration.stageDeletedResourceForeground"; }
+  if (s == DELETED) { return "gitDecoration.deletedResourceForeground"; }
+  if (s == INDEX_ADDED || s == INTENT_TO_ADD) { return "gitDecoration.addedResourceForeground"; }
+  if (s == INDEX_COPIED || s == INDEX_RENAMED || s == INTENT_TO_RENAME) { return "gitDecoration.renamedResourceForeground"; }
+  if (s == UNTRACKED) { return "gitDecoration.untrackedResourceForeground"; }
+  if (s == IGNORED) { return "gitDecoration.ignoredResourceForeground"; }
+  return "gitDecoration.conflictingResourceForeground";
+}
+
+// Decoration priority (repository.ts: conflicts > working tree > index).
+int statusWeight(int s) {
+  if (s >= ADDED_BY_US) { return 4; }
+  if (s == UNTRACKED || s == MODIFIED || s == DELETED || s == TYPE_CHANGED) { return 3; }
+  return 2;
+}
+
+export class Repository {
+  string root = "";
+  string head = "";          // branch name, "" when detached
+  string commit = "";        // HEAD sha, "" before the first commit
+  string upstream = "";
+  int ahead = 0;
+  int behind = 0;
+  bool hasUpstreamInfo = false;
+  bool refreshing = false;
+  string operation = "";     // "Sync", "Commit", ... while one runs
+  Resource[] merge = [];
+  Resource[] index = [];
+  Resource[] workingTree = [];
+  Resource[] untracked = [];
+  string inputValue = "";
+  int count() {
+    return this.merge.length + this.index.length + this.workingTree.length + this.untracked.length;
+  }
+  string headLabel() {
+    if (this.head.length > 0) {
+      return this.head;
+    }
+    if (this.commit.length > 0) {
+      return this.commit.slice(0, 8);
+    }
+    return "";
+  }
+  bool dirty() {
+    return this.workingTree.length + this.untracked.length + this.merge.length > 0;
+  }
+}
+
+export Repository? repository = null;
+export Signal onDidChangeRepository = new Signal();     // repository appeared or went away
+export Signal onDidChangeStatus = new Signal();         // resources, HEAD or operation changed
+export bool gitMissing = false;
+
+export class GitResult {
+  int code;
+  string stdout;
+  string stderr;
+  init(int code, string stdout, string stderr) {
+    this.code = code;
+    this.stdout = stdout;
+    this.stderr = stderr;
+  }
+}
+
+export async GitResult git(string cwd, string[] args) {
+  JsValue r = await invoke("git.run", object { cwd: cwd, args: args as JsValue });
+  return new GitResult(r.code as JsValue as int, toStr(r.stdout), toStr(r.stderr));
+}
+
+export async GitResult gitWithInput(string cwd, string[] args, string input) {
+  JsValue r = await invoke("git.run", object { cwd: cwd, args: args as JsValue, input: input });
+  return new GitResult(r.code as JsValue as int, toStr(r.stdout), toStr(r.stderr));
+}
+
+// ---- discovery and status -----------------------------------------------------------------
+
+export async bool openRepository() {
+  string folder = workspace.folder;
+  if (folder.length == 0) {
+    setRepository(null);
+    return false;
+  }
+  GitResult top = await git(folder, ["rev-parse", "--show-toplevel"]);
+  if (top.code != 0) {
+    gitMissing = top.stderr.indexOf("ENOENT") >= 0;
+    setRepository(null);
+    return false;
+  }
+  Repository repo = new Repository();
+  repo.root = top.stdout.trim();
+  setRepository(repo);
+  invoke("git.watch", repo.root as JsValue);
+  watchFolder(folder);
+  await refresh();
+  return true;
+}
+
+void setRepository(Repository? repo) {
+  repository = repo;
+  setContextBool("scm.providerCount", repo != null);
+  setContext("scmProvider", if (repo != null) { "git" } else { "" });
+  setContextBool("gitOpenRepositoryCount", repo != null);
+  if (repo == null) {
+    setDecorations("git", new Map());
+  }
+  onDidChangeRepository.fire();
+  onDidChangeStatus.fire();
+}
+
+bool refreshQueued = false;
+
+export async bool refresh() {
+  Repository? r = repository;
+  if (r == null) {
+    return false;
+  }
+  Repository repo = r;
+  if (repo.refreshing) {
+    refreshQueued = true;
+    return false;
+  }
+  repo.refreshing = true;
+  GitResult st = await git(repo.root, ["-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+  repo.refreshing = false;
+  if (st.code == 0) {
+    parseStatus(repo, st.stdout);
+    publishDecorations(repo);
+    onDidChangeStatus.fire();
+  }
+  if (refreshQueued) {
+    refreshQueued = false;
+    refresh();
+  }
+  return true;
+}
+
+int refreshTimer = -1;
+
+export void scheduleRefresh() {
+  if (refreshTimer >= 0) {
+    clearTimeout(refreshTimer);
+  }
+  refreshTimer = setTimeout(() => {
+    refreshTimer = -1;
+    refresh();
+  }, 300);
+}
+
+string absolute(Repository repo, string rel) {
+  return repo.root + "/" + rel;
+}
+
+void parseStatus(Repository repo, string out) {
+  Resource[] merge = [];
+  Resource[] index = [];
+  Resource[] workingTree = [];
+  Resource[] untracked = [];
+  repo.head = "";
+  repo.commit = "";
+  repo.upstream = "";
+  repo.ahead = 0;
+  repo.behind = 0;
+  repo.hasUpstreamInfo = false;
+  string[] entries = out.split("\u0000");
+  int i = 0;
+  while (i < entries.length) {
+    string e = entries[i];
+    i = i + 1;
+    if (e.length == 0) {
+      continue;
+    }
+    string kind = e.charAt(0);
+    if (kind == "#") {
+      parseHeader(repo, e);
+      continue;
+    }
+    if (kind == "?") {
+      string rel = e.slice(2);
+      untracked.push(new Resource("workingTree", absolute(repo, rel), rel, UNTRACKED));
+      continue;
+    }
+    if (kind == "!") {
+      continue;
+    }
+    string[] f = e.split(" ");
+    string xy = f[1];
+    string x = xy.charAt(0);
+    string y = xy.charAt(1);
+    string rel = "";
+    string orig = "";
+    if (kind == "1") {
+      rel = f.slice(8).join(" ");
+    } else if (kind == "2") {
+      rel = f.slice(9).join(" ");
+      if (i < entries.length) {
+        orig = entries[i];
+        i = i + 1;
+      }
+    } else if (kind == "u") {
+      rel = f.slice(10).join(" ");
+    } else {
+      continue;
+    }
+    string abs = absolute(repo, rel);
+    int conflict = conflictStatus(x + y);
+    if (conflict >= 0) {
+      merge.push(new Resource("merge", abs, rel, conflict));
+      continue;
+    }
+    int ix = indexStatus(x);
+    if (ix >= 0) {
+      Resource r = new Resource("index", abs, rel, ix);
+      if (orig.length > 0) {
+        r.origPath = absolute(repo, orig);
+      }
+      index.push(r);
+    }
+    int wt = workingTreeStatus(y);
+    if (wt >= 0) {
+      Resource r = new Resource("workingTree", abs, rel, wt);
+      if (orig.length > 0 && wt == INTENT_TO_RENAME) {
+        r.origPath = absolute(repo, orig);
+      }
+      workingTree.push(r);
+    }
+  }
+  // git.untrackedChanges "mixed" (the default): untracked files sit in Changes, in path order.
+  for (Resource u of untracked) {
+    workingTree.push(u);
+  }
+  workingTree = sortBy(workingTree, (Resource a, Resource b) => compareRel(a.relPath, b.relPath));
+  index = sortBy(index, (Resource a, Resource b) => compareRel(a.relPath, b.relPath));
+  merge = sortBy(merge, (Resource a, Resource b) => compareRel(a.relPath, b.relPath));
+  repo.merge = merge;
+  repo.index = index;
+  repo.workingTree = workingTree;
+  repo.untracked = [];
+}
+
+int compareRel(string a, string b) {
+  // The SCM list (list view mode, ViewSortKey.Path) sorts by path, ignoring case.
+  string al = a.toLowerCase();
+  string bl = b.toLowerCase();
+  if (al < bl) { return -1; }
+  if (al > bl) { return 1; }
+  if (a < b) { return -1; }
+  if (a > b) { return 1; }
+  return 0;
+}
+
+void parseHeader(Repository repo, string line) {
+  string[] f = line.split(" ");
+  if (f.length < 3) {
+    return;
+  }
+  string key = f[1];
+  string value = f.slice(2).join(" ");
+  if (key == "branch.oid") {
+    repo.commit = if (value == "(initial)") { "" } else { value };
+  } else if (key == "branch.head") {
+    repo.head = if (value == "(detached)") { "" } else { value };
+  } else if (key == "branch.upstream") {
+    repo.upstream = value;
+  } else if (key == "branch.ab") {
+    repo.hasUpstreamInfo = true;
+    repo.ahead = toInt(globalThis.parseInt(f[2].slice(1)));
+    repo.behind = toInt(globalThis.parseInt(f[3].slice(1)));
+  }
+}
+
+int conflictStatus(string xy) {
+  if (xy == "DD") { return BOTH_DELETED; }
+  if (xy == "AU") { return ADDED_BY_US; }
+  if (xy == "UD") { return DELETED_BY_THEM; }
+  if (xy == "UA") { return ADDED_BY_THEM; }
+  if (xy == "DU") { return DELETED_BY_US; }
+  if (xy == "AA") { return BOTH_ADDED; }
+  if (xy == "UU") { return BOTH_MODIFIED; }
+  return -1;
+}
+
+int indexStatus(string x) {
+  if (x == "M") { return INDEX_MODIFIED; }
+  if (x == "A") { return INDEX_ADDED; }
+  if (x == "D") { return INDEX_DELETED; }
+  if (x == "R") { return INDEX_RENAMED; }
+  if (x == "C") { return INDEX_COPIED; }
+  if (x == "T") { return TYPE_CHANGED; }
+  return -1;
+}
+
+int workingTreeStatus(string y) {
+  if (y == "M") { return MODIFIED; }
+  if (y == "D") { return DELETED; }
+  if (y == "A") { return INTENT_TO_ADD; }
+  if (y == "R") { return INTENT_TO_RENAME; }
+  if (y == "T") { return TYPE_CHANGED; }
+  return -1;
+}
+
+void publishDecorations(Repository repo) {
+  Map<string, Decoration> m = new Map();
+  Resource[][] groups = [repo.index, repo.workingTree, repo.merge];
+  for (Resource[] g of groups) {
+    for (Resource r of g) {
+      Decoration d = new Decoration(r.letter(), r.color(), r.tooltip());
+      d.strikethrough = r.strikethrough();
+      d.weight = statusWeight(r.status);
+      Decoration? prev = m.get(r.path);
+      if (prev == null || prev.weight <= d.weight) {
+        m.set(r.path, d);
+      }
+    }
+  }
+  setDecorations("git", m);
+}
+
+export Resource? resourceFor(string path) {
+  Repository? r = repository;
+  if (r == null) {
+    return null;
+  }
+  for (Resource x of r.workingTree) {
+    if (x.path == path) {
+      return x;
+    }
+  }
+  for (Resource x of r.index) {
+    if (x.path == path) {
+      return x;
+    }
+  }
+  for (Resource x of r.merge) {
+    if (x.path == path) {
+      return x;
+    }
+  }
+  return null;
+}
+
+// ---- operations (extensions/git/src/commands.ts) -------------------------------------------
+
+export string lastError = "";
+export Signal onDidFail = new Signal();
+
+async bool runOp(string name, string[] args) {
+  Repository? r = repository;
+  if (r == null) {
+    return false;
+  }
+  r.operation = name;
+  onDidChangeStatus.fire();
+  GitResult res = await git(r.root, args);
+  r.operation = "";
+  await refresh();
+  if (res.code != 0) {
+    lastError = if (res.stderr.length > 0) { res.stderr } else { res.stdout };
+    onDidFail.fire();
+    return false;
+  }
+  return true;
+}
+
+
+string[] relPaths(Resource[] list) {
+  string[] out = [];
+  for (Resource r of list) {
+    out.push(r.relPath);
+  }
+  return out;
+}
+
+export Task<bool> stage(Resource[] list) {
+  string[] args = ["add", "-A", "--"];
+  for (string p of relPaths(list)) {
+    args.push(p);
+  }
+  return runOp("Stage", args);
+}
+
+export Task<bool> unstage(Resource[] list) {
+  Repository? r = repository;
+  string[] args = if (r != null && r.commit.length == 0) { ["rm", "--cached", "-r", "-q", "--"] } else { ["reset", "-q", "HEAD", "--"] };
+  for (string p of relPaths(list)) {
+    args.push(p);
+  }
+  return runOp("Unstage", args);
+}
+
+// Discard: tracked files are checked out from the index; untracked files are deleted
+// (moved to the trash, as VS Code does).
+export async bool discard(Resource[] list) {
+  Repository? r = repository;
+  if (r == null) {
+    return false;
+  }
+  Resource[] tracked = [];
+  for (Resource x of list) {
+    if (x.status == UNTRACKED || x.status == INTENT_TO_ADD) {
+      await invoke("fs.trash", x.path as JsValue);
+    } else {
+      tracked.push(x);
+    }
+  }
+  if (tracked.length > 0) {
+    string[] args = ["checkout", "-q", "--"];
+    for (string p of relPaths(tracked)) {
+      args.push(p);
+    }
+    return await runOp("Discard", args);
+  }
+  await refresh();
+  return true;
+}
+
+// git.smartCommitChanges "all" with git.enableSmartCommit off (the default): with nothing
+// staged VS Code asks; here, as with "Always", everything is staged and committed.
+export async bool commit(string message, bool amend) {
+  Repository? r = repository;
+  if (r == null) {
+    return false;
+  }
+  if (r.index.length == 0 && r.count() > 0) {
+    bool ok = await runOp("Stage", ["add", "-A", "--", "."]);
+    if (!ok) {
+      return false;
+    }
+  }
+  string[] args = ["commit", "--quiet", "--allow-empty-message", "-F", "-"];
+  if (amend) {
+    args.push("--amend");
+  }
+  r.operation = "Commit";
+  onDidChangeStatus.fire();
+  GitResult res = await gitWithInput(r.root, args, message);
+  r.operation = "";
+  if (res.code != 0) {
+    lastError = if (res.stderr.length > 0) { res.stderr } else { res.stdout };
+    await refresh();
+    onDidFail.fire();
+    return false;
+  }
+  r.inputValue = "";
+  await refresh();
+  return true;
+}
+
+export Task<bool> fetch() {
+  return runOp("Fetch", ["fetch"]);
+}
+
+export Task<bool> pull() {
+  return runOp("Pull", ["pull", "--no-rebase"]);
+}
+
+export Task<bool> push() {
+  Repository? r = repository;
+  if (r != null && r.upstream.length == 0 && r.head.length > 0) {
+    return runOp("Push", ["push", "-u", "origin", r.head]);
+  }
+  return runOp("Push", ["push"]);
+}
+
+export async bool sync() {
+  bool ok = await pull();
+  if (!ok) {
+    return false;
+  }
+  return await push();
+}
+
+export Task<bool> checkout(string branch) {
+  return runOp("Checkout", ["checkout", "-q", branch]);
+}
+
+export Task<bool> createBranch(string name) {
+  return runOp("Branch", ["checkout", "-q", "-b", name]);
+}
+
+export async string[] localBranches() {
+  Repository? r = repository;
+  if (r == null) {
+    return [];
+  }
+  GitResult res = await git(r.root, ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"]);
+  string[] out = [];
+  for (string line of res.stdout.split("\n")) {
+    if (line.trim().length > 0) {
+      out.push(line.trim());
+    }
+  }
+  return out;
+}
+
+// HEAD's version of a file (for diffs and quick diff); "" when it is not in HEAD.
+export async string headContent(string path) {
+  Repository? r = repository;
+  if (r == null) {
+    return "";
+  }
+  string rel = path.slice(r.root.length + 1);
+  GitResult res = await git(r.root, ["show", "HEAD:" + rel]);
+  return if (res.code == 0) { res.stdout } else { "" };
+}
+
+export async string indexContent(string path) {
+  Repository? r = repository;
+  if (r == null) {
+    return "";
+  }
+  string rel = path.slice(r.root.length + 1);
+  GitResult res = await git(r.root, ["show", ":" + rel]);
+  return if (res.code == 0) { res.stdout } else { "" };
+}
+
+// ---- startup ----------------------------------------------------------------------------
+
+export void initScm() {
+  onHost("git.changed", (JsValue e) => { scheduleRefresh(); });
+  onHost("fs.changed", (JsValue e) => {
+    Repository? r = repository;
+    if (r == null) {
+      return;
+    }
+    string p = toStr(e.path);
+    if (p.indexOf("/.git/") >= 0 || p.endsWith("/.git")) {
+      return;
+    }
+    scheduleRefresh();
+  });
+  onHost("window.focus", (JsValue focused) => {
+    if (focused.truthy()) {
+      scheduleRefresh();
+    }
+  });
+  onDidChangeWorkspace.on(() => { openRepository(); });
+  openRepository();
+}

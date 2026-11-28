@@ -1,0 +1,86 @@
+// File icon classes (vs/editor/common/services/getIconClasses.ts): the class list a label
+// carries so the file icon theme (Seti, resources/file-icon-theme.css) can pick its glyph.
+// Used by editor tabs, the explorer, Source Control, search results and quick open.
+
+import { languageForPath } from "../../lib/monaco";
+import { languageForFileName } from "./languageAssociations";
+
+// FileKind
+export int FILE = 0;
+export int FOLDER = 1;
+export int ROOT_FOLDER = 2;
+
+Map<string, string> languageByName = new Map();
+
+string escapeSelector(string s) {
+  return s.replace(new Regex("\\s", "g"), "/");
+}
+
+string detectLanguage(string name) {
+  string? hit = languageByName.get(name);
+  if (hit != null) {
+    return hit;
+  }
+  string id = languageForFileName(name);
+  if (id.length == 0) {
+    id = languageForPath(name);
+  }
+  languageByName.set(name, id);
+  return id;
+}
+
+// `path` is an absolute or relative path with "/" separators.
+export string[] iconClasses(string path, int kind) {
+  string[] classes = [];
+  if (kind == ROOT_FOLDER) {
+    classes.push("rootfolder-icon");
+  } else if (kind == FOLDER) {
+    classes.push("folder-icon");
+  } else {
+    classes.push("file-icon");
+  }
+  if (path.length == 0) {
+    return classes;
+  }
+  string p = path;
+  while (p.length > 1 && p.endsWith("/")) {
+    p = p.slice(0, p.length - 1);
+  }
+  int slash = p.lastIndexOf("/");
+  string name = escapeSelector(p.slice(slash + 1).toLowerCase());
+  if (slash > 0) {
+    string parent = p.slice(0, slash);
+    string parentName = parent.slice(parent.lastIndexOf("/") + 1);
+    if (parentName.length > 0) {
+      classes.push(escapeSelector(parentName.toLowerCase()) + "-name-dir-icon");
+    }
+  }
+  if (kind == ROOT_FOLDER) {
+    classes.push(name + "-root-name-folder-icon");
+    return classes;
+  }
+  if (kind == FOLDER) {
+    classes.push(name + "-name-folder-icon");
+    return classes;
+  }
+  if (name.length > 0) {
+    classes.push(name + "-name-file-icon");
+    classes.push("name-file-icon");
+    if (name.length <= 255) {
+      string[] dots = name.split(".");
+      for (int i = 1; i < dots.length; i++) {
+        classes.push(dots.slice(i).join(".") + "-ext-file-icon");
+      }
+    }
+    classes.push("ext-file-icon");
+  }
+  string lang = detectLanguage(name);
+  if (lang.length > 0 && lang != "plaintext") {
+    classes.push(escapeSelector(lang) + "-lang-file-icon");
+  }
+  return classes;
+}
+
+export string iconClassString(string path, int kind) {
+  return iconClasses(path, kind).join(" ");
+}

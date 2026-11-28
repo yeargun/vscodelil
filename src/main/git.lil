@@ -1,5 +1,70 @@
-// placeholder: implemented by its owner
-import { ipcMain } from "./node";
+// Git (extensions/git runs the git CLI from the extension host; here the main process does).
+// `git.run` executes one git command in a folder and resolves with { code, stdout, stderr };
+// the renderer's SCM service parses porcelain output. A watcher on .git tells the window
+// when HEAD, the index or refs change, as VS Code's repository watcher does.
+
+import { ipcMain, execFile, watch, existsSync, join, setTimeout, clearTimeout } from "./node";
+import { toStr } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+
+JsValue runGit(string cwd, JsValue args, JsValue input) {
+  JsValue P = globalThis.Promise;
+  return new P((JsValue resolve, JsValue reject) => {
+    JsValue env = globalThis.Object.assign(object {}, globalThis.process.env, object { GIT_TERMINAL_PROMPT: "0", LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0" });
+    JsValue child = execFile("git", args, object { cwd: cwd, env: env, maxBuffer: 268435456, encoding: "utf8" }, (JsValue err, string stdout, string stderr) => {
+      JsValue code = 0 as JsValue;
+      if (err != null) {
+        JsValue c = err.code;
+        code = if (c is float) { c } else { 1 as JsValue };
+      }
+      resolve(object { code: code, stdout: stdout, stderr: stderr });
+    }) as JsValue;
+    if (input is string) {
+      child.stdin.end(input);
+    }
+  });
+}
+
+Map<string, JsValue> watchers = new Map();
+
+void watchRepo(string folder, JsValue sender) {
+  if (watchers.has(folder)) {
+    return;
+  }
+  string dotGit = join(folder, ".git");
+  if (!existsSync(dotGit)) {
+    return;
+  }
+  int pending = -1;
+  try {
+    JsValue w = watch(dotGit, object { recursive: true }, (string kind, string file) => {
+      string f = toStr(file as JsValue);
+      // Lock files and object writes are noise; the index, HEAD and refs are what matter.
+      if (f.endsWith(".lock") || f.startsWith("objects/") || f.startsWith("logs/")) {
+        return;
+      }
+      if (pending >= 0) {
+        clearTimeout(pending);
+      }
+      pending = setTimeout(() => {
+        pending = -1;
+        if (!(sender.isDestroyed() as bool)) {
+          sender.send("git.changed", object { folder: folder });
+        }
+      }, 120);
+    });
+    watchers.set(folder, w);
+  } catch (auto e) {
+  }
+}
 
 export void registerGit() {
+  ipcMain.handle("git.run", (JsValue event, JsValue arg) => {
+    return runGit(arg.cwd as string, arg.args, arg.input);
+  });
+  ipcMain.handle("git.watch", (JsValue event, JsValue arg) => {
+    watchRepo(arg as string, event.sender);
+    return true as JsValue;
+  });
 }

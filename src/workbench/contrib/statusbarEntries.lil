@@ -1,0 +1,80 @@
+// The workbench's own status bar entries: the remote indicator, the git branch and sync
+// buttons (extensions/git statusbar.ts), problems (markers.contribution.ts) and the
+// notifications bell. Editor entries (Ln/Col, indentation, encoding, EOL, language) belong to
+// the editor part.
+
+import { addStatusEntry, StatusEntry } from "../parts/statusbar/statusbar";
+import { countSeverity, onDidChangeMarkers } from "../services/markers";
+import { repository, onDidChangeStatus, Repository } from "../services/scm";
+
+StatusEntry? branchEntry = null;
+StatusEntry? syncEntry = null;
+
+void updateGit() {
+  StatusEntry? b = branchEntry;
+  StatusEntry? s = syncEntry;
+  if (b == null || s == null) {
+    return;
+  }
+  Repository? r = repository;
+  if (r == null) {
+    b.setVisible(false);
+    s.setVisible(false);
+    return;
+  }
+  string head = r.headLabel() + if (r.dirty()) { "*" } else { "" };
+  string prefix = r.root.slice(r.root.lastIndexOf("/") + 1) + " (Git) - ";
+  string icon = "$(git-branch)";
+  if (r.operation == "Checkout") {
+    icon = "$(loading~spin)";
+  } else if (r.merge.length > 0) {
+    icon = "$(git-branch-conflicts)";
+  } else if (r.index.length > 0) {
+    icon = "$(git-branch-staged-changes)";
+  } else if (r.workingTree.length > 0) {
+    icon = "$(git-branch-changes)";
+  }
+  b.update(icon + " " + head, prefix + head + ", Checkout Branch/Tag...", "git.checkout");
+  b.setVisible(true);
+  if (r.operation == "Push" || r.operation == "Pull" || r.operation == "Sync" || r.operation == "Fetch") {
+    s.update("$(sync~spin)", prefix + "Synchronizing Changes...", "");
+    s.setVisible(true);
+  } else if (r.upstream.length == 0 && r.head.length > 0) {
+    s.update("$(cloud-upload)", prefix + "Publish to GitHub", "git.publish");
+    s.setVisible(true);
+  } else if (r.upstream.length > 0) {
+    string text = "$(sync)";
+    if (r.behind > 0 || r.ahead > 0) {
+      text = text + " " + r.behind + "$(arrow-down) " + r.ahead + "$(arrow-up)";
+    }
+    s.update(text, prefix + "Synchronize Changes", "git.sync");
+    s.setVisible(true);
+  } else {
+    s.setVisible(false);
+  }
+}
+
+export void registerStatusbarEntries() {
+  StatusEntry remote = addStatusEntry("status.host", "left", 1000000.0, "$(remote)", "Open a Remote Window", "workbench.action.remote.showMenu");
+  remote.extraClass = "remote-kind";
+  remote.backgroundColor = "var(--vscode-statusBarItem-remoteBackground)";
+  remote.color = "var(--vscode-statusBarItem-remoteForeground)";
+  remote.update("$(remote)", "Open a Remote Window", "workbench.action.remote.showMenu");
+
+  branchEntry = addStatusEntry("status.scm.0", "left", 10000.0, "", "", "git.checkout");
+  syncEntry = addStatusEntry("status.scm.1", "left", 9999.0, "", "", "git.sync");
+  updateGit();
+  onDidChangeStatus.on(() => { updateGit(); });
+
+  StatusEntry problems = addStatusEntry("status.problems", "left", 50.0, "$(error) 0 $(warning) 0", "No Problems", "workbench.actions.view.problems");
+  func()->void updateProblems = () => {
+    int e = countSeverity(8);
+    int w = countSeverity(4);
+    string tip = if (e + w == 0) { "No Problems" } else { "Errors: " + e + ", Warnings: " + w };
+    problems.update("$(error) " + e + " $(warning) " + w, tip, "workbench.actions.view.problems");
+  };
+  updateProblems();
+  onDidChangeMarkers.on(updateProblems);
+
+  addStatusEntry("status.notifications", "right", -100000.0, "$(bell)", "No Notifications", "notifications.toggleList");
+}

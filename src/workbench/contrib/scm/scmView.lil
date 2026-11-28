@@ -1,5 +1,1064 @@
-// Source Control view (vs/workbench/contrib/scm + extensions/git).
-// Placeholder until its owner implements it.
+// Source Control (vs/workbench/contrib/scm/browser/scmViewPane.ts + scmHistoryViewPane.ts,
+// with the git extension's commands and action button). Two views in the container: "Changes"
+// (input, action button, resource groups) and "Graph" (history).
+
+import { HTMLElement, HTMLTextAreaElement, Event, KeyboardEvent, MouseEvent, el, append, div, span, toggleClass, asKey, asMouse, clearNode, document } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, menuItem, menuSeparator, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { registerView, viewContainers, ViewContainer, ViewPane } from "../../views";
+import { registerCommand, executeCommand, registerKeybinding } from "../../../platform/commands";
+import { invoke } from "../../../base/host";
+import { workspace } from "../../services/workspace";
+import { iconClassString, FILE } from "../../services/fileIcons";
+import { labelDecorationClasses } from "../../services/decorations";
+import { openFile, openDiff, DiffInput, defaultOpenOptions, pinnedOptions, OpenOptions } from "../../services/editorService";
+import { notifyError } from "../../services/notification";
+import { renderWelcome, clearWelcome, appendLabelWithIcons } from "../../welcomeView";
+import { tildify } from "vscode-base/src/common/strings";
+import { Repository, Resource, GitResult, repository, onDidChangeStatus, onDidFail, gitMissing, lastError, git, refresh, openRepository, stage, unstage, discard, commit, fetch, pull, push, sync, headContent, indexContent, UNTRACKED, INDEX_ADDED, INTENT_TO_ADD, ADDED_BY_THEM, ADDED_BY_US, BOTH_ADDED, BOTH_MODIFIED, DELETED, INDEX_DELETED } from "../../services/scm";
+
+// ---- list styling (the rules vs/base/browser/ui/list/listWidget.ts writes per list) -------
+
+int listCounter = 1000;
+
+string listStyle(string id) {
+  string l = ".monaco-list." + id;
+  return l + " .monaco-list-rows { background: var(--vscode-sideBar-background); }\n"
+    + l + ":focus .monaco-list-row.focused { background-color: var(--vscode-list-focusBackground); }\n"
+    + l + ":focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }\n"
+    + l + ":focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); }\n"
+    + l + ":focus .monaco-list-row.selected { color: var(--vscode-list-activeSelectionForeground); }\n"
+    + l + ":focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }\n"
+    + l + " .monaco-list-row.focused .codicon { color: var(--vscode-list-inactiveSelectionIconForeground); }\n"
+    + l + " .monaco-list-row.focused { background-color: var(--vscode-list-inactiveFocusBackground); }\n"
+    + l + " .monaco-list-row.selected { background-color: var(--vscode-list-inactiveSelectionBackground); }\n"
+    + l + " .monaco-list-row.selected { color: var(--vscode-list-inactiveSelectionForeground); }\n"
+    + l + ":not(.drop-target):not(.dragging) .monaco-list-row:hover:not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); }\n"
+    + l + ":not(.drop-target):not(.dragging) .monaco-list-row:hover:not(.selected):not(.focused) { color: var(--vscode-list-hoverForeground); }\n"
+    + l + ":focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px; }\n"
+    + l + ":focus .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n"
+    + l + " .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-list-inactiveFocusOutline)); outline-offset: -1px; }\n"
+    + l + " .monaco-tl-indent > .indent-guide { border-color: var(--vscode-tree-inactiveIndentGuidesStroke); }\n"
+    + l + " .monaco-tl-indent > .indent-guide.active { border-color: var(--vscode-tree-indentGuidesStroke); }\n";
+}
+
+class ListShell {
+  string id;
+  HTMLElement element;     // .monaco-list
+  HTMLElement scroll;      // .monaco-scrollable-element
+  HTMLElement rows;        // .monaco-list-rows
+  init(HTMLElement parent, string ariaLabel) {
+    listCounter = listCounter + 1;
+    this.id = "list_id_" + listCounter;
+    this.element = div(parent, "monaco-list " + this.id + " mouse-support");
+    this.element.tabIndex = 0;
+    this.element.setAttribute("role", "tree");
+    this.element.setAttribute("aria-label", ariaLabel);
+    this.scroll = div(this.element, "monaco-scrollable-element  mac");
+    this.scroll.setAttribute("role", "presentation");
+    this.scroll.setAttribute("style", "position: relative; overflow-x: hidden; overflow-y: auto; height: 100%;");
+    this.rows = div(this.scroll, "monaco-list-rows");
+    this.rows.setAttribute("style", "overflow: hidden; left: 0px; top: 0px; position: relative;");
+    HTMLElement style = append(this.element, el("style", ""));
+    style.setAttribute("type", "text/css");
+    style.setAttribute("media", "screen");
+    style.textContent = listStyle(this.id);
+    ListShell self = this;
+    this.element.addEventListener("focus", (Event e) => { self.element.classList.add("last-focused"); });
+  }
+}
+
+HTMLElement listRow(ListShell list, int index, int top, int height, int level, string ariaLabel, string extraClass) {
+  HTMLElement row = div(list.rows, "monaco-list-row" + if (extraClass.length > 0) { " " + extraClass } else { "" });
+  row.setAttribute("role", "treeitem");
+  row.setAttribute("data-index", "" + index);
+  row.setAttribute("data-parity", if (index % 2 == 0) { "even" } else { "odd" });
+  row.setAttribute("aria-label", ariaLabel);
+  row.setAttribute("aria-level", "" + level);
+  row.setAttribute("aria-selected", "false");
+  row.id = list.id + "_" + index;
+  row.style.top = `${top}px`;
+  row.style.height = `${height}px`;
+  return row;
+}
+
+HTMLElement treeRow(HTMLElement row, int level, string twistieClass, bool noTwistie) {
+  HTMLElement tl = div(row, "monaco-tl-row");
+  HTMLElement indent = div(tl, "monaco-tl-indent");
+  int indentWidth = (level - 1) * 8;
+  indent.style.width = `${indentWidth}px`;
+  for (int i = 1; i < level; i++) {
+    HTMLElement g = div(indent, "indent-guide active");
+    g.setAttribute("style", "width: 8px");
+  }
+  HTMLElement tw = div(tl, "monaco-tl-twistie" + if (noTwistie) { " force-no-twistie" } else { "" } + if (twistieClass.length > 0) { " " + twistieClass } else { "" });
+  tw.style.paddingLeft = `${8 + indentWidth}px`;
+  return div(tl, "monaco-tl-contents");
+}
+
+HTMLElement countBadge(HTMLElement parent, int count) {
+  HTMLElement c = div(parent, "monaco-count-badge");
+  c.setAttribute("style", "background-color: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border: 1px solid var(--vscode-contrastBorder);");
+  c.textContent = "" + count;
+  return c;
+}
+
+HTMLElement inlineActions(HTMLElement parent, Action[] actions) {
+  HTMLElement wrap = div(parent, "actions");
+  HTMLElement tb = div(wrap, "monaco-toolbar");
+  HTMLElement bar = div(tb, "monaco-action-bar");
+  HTMLElement ul = append(bar, el("ul", "actions-container"));
+  ul.setAttribute("role", "toolbar");
+  for (Action a of actions) {
+    HTMLElement li = append(ul, el("li", "action-item menu-entry"));
+    li.setAttribute("role", "presentation");
+    HTMLElement lab = append(li, el("a", "action-label codicon codicon-" + a.icon));
+    lab.setAttribute("role", "button");
+    lab.setAttribute("aria-label", a.tooltip);
+    lab.title = a.tooltip;
+    lab.tabIndex = -1;
+    li.addEventListener("mousedown", (Event e) => { e.stopPropagation(); });
+    li.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      a.run();
+    });
+  }
+  return wrap;
+}
+
+// ---- the Changes view -----------------------------------------------------------------------
+
+string groupTitle(string id) {
+  if (id == "merge") { return "Merge Changes"; }
+  if (id == "index") { return "Staged Changes"; }
+  return "Changes";
+}
+
+class ChangesView {
+  ViewPane pane;
+  HTMLElement root;
+  ListShell list;
+  HTMLElement inputRow;
+  HTMLElement inputEditor;
+  HTMLTextAreaElement input;
+  Map<string, bool> collapsed = new Map();
+  string selected = "";      // row key
+  bool welcomeShown = false;
+  init(ViewPane pane) {
+    this.pane = pane;
+    this.root = div(pane.body, "scm-view show-file-icons file-icon-themable-tree hide-provider-counts list-view-mode align-icons-and-twisties");
+    this.list = new ListShell(this.root, "Source Control Management");
+    // The input row is kept across renders so typing is never interrupted.
+    this.inputRow = el("div", "monaco-list-row force-no-hover");
+    this.inputRow.setAttribute("role", "treeitem");
+    this.inputRow.setAttribute("aria-label", "Source Control Input");
+    this.inputRow.setAttribute("aria-level", "1");
+    this.inputRow.setAttribute("style", "top: 0px; height: 34px;");
+    HTMLElement contents = treeRow(this.inputRow, 1, "", true);
+    HTMLElement scmInput = div(contents, "scm-input");
+    this.inputEditor = div(scmInput, "scm-editor");
+    HTMLElement container = div(this.inputEditor, "scm-editor-container");
+    container.setAttribute("data-mode-id", "scminput");
+    this.input = append(container, el("textarea", "scm-input-textarea")) as JsValue as HTMLTextAreaElement;
+    this.input.setAttribute("rows", "1");
+    this.input.setAttribute("spellcheck", "false");
+    this.input.setAttribute("aria-label", "Source Control Input");
+    HTMLElement tbar = div(this.inputEditor, "scm-editor-toolbar hidden");
+    ChangesView self = this;
+    this.input.addEventListener("focus", (Event e) => { self.inputEditor.classList.add("synthetic-focus"); });
+    this.input.addEventListener("blur", (Event e) => { self.inputEditor.classList.remove("synthetic-focus"); });
+    this.input.addEventListener("input", (Event e) => {
+      Repository? r = repository;
+      if (r != null) {
+        r.inputValue = self.input.value;
+      }
+      self.render();
+    });
+    this.input.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter" && (k.metaKey || k.ctrlKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        commitWithInput(false);
+      }
+    });
+    this.list.element.addEventListener("keydown", (Event e) => { self.onKey(asKey(e)); });
+    pane.onLayout((int w, int h) => {
+      self.root.style.height = `${h}px`;
+    });
+    pane.setActions([
+      new Action("git.commit", "Commit", "check", () => { commitWithInput(false); }),
+      new Action("git.refresh", "Refresh", "refresh", () => { refresh(); })
+    ], moreMenu());
+    onDidChangeStatus.on(() => { self.render(); });
+    this.render();
+  }
+
+  void onKey(KeyboardEvent k) {
+    if (k.target == this.input as JsValue) {
+      return;
+    }
+    Resource[] flat = this.visibleResources();
+    int i = -1;
+    for (int j = 0; j < flat.length; j++) {
+      if (rowKey(flat[j]) == this.selected) {
+        i = j;
+      }
+    }
+    if (k.key == "ArrowDown" && i + 1 < flat.length) {
+      k.preventDefault();
+      this.select(rowKey(flat[i + 1]));
+    } else if (k.key == "ArrowUp" && i > 0) {
+      k.preventDefault();
+      this.select(rowKey(flat[i - 1]));
+    } else if (k.key == "Enter" && i >= 0) {
+      k.preventDefault();
+      openResource(flat[i], true);
+    }
+  }
+
+  Resource[] visibleResources() {
+    Resource[] out = [];
+    Repository? r = repository;
+    if (r == null) {
+      return out;
+    }
+    for (string g of ["merge", "index", "workingTree"]) {
+      if (this.collapsed.has(g)) {
+        continue;
+      }
+      for (Resource x of groupOf(r, g)) {
+        out.push(x);
+      }
+    }
+    return out;
+  }
+
+  void select(string key) {
+    this.selected = key;
+    JsValue rows = (this.list.rows as JsValue).querySelectorAll(".monaco-list-row");
+    int n = rows.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      HTMLElement row = rows[i] as JsValue as HTMLElement;
+      bool on = row.getAttribute("data-key") == key && key.length > 0;
+      toggleClass(row, "selected", on);
+      toggleClass(row, "focused", on);
+      row.setAttribute("aria-selected", if (on) { "true" } else { "false" });
+      if (on) {
+        this.list.element.setAttribute("aria-activedescendant", row.id);
+      }
+    }
+  }
+
+  void render() {
+    Repository? r = repository;
+    if (r == null) {
+      this.root.style.display = "none";
+      if (!this.welcomeShown) {
+        this.welcomeShown = true;
+        renderWelcome(this.pane.body, noRepositoryMessage());
+      }
+      return;
+    }
+    if (this.welcomeShown) {
+      this.welcomeShown = false;
+      clearWelcome(this.pane.body);
+    }
+    this.root.style.display = "";
+    Repository repo = r;
+    clearNode(this.list.rows);
+    int top = 0;
+    int index = 0;
+    // 1. input
+    this.list.rows.appendChild(this.inputRow);
+    this.inputRow.setAttribute("data-index", "0");
+    this.inputRow.id = this.list.id + "_0";
+    this.input.placeholder = "Message (⌘Enter to commit on \"" + repo.headLabel() + "\")";
+    if (this.input.value != repo.inputValue) {
+      this.input.value = repo.inputValue;
+    }
+    toggleClass(this.input, "empty", this.input.value.length == 0);
+    this.input.style.height = "24px";
+    int scrollH = this.input.scrollHeight as JsValue as int;
+    int lines = (scrollH + 6) / 20;
+    if (lines < 1) {
+      lines = 1;
+    }
+    if (lines > 10) {
+      lines = 10;
+    }
+    int editorH = lines * 20 + 4;
+    this.input.style.height = `${editorH}px`;
+    this.inputRow.style.height = `${editorH + 10}px`;
+    top = editorH + 10;
+    index = 1;
+    // 2. action button
+    ActionButton? b = actionButton(repo);
+    if (b != null) {
+      HTMLElement row = listRow(this.list, index, top, 36, 1, b.label,"cursor-default force-no-hover");
+      HTMLElement contents = treeRow(row, 1, "", true);
+      renderActionButton(div(contents, "button-container"), b);
+      top = top + 36;
+      index = index + 1;
+    }
+    // 3. groups (merge, staged, changes); empty groups are hidden like the git extension's
+    for (string g of ["merge", "index", "workingTree"]) {
+      Resource[] items = groupOf(repo, g);
+      if (items.length == 0 && g != "workingTree") {
+        continue;
+      }
+      if (items.length == 0 && repo.index.length > 0) {
+        continue;
+      }
+      bool isCollapsed = this.collapsed.has(g);
+      HTMLElement row = listRow(this.list, index, top, 22, 1, groupTitle(g), "");
+      row.setAttribute("aria-expanded", if (isCollapsed) { "false" } else { "true" });
+      HTMLElement contents = treeRow(row, 1, "codicon " + if (isCollapsed) { "codicon-tree-item-expanded collapsed" } else { "codicon-tree-item-expanded" } + " collapsible", false);
+      HTMLElement rg = div(contents, "resource-group");
+      HTMLElement name = div(rg, "name");
+      name.textContent = groupTitle(g);
+      inlineActions(rg, groupActions(g, items));
+      HTMLElement count = div(rg, "count");
+      countBadge(count, items.length);
+      ChangesView self = this;
+      string gid = g;
+      row.addEventListener("click", (Event e) => {
+        if (self.collapsed.has(gid)) {
+          self.collapsed.delete(gid);
+        } else {
+          self.collapsed.set(gid, true);
+        }
+        self.render();
+      });
+      row.addEventListener("contextmenu", (Event e) => {
+        e.preventDefault();
+        MouseEvent m = asMouse(e);
+        showContextMenu(groupMenu(gid, items), m.clientX as JsValue as int, m.clientY as JsValue as int);
+      });
+      top = top + 22;
+      index = index + 1;
+      if (isCollapsed) {
+        continue;
+      }
+      int pos = 1;
+      for (Resource res of items) {
+        this.renderResource(res, index, top, pos, items.length);
+        top = top + 22;
+        index = index + 1;
+        pos = pos + 1;
+      }
+    }
+    this.list.rows.style.height = `${top}px`;
+    this.select(this.selected);
+    updateBadge(repo);
+  }
+
+  void renderResource(Resource res, int index, int top, int pos, int size) {
+    string key = rowKey(res);
+    HTMLElement row = listRow(this.list, index, top, 22, 2, basenameOf(res.relPath) + ", " + res.tooltip() + descriptionSuffix(res), "");
+    row.setAttribute("data-key", key);
+    row.setAttribute("aria-posinset", "" + pos);
+    row.setAttribute("aria-setsize", "" + size);
+    row.setAttribute("draggable", "true");
+    HTMLElement contents = treeRow(row, 2, "", false);
+    HTMLElement resource = div(contents, "resource");
+    resource.setAttribute("data-tooltip", res.tooltip());
+    HTMLElement nameEl = div(resource, "name");
+    string deco = labelDecorationClasses(res.path, false, false, true);
+    HTMLElement label = div(nameEl, "monaco-icon-label " + iconClassString(res.path, FILE) + if (deco.length > 0) { " " + deco } else { "" });
+    label.setAttribute("aria-label", tildify(res.path, workspace.home) + " • " + res.tooltip());
+    HTMLElement lc = div(label, "monaco-icon-label-container");
+    HTMLElement nc = append(lc, el("span", "monaco-icon-name-container"));
+    HTMLElement ln = append(nc, el("a", "label-name"));
+    span(ln, "monaco-highlighted-label", basenameOf(res.relPath));
+    if (res.strikethrough()) {
+      label.classList.add("strikethrough");
+    }
+    string dir = dirOf(res.relPath);
+    if (dir.length > 0) {
+      HTMLElement dc = append(lc, el("span", "monaco-icon-description-container"));
+      HTMLElement ld = append(dc, el("span", "label-description"));
+      span(ld, "monaco-highlighted-label", dir);
+    }
+    inlineActions(label, resourceActions(res));
+    HTMLElement decoIcon = div(resource, "decoration-icon");
+    decoIcon.title = "";
+    decoIcon.style.display = "none";
+    ChangesView self = this;
+    row.addEventListener("mousedown", (Event e) => {
+      self.select(key);
+    });
+    row.addEventListener("click", (Event e) => {
+      MouseEvent m = asMouse(e);
+      openResource(res, m.detail >= 2);
+    });
+    row.addEventListener("dblclick", (Event e) => {
+      openResource(res, true);
+    });
+    row.addEventListener("contextmenu", (Event e) => {
+      e.preventDefault();
+      self.select(key);
+      MouseEvent m = asMouse(e);
+      showContextMenu(resourceMenu(res), m.clientX as JsValue as int, m.clientY as JsValue as int);
+    });
+  }
+}
+
+string rowKey(Resource r) {
+  return r.group + ":" + r.path;
+}
+
+string basenameOf(string rel) {
+  return rel.slice(rel.lastIndexOf("/") + 1);
+}
+
+string dirOf(string rel) {
+  int i = rel.lastIndexOf("/");
+  return if (i > 0) { rel.slice(0, i) } else { "" };
+}
+
+string descriptionSuffix(Resource r) {
+  string d = dirOf(r.relPath);
+  return if (d.length > 0) { ", " + d } else { "" };
+}
+
+Resource[] groupOf(Repository r, string g) {
+  if (g == "merge") { return r.merge; }
+  if (g == "index") { return r.index; }
+  return r.workingTree;
+}
+
+string noRepositoryMessage() {
+  if (gitMissing) {
+    return "[Download Git for macOS](https://git-com/download/mac)\nAfter installing, please [reload](command:workbench.action.reloadWindow) (or [troubleshoot](command:git.showOutput)). Additional source control providers can be installed [from the Marketplace](command:workbench.extensions.search?%22%40category%3A%5C%22scm%20providers%5C%22%22).";
+  }
+  if (workspace.folder.length == 0) {
+    return "In order to use Git features, you can open a folder containing a Git repository or clone from a URL.\n[Open Folder](command:vscode.openFolder)\n[Clone Repository](command:git.cloneRecursive)\nTo learn more about how to use Git and source control in VS Code [read our docs](https://aka.ms/vscode-scm).";
+  }
+  return "The folder currently open doesn't have a Git repository. You can initialize a repository which will enable source control features powered by Git.\n[Initialize Repository](command:git.init?%5Btrue%5D)\nTo learn more about how to use Git and source control in VS Code [read our docs](https://aka.ms/vscode-scm).";
+}
+
+// ---- actions --------------------------------------------------------------------------------
+
+Action[] groupActions(string g, Resource[] items) {
+  if (g == "merge") {
+    return [new Action("git.stageAllMerge", "Stage All Merge Changes", "add", () => { stage(items); })];
+  }
+  if (g == "index") {
+    return [
+      new Action("git.viewStagedChanges", "Open Staged Changes", "diff-multiple", () => { openAll(items); }),
+      new Action("git.unstageAll", "Unstage All Changes", "remove", () => { unstage(items); })
+    ];
+  }
+  return [
+    new Action("git.viewChanges", "Open Changes", "diff-multiple", () => { openAll(items); }),
+    new Action("git.cleanAll", "Discard All Changes", "discard", () => { confirmDiscard(items); }),
+    new Action("git.stageAll", "Stage All Changes", "add", () => { stage(items); })
+  ];
+}
+
+Action[] resourceActions(Resource r) {
+  Resource[] one = [r];
+  if (r.group == "index") {
+    return [
+      new Action("git.openFile", "Open File", "go-to-file", () => { openFile(r.path, pinnedOptions()); }),
+      new Action("git.unstage", "Unstage Changes", "remove", () => { unstage(one); })
+    ];
+  }
+  if (r.group == "merge") {
+    return [
+      new Action("git.openFile", "Open File", "go-to-file", () => { openFile(r.path, pinnedOptions()); }),
+      new Action("git.stage", "Stage Changes", "add", () => { stage(one); })
+    ];
+  }
+  return [
+    new Action("git.openFile", "Open File", "go-to-file", () => { openFile(r.path, pinnedOptions()); }),
+    new Action("git.clean", "Discard Changes", "discard", () => { confirmDiscard(one); }),
+    new Action("git.stage", "Stage Changes", "add", () => { stage(one); })
+  ];
+}
+
+MenuEntry[] resourceMenu(Resource r) {
+  Resource[] one = [r];
+  MenuEntry[] m = [];
+  if (r.status != UNTRACKED && r.status != INDEX_ADDED && r.status != DELETED) {
+    m.push(menuItem("Open Changes", () => { openResource(r, true); }));
+  }
+  m.push(menuItem("Open File", () => { openFile(r.path, pinnedOptions()); }));
+  m.push(menuSeparator());
+  if (r.group == "index") {
+    m.push(menuItem("Unstage Changes", () => { unstage(one); }));
+  } else {
+    m.push(menuItem("Stage Changes", () => { stage(one); }));
+    m.push(menuItem("Discard Changes", () => { confirmDiscard(one); }));
+  }
+  m.push(menuSeparator());
+  m.push(menuItem("Add to .gitignore", () => { addToGitignore(r); }));
+  m.push(menuItem("Reveal in Finder", () => { invoke("shell.reveal", r.path as JsValue); }));
+  return m;
+}
+
+MenuEntry[] groupMenu(string g, Resource[] items) {
+  if (g == "index") {
+    return [menuItem("Unstage All Changes", () => { unstage(items); })];
+  }
+  return [
+    menuItem("Stage All Changes", () => { stage(items); }),
+    menuItem("Discard All Changes", () => { confirmDiscard(items); })
+  ];
+}
+
+MenuEntry[] moreMenu() {
+  return [
+    menuItem("Pull", () => { runAndReport(pull()); }),
+    menuItem("Push", () => { runAndReport(push()); }),
+    menuItem("Fetch", () => { runAndReport(fetch()); }),
+    menuSeparator(),
+    menuItem("Checkout to...", () => { executeCommand("git.checkout", null as JsValue); }),
+    menuSeparator(),
+    menuItem("Commit", () => { commitWithInput(false); }),
+    menuItem("Commit (Amend)", () => { commitWithInput(true); }),
+    menuSeparator(),
+    menuItem("Stage All Changes", () => { stageEverything(); }),
+    menuItem("Unstage All Changes", () => {
+      Repository? r = repository;
+      if (r != null) {
+        unstage(r.index);
+      }
+    }),
+    menuSeparator(),
+    menuItem("Refresh", () => { refresh(); })
+  ];
+}
+
+void stageEverything() {
+  Repository? r = repository;
+  if (r != null) {
+    Resource[] all = [];
+    for (Resource x of r.workingTree) {
+      all.push(x);
+    }
+    for (Resource x of r.merge) {
+      all.push(x);
+    }
+    stage(all);
+  }
+}
+
+async void runAndReport(Task<bool> op) {
+  bool ok = await op;
+  if (!ok) {
+    notifyError(lastError.trim());
+  }
+}
+
+async void addToGitignore(Resource r) {
+  Repository? repo = repository;
+  if (repo == null) {
+    return;
+  }
+  string path = repo.root + "/.gitignore";
+  string existing = "";
+  try {
+    existing = (await invoke("fs.readFile", path as JsValue)) as JsValue as string;
+  } catch (auto e) {
+    existing = "";
+  }
+  string sep = if (existing.length > 0 && !existing.endsWith("\n")) { "\n" } else { "" };
+  await invoke("fs.writeFile", object { path: path, content: existing + sep + r.relPath + "\n" });
+  refresh();
+}
+
+async void confirmDiscard(Resource[] items) {
+  if (items.length == 0) {
+    return;
+  }
+  bool untracked = true;
+  for (Resource r of items) {
+    if (r.status != UNTRACKED) {
+      untracked = false;
+    }
+  }
+  string message = "";
+  string button = "";
+  string detail = "";
+  if (items.length == 1) {
+    string name = basenameOf(items[0].relPath);
+    if (untracked) {
+      message = "Are you sure you want to DELETE the following untracked file: '" + name + "'?";
+      detail = "This is IRREVERSIBLE!\nThis file will be FOREVER LOST if you proceed.";
+      button = "Delete File";
+    } else {
+      message = "Are you sure you want to discard changes in '" + name + "'?";
+      detail = "This is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed.";
+      button = "Discard File";
+    }
+  } else {
+    if (untracked) {
+      message = "Are you sure you want to DELETE " + items.length + " untracked files?";
+      detail = "This is IRREVERSIBLE!\nThese files will be FOREVER LOST if you proceed.";
+      button = "Delete " + items.length + " Files";
+    } else {
+      message = "Are you sure you want to discard ALL changes in " + items.length + " files?";
+      detail = "This is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed.";
+      button = "Discard " + items.length + " Files";
+    }
+  }
+  JsValue choice = await invoke("window.messageBox", object { type: "warning", message: message, detail: detail, buttons: [button, "Cancel"] as JsValue, defaultId: 0, cancelId: 1 });
+  if ((choice as JsValue as float) == 0.0) {
+    runAndReport(discard(items));
+  }
+}
+
+void openAll(Resource[] items) {
+  for (Resource r of items) {
+    openResource(r, false);
+  }
+}
+
+// Untracked/added files open as files; modified ones as a diff, like the git extension's
+// resource command (Resource.command → vscode.diff for modified, vscode.open otherwise).
+async void openResource(Resource r, bool pinned) {
+  OpenOptions opts = if (pinned) { pinnedOptions() } else { defaultOpenOptions() };
+  string name = basenameOf(r.relPath);
+  if (r.status == UNTRACKED || r.status == INDEX_ADDED || r.status == INTENT_TO_ADD || r.status == ADDED_BY_THEM || r.status == ADDED_BY_US || r.status == BOTH_ADDED || r.status == BOTH_MODIFIED) {
+    openFile(r.path, opts);
+    return;
+  }
+  if (r.status == DELETED || r.status == INDEX_DELETED) {
+    return;
+  }
+  if (r.group == "index") {
+    string left = await headContent(r.path);
+    openDiff(new DiffInput("git-index:" + r.path, name + " (Index)", left, r.path), opts);
+    return;
+  }
+  string left = await indexContent(r.path);
+  openDiff(new DiffInput("git-wt:" + r.path, name + " (Working Tree)", left, r.path), opts);
+}
+
+ChangesView? changesView = null;
+
+async void commitWithInput(bool amend) {
+  Repository? r = repository;
+  if (r == null) {
+    return;
+  }
+  string message = r.inputValue;
+  if (message.trim().length == 0 && !amend) {
+    ChangesView? v = changesView;
+    if (v != null) {
+      v.input.focus();
+      v.inputEditor.classList.add("validation-warning");
+    }
+    return;
+  }
+  if (r.count() == 0 && !amend) {
+    notifyError("There are no changes to commit.");
+    return;
+  }
+  bool ok = await commit(message, amend);
+  if (!ok) {
+    notifyError(lastError.trim());
+  }
+}
+
+// ---- the action button (extensions/git/src/actionButton.ts) ---------------------------------
+
+class ActionButton {
+  string label;
+  string ariaLabel;
+  string title;
+  bool enabled = true;
+  bool dropdown = false;
+  func()->void run;
+  MenuEntry[] secondary = [];
+  init(string label, string ariaLabel, func()->void run) {
+    this.label = label;
+    this.ariaLabel = ariaLabel;
+    this.title = ariaLabel;
+    this.run = run;
+  }
+}
+
+ActionButton? actionButton(Repository r) {
+  if (r.operation.length > 0) {
+    ActionButton b = new ActionButton(spinnerLabel(r.operation), r.operation, () => {});
+    b.enabled = false;
+    b.dropdown = r.operation == "Commit";
+    return b;
+  }
+  if (r.count() > 0) {
+    string branch = r.headLabel();
+    ActionButton b = new ActionButton("$(check) Commit", "Commit Changes on \"" + branch + "\"", () => { commitWithInput(false); });
+    b.dropdown = true;
+    b.secondary = [
+      menuItem("Commit", () => { commitWithInput(false); }),
+      menuItem("Commit (Amend)", () => { commitWithInput(true); }),
+      menuItem("Commit & Push", () => { commitThen(true, false); }),
+      menuItem("Commit & Sync", () => { commitThen(false, true); })
+    ];
+    return b;
+  }
+  if (r.head.length > 0 && r.upstream.length == 0 && r.commit.length > 0) {
+    return new ActionButton("$(cloud-upload) Publish Branch", "Publish Branch", () => { runAndReport(push()); });
+  }
+  if (r.ahead + r.behind > 0) {
+    string label = "$(sync) Sync Changes";
+    if (r.behind > 0) {
+      label = label + " " + r.behind + "$(arrow-down)";
+    }
+    if (r.ahead > 0) {
+      label = label + " " + r.ahead + "$(arrow-up)";
+    }
+    return new ActionButton(label, "Sync Changes", () => { runAndReport(sync()); });
+  }
+  return null;
+}
+
+string spinnerLabel(string op) {
+  if (op == "Commit") { return "$(loading~spin) Committing"; }
+  if (op == "Push" || op == "Pull" || op == "Sync") { return "$(sync~spin) Syncing Changes..."; }
+  return "$(loading~spin) " + op;
+}
+
+async void commitThen(bool andPush, bool andSync) {
+  Repository? r = repository;
+  if (r == null) {
+    return;
+  }
+  bool ok = await commit(r.inputValue, false);
+  if (!ok) {
+    notifyError(lastError.trim());
+    return;
+  }
+  if (andPush) {
+    runAndReport(push());
+  } else if (andSync) {
+    runAndReport(sync());
+  }
+}
+
+void renderActionButton(HTMLElement container, ActionButton b) {
+  string style = "color: var(--vscode-button-foreground); background-color: var(--vscode-button-background); border: 1px solid var(--vscode-button-border);";
+  if (!b.dropdown) {
+    HTMLElement a = append(container, el("a", "monaco-button monaco-text-button" + if (b.enabled) { "" } else { " disabled" }));
+    a.setAttribute("role", "button");
+    a.setAttribute("aria-label", b.ariaLabel);
+    a.title = b.title;
+    a.tabIndex = 0;
+    a.setAttribute("style", style);
+    appendLabelWithIcons(a, b.label);
+    a.addEventListener("click", (Event e) => {
+      if (b.enabled) {
+        b.run();
+      }
+    });
+    return;
+  }
+  HTMLElement dd = div(container, "monaco-button-dropdown" + if (b.enabled) { "" } else { " disabled" });
+  HTMLElement main = append(dd, el("a", "monaco-button monaco-text-button" + if (b.enabled) { "" } else { " disabled" }));
+  main.setAttribute("role", "button");
+  main.setAttribute("aria-label", b.ariaLabel);
+  main.title = b.title;
+  main.tabIndex = 0;
+  main.setAttribute("style", style);
+  appendLabelWithIcons(main, b.label);
+  main.addEventListener("click", (Event e) => {
+    if (b.enabled) {
+      b.run();
+    }
+  });
+  HTMLElement sep = div(dd, "monaco-button-dropdown-separator");
+  sep.setAttribute("style", "border-top: 1px solid var(--vscode-button-border); border-bottom: 1px solid var(--vscode-button-border); background-color: var(--vscode-button-background);");
+  div(sep, "").setAttribute("style", "background-color: var(--vscode-button-separator);");
+  HTMLElement drop = append(dd, el("a", "monaco-button monaco-dropdown-button codicon codicon-drop-down-button" + if (b.enabled) { "" } else { " disabled" }));
+  drop.setAttribute("role", "button");
+  drop.setAttribute("aria-label", "More Actions...");
+  drop.setAttribute("aria-haspopup", "true");
+  drop.title = "More Actions...";
+  drop.tabIndex = 0;
+  drop.setAttribute("style", style);
+  drop.addEventListener("click", (Event e) => {
+    if (b.enabled && b.secondary.length > 0) {
+      JsValue rect = (drop as JsValue).getBoundingClientRect();
+      showContextMenu(b.secondary, rect.left as JsValue as int, rect.bottom as JsValue as int);
+    }
+  });
+}
+
+// ---- badge ----------------------------------------------------------------------------------
+
+void updateBadge(Repository r) {
+  ViewContainer? c = viewContainers.get("workbench.view.scm");
+  if (c == null) {
+    return;
+  }
+  int n = r.count();
+  if (c.badge != n) {
+    c.setBadge(n, "Source Control - " + n + " pending changes");
+  }
+}
+
+// ---- the Graph view (history) ---------------------------------------------------------------
+
+class GraphView {
+  ViewPane pane;
+  HTMLElement root;
+  ListShell list;
+  bool welcomeShown = false;
+  string lastHead = "";
+  init(ViewPane pane) {
+    this.pane = pane;
+    this.root = div(pane.body, "scm-view scm-history-view show-file-icons file-icon-themable-tree list-view-mode align-icons-and-twisties");
+    this.list = new ListShell(this.root, "Source Control History");
+    JsValue headerActions = (pane.header as JsValue).querySelector(".actions");
+    if (headerActions.truthy()) {
+      headerActions.classList.add("show-expanded");
+    }
+    GraphView self = this;
+    pane.onLayout((int w, int h) => {
+      self.root.style.height = `${h}px`;
+    });
+    onDidChangeStatus.on(() => {
+      Repository? r = repository;
+      string key = if (r != null) { r.commit + "/" + r.upstream + "/" + r.ahead + "/" + r.behind + "/" + r.head } else { "" };
+      if (key != self.lastHead) {
+        self.lastHead = key;
+        self.load();
+      }
+      self.updateActions();
+    });
+    this.updateActions();
+    this.load();
+  }
+  void updateActions() {
+    Repository? r = repository;
+    bool hasRepo = r != null;
+    bool hasUpstream = r != null && r.upstream.length > 0;
+    string branch = if (r != null) { r.headLabel() } else { "" };
+    Action picker = new Action("scm.graph.pickHistoryItemRef", "Auto", "", () => {});
+    picker.cls = "";
+    picker.tooltip = branch;
+    picker.enabled = false;
+    Action target = new Action("scm.graph.revealCurrentHistoryItem", "Go to Current History Item", "target", () => {});
+    target.enabled = false;
+    Action fetchA = new Action("git.fetchAll", "Fetch From All Remotes", "git-fetch", () => { runAndReport(fetch()); });
+    fetchA.enabled = hasRepo;
+    Action pullA = new Action("git.pull", "Pull", "repo-pull", () => { runAndReport(pull()); });
+    pullA.enabled = hasUpstream;
+    Action pushA = if (hasUpstream) {
+      new Action("git.push", "Push", "repo-push", () => { runAndReport(push()); })
+    } else {
+      new Action("git.publish", "Publish Branch...", "cloud-upload", () => { runAndReport(push()); })
+    };
+    pushA.enabled = hasRepo;
+    Action refreshA = new Action("scm.graph.refresh", "Refresh", "refresh", () => { this.load(); });
+    this.pane.setActions([picker, target, fetchA, pullA, pushA, refreshA], [
+      menuItem("Fetch", () => { runAndReport(fetch()); }),
+      menuItem("Pull", () => { runAndReport(pull()); }),
+      menuItem("Push", () => { runAndReport(push()); })
+    ]);
+    // The history item picker renders as an icon + "Auto" label (scmHistoryViewPane.ts).
+    HTMLElement? l = picker.labelEl;
+    if (l != null) {
+      l.classList.add("scm-graph-history-item-picker");
+      l.textContent = "";
+      div(l, "icon codicon codicon-git-branch");
+      div(l, "name").textContent = "Auto";
+    }
+  }
+  async void load() {
+    Repository? r = repository;
+    if (r == null || r.commit.length == 0) {
+      this.showWelcome(r != null);
+      return;
+    }
+    Repository repo = r;
+    string range = if (repo.upstream.length > 0) { "HEAD " + repo.upstream } else { "HEAD" };
+    string[] args = ["log", "--format=%H%x00%P%x00%an%x00%at%x00%s%x00%D", "-z", "--max-count=200", "--topo-order", "--decorate=short"];
+    for (string part of range.split(" ")) {
+      args.push(part);
+    }
+    GitResult res = await git(repo.root, args);
+    if (res.code != 0 || res.stdout.trim().length == 0) {
+      this.showWelcome(true);
+      return;
+    }
+    this.hideWelcome();
+    this.renderHistory(repo, res.stdout);
+  }
+  void showWelcome(bool hasRepo) {
+    clearNode(this.list.rows);
+    this.root.style.display = "none";
+    if (!this.welcomeShown && hasRepo) {
+      this.welcomeShown = true;
+      renderWelcome(this.pane.body, "The selected source control provider does not have any source control history items.");
+    }
+  }
+  void hideWelcome() {
+    this.root.style.display = "";
+    if (this.welcomeShown) {
+      this.welcomeShown = false;
+      clearWelcome(this.pane.body);
+    }
+  }
+  void renderHistory(Repository repo, string out) {
+    clearNode(this.list.rows);
+    string[] fields = out.split("\u0000");
+    int top = 0;
+    int index = 0;
+    // Swimlanes: one column per open lane, like the SCM graph's history item renderer.
+    string[] lanes = [];
+    string[] colors = ["--vscode-scmGraph-foreground1", "--vscode-scmGraph-foreground2", "--vscode-scmGraph-foreground3", "--vscode-scmGraph-foreground4", "--vscode-scmGraph-foreground5"];
+    int i = 0;
+    while (i + 5 < fields.length) {
+      string hash = fields[i].trim();
+      string parents = fields[i + 1];
+      string author = fields[i + 2];
+      string subject = fields[i + 4];
+      string refs = fields[i + 5];
+      i = i + 6;
+      if (hash.length == 0) {
+        continue;
+      }
+      int lane = lanes.indexOf(hash);
+      if (lane < 0) {
+        lanes.push(hash);
+        lane = lanes.length - 1;
+      }
+      string[] ps = if (parents.trim().length > 0) { parents.trim().split(" ") } else { [] };
+      int laneCount = lanes.length;
+      if (ps.length > 0) {
+        lanes[lane] = ps[0];
+        for (int k = 1; k < ps.length; k++) {
+          if (lanes.indexOf(ps[k]) < 0) {
+            lanes.push(ps[k]);
+          }
+        }
+      } else {
+        lanes.splice(lane, 1);
+      }
+      HTMLElement row = listRow(this.list, index, top, 22, 1, subject + ", " + author, "");
+      HTMLElement contents = treeRow(row, 1, "", true);
+      HTMLElement item = div(contents, "history-item");
+      int width = 11 * (if (laneCount > lanes.length) { laneCount } else { lanes.length }) + 11;
+      HTMLElement graph = div(item, "graph-container");
+      graph.style.width = `${width}px`;
+      string color = "var(" + colors[lane % colors.length] + ")";
+      string svg = "<svg class=\"graph\" style=\"width: " + width + "px; height: 22px;\">";
+      for (int k = 0; k < laneCount; k++) {
+        int x = 11 * k + 11;
+        string c = "var(" + colors[k % colors.length] + ")";
+        if (k == lane) {
+          if (index > 0) {
+            svg = svg + "<path d=\"M " + x + " 0 V 11\" fill=\"none\" stroke-width=\"1px\" stroke-linecap=\"round\" style=\"stroke: " + c + ";\"></path>";
+          }
+          if (ps.length > 0) {
+            svg = svg + "<path d=\"M " + x + " 11 V 22\" fill=\"none\" stroke-width=\"1px\" stroke-linecap=\"round\" style=\"stroke: " + c + ";\"></path>";
+          }
+        } else if (k < lanes.length) {
+          svg = svg + "<path d=\"M " + x + " 0 V 22\" fill=\"none\" stroke-width=\"1px\" stroke-linecap=\"round\" style=\"stroke: " + c + ";\"></path>";
+        }
+      }
+      int cx = 11 * lane + 11;
+      bool isHead = hash == repo.commit;
+      if (isHead) {
+        svg = svg + "<circle cx=\"" + cx + "\" cy=\"11\" r=\"5\" style=\"stroke: " + color + "; stroke-width: 2px; fill: var(--vscode-sideBar-background);\"></circle>";
+        svg = svg + "<circle cx=\"" + cx + "\" cy=\"11\" r=\"2\" style=\"fill: " + color + ";\"></circle>";
+      } else {
+        svg = svg + "<circle cx=\"" + cx + "\" cy=\"11\" r=\"4\" style=\"stroke: " + color + "; stroke-width: 2px; fill: " + color + ";\"></circle>";
+      }
+      graph.innerHTML = svg + "</svg>";
+      HTMLElement label = div(item, "monaco-icon-label");
+      HTMLElement lc = div(label, "monaco-icon-label-container");
+      HTMLElement nc = append(lc, el("span", "monaco-icon-name-container"));
+      HTMLElement ln = append(nc, el("a", "label-name"));
+      span(ln, "monaco-highlighted-label", subject);
+      HTMLElement dc = append(lc, el("span", "monaco-icon-description-container"));
+      HTMLElement ld = append(dc, el("span", "label-description"));
+      span(ld, "monaco-highlighted-label", author);
+      if (refs.trim().length > 0) {
+        HTMLElement labels = div(item, "history-item-labels");
+        for (string ref of refs.split(", ")) {
+          string name = ref.split("HEAD -> ").join("");
+          if (name == "HEAD" || name.startsWith("tag: ")) {
+            continue;
+          }
+          HTMLElement badge = div(labels, "label");
+          string icon = if (name.indexOf("/") > 0) { "cloud" } else { "git-branch" };
+          badge.setAttribute("style", "color: var(--vscode-scmGraph-historyItemRefColor); background-color: " + color + ";");
+          div(badge, "codicon codicon-" + icon);
+          if (ref.startsWith("HEAD -> ")) {
+            div(badge, "description").textContent = name;
+          }
+        }
+      }
+      row.title = subject + "\n" + author;
+      top = top + 22;
+      index = index + 1;
+    }
+    this.list.rows.style.height = `${top}px`;
+  }
+}
+
+// ---- registration ---------------------------------------------------------------------------
 
 export void registerScm() {
+  ViewContainer? c = viewContainers.get("workbench.view.scm");
+  if (c != null) {
+    c.mergeSingleView = false;
+    c.titleMenu = [
+      menuItem("Changes", () => {}),
+      menuItem("Graph", () => {}),
+      menuSeparator(),
+      menuItem("View as Tree", () => {})
+    ];
+  }
+  registerView("workbench.scm", "Changes", "workbench.view.scm", "source-control-view-icon", 0, (ViewPane p) => {
+    changesView = new ChangesView(p);
+  }).weight = 2.0;
+  registerView("workbench.history", "Graph", "workbench.view.scm", "source-control-view-icon", 1, (ViewPane p) => {
+    new GraphView(p);
+  });
+  registerCommand("git.commit", "Commit", "Git", (JsValue a) => { commitWithInput(false); });
+  registerCommand("git.commitAmend", "Commit (Amend)", "Git", (JsValue a) => { commitWithInput(true); });
+  registerCommand("git.refresh", "Refresh", "Git", (JsValue a) => { refresh(); });
+  registerCommand("git.stageAll", "Stage All Changes", "Git", (JsValue a) => { stageEverything(); });
+  registerCommand("git.unstageAll", "Unstage All Changes", "Git", (JsValue a) => {
+    Repository? r = repository;
+    if (r != null) {
+      unstage(r.index);
+    }
+  });
+  registerCommand("git.pull", "Pull", "Git", (JsValue a) => { runAndReport(pull()); });
+  registerCommand("git.push", "Push", "Git", (JsValue a) => { runAndReport(push()); });
+  registerCommand("git.fetch", "Fetch", "Git", (JsValue a) => { runAndReport(fetch()); });
+  registerCommand("git.sync", "Sync", "Git", (JsValue a) => { runAndReport(sync()); });
+  registerCommand("git.publish", "Publish Branch...", "Git", (JsValue a) => { runAndReport(push()); });
+  registerCommand("git.init", "Initialize Repository", "Git", (JsValue a) => { initRepository(); });
+  onDidChangeStatus.on(() => {
+    Repository? r = repository;
+    if (r != null) {
+      updateBadge(r);
+    } else {
+      ViewContainer? c = viewContainers.get("workbench.view.scm");
+      if (c != null && c.badge != 0) {
+        c.setBadge(0, "");
+      }
+    }
+  });
+}
+
+async void initRepository() {
+  if (workspace.folder.length == 0) {
+    return;
+  }
+  GitResult res = await git(workspace.folder, ["init"]);
+  if (res.code != 0) {
+    notifyError(res.stderr.trim());
+    return;
+  }
+  await openRepository();
 }

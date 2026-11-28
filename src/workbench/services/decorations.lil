@@ -1,0 +1,173 @@
+// File decorations (vs/workbench/services/decorations/browser/decorationsService.ts): a letter
+// badge, a colour and a tooltip per resource, contributed by providers (git, problems). Labels
+// ask for class names; the service writes one CSS rule per (colour, letter), like VS Code's
+// `monaco-decoration-itemColor-<hash>` / `-itemBadge-<hash>` rules.
+
+import { HTMLElement, document } from "vscode-base/src/browser/dom";
+import { Signal } from "vscode-base/src/common/event";
+
+export class Decoration {
+  string letter;
+  string color;          // theme colour id, e.g. "gitDecoration.untrackedResourceForeground"
+  string tooltip;
+  bool strikethrough = false;
+  bool bubble = true;    // folders above show the colour and a dot
+  int weight = 0;
+  init(string letter, string color, string tooltip) {
+    this.letter = letter;
+    this.color = color;
+    this.tooltip = tooltip;
+  }
+}
+
+export class DecorationClasses {
+  string labelClass = "";    // colour
+  string badgeClass = "";    // letter (or the bubble dot for folders)
+  string tooltip = "";
+  bool strikethrough = false;
+  bool isTextBadge = false;
+}
+
+Map<string, Map<string, Decoration>> byOwner = new Map();
+Map<string, string> folderColor = new Map();    // folder path → colour of its strongest child
+Map<string, int> folderWeight = new Map();
+Map<string, bool> rules = new Map();
+JsValue sheet = null as JsValue;
+export Signal onDidChangeDecorations = new Signal();
+
+string cssVar(string colorId) {
+  return "var(--vscode-" + colorId.replace(new Regex("\\.", "g"), "-") + ")";
+}
+
+string suffixFor(string text) {
+  // Same idea as VS Code's hash(...).toString(36): short, stable per (colour, letter).
+  int h = 0;
+  for (int i = 0; i < text.length; i++) {
+    h = ((h << 5) - h + text.charCodeAt(i)) | 0;
+  }
+  return (h as JsValue).toString(36) as string;
+}
+
+void insertRule(string selector, string body) {
+  if (!sheet.truthy()) {
+    HTMLElement style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("media", "screen");
+    document.head.appendChild(style);
+    sheet = (style as JsValue).sheet;
+  }
+  sheet.insertRule(selector + " { " + body + " }", (sheet.cssRules.length) as JsValue);
+}
+
+string ensureRule(string kind, string colorId, string letter) {
+  string suffix = suffixFor(colorId + "/" + letter);
+  string cls = "monaco-decoration-" + kind + "-" + suffix;
+  if (rules.has(cls)) {
+    return cls;
+  }
+  rules.set(cls, true);
+  string color = cssVar(colorId);
+  if (kind == "itemColor") {
+    insertRule("." + cls, "color: " + color + ";");
+  } else if (kind == "itemBadge") {
+    insertRule("." + cls + "::after", "content: \"" + letter + "\"; color: " + color + ";");
+  } else {
+    insertRule("." + cls + "::after", "content: \"\\uea71\"; color: " + color + "; font-family: codicon; font-size: 14px; margin-right: 14px; opacity: 0.4;");
+  }
+  return cls;
+}
+
+// A provider replaces all its decorations at once (git after each status, problems after
+// each marker change).
+export void setDecorations(string owner, Map<string, Decoration> decorations) {
+  byOwner.set(owner, decorations);
+  rebuildFolders();
+  onDidChangeDecorations.fire();
+}
+
+void rebuildFolders() {
+  folderColor = new Map();
+  folderWeight = new Map();
+  for (string owner, Map<string, Decoration> m of byOwner) {
+    for (string path, Decoration d of m) {
+      if (!d.bubble) {
+        continue;
+      }
+      string p = path;
+      int slash = p.lastIndexOf("/");
+      while (slash > 0) {
+        p = p.slice(0, slash);
+        int? w = folderWeight.get(p);
+        if (w == null || (w as JsValue as int) < d.weight) {
+          folderWeight.set(p, d.weight);
+          folderColor.set(p, d.color);
+        }
+        slash = p.lastIndexOf("/");
+      }
+    }
+  }
+}
+
+export Decoration? decorationFor(string path) {
+  Decoration? best = null;
+  for (string owner, Map<string, Decoration> m of byOwner) {
+    Decoration? d = m.get(path);
+    if (d != null) {
+      if (best == null) {
+        best = d;
+      } else {
+        Decoration b = best as JsValue as Decoration;
+        if (d.weight > b.weight) {
+          best = d;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+// Classes for a label of `path`. Files get colour + letter; folders get the colour and a dot
+// when something below them is decorated.
+export DecorationClasses classesFor(string path, bool isFolder) {
+  DecorationClasses out = new DecorationClasses();
+  Decoration? d = decorationFor(path);
+  if (d != null) {
+    out.labelClass = ensureRule("itemColor", d.color, d.letter);
+    out.badgeClass = ensureRule("itemBadge", d.color, d.letter);
+    out.tooltip = d.tooltip;
+    out.strikethrough = d.strikethrough;
+    out.isTextBadge = true;
+    return out;
+  }
+  if (isFolder) {
+    string? c = folderColor.get(path);
+    if (c != null) {
+      out.labelClass = ensureRule("itemColor", c, "");
+      out.badgeClass = ensureRule("bubbleBadge", c, "");
+    }
+  }
+  return out;
+}
+
+// The class string VS Code's ResourceLabel adds to .monaco-icon-label.
+export string labelDecorationClasses(string path, bool isFolder, bool colors, bool badges) {
+  DecorationClasses c = classesFor(path, isFolder);
+  string[] list = [];
+  if (colors && c.labelClass.length > 0) {
+    list.push(c.labelClass);
+  }
+  if (badges && c.badgeClass.length > 0) {
+    list.push("monaco-decoration-badge");
+    if (c.isTextBadge) {
+      list.push("monaco-decoration-text-badge");
+    }
+    list.push(c.badgeClass);
+    if (c.isTextBadge) {
+      list.push(c.badgeClass.split("itemBadge").join("iconBadge"));
+    }
+  }
+  if (c.strikethrough) {
+    list.push("strikethrough");
+  }
+  return list.join(" ");
+}
