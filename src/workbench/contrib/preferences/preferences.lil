@@ -1,5 +1,71 @@
-// Settings and Keyboard Shortcuts editors (vs/workbench/contrib/preferences).
-// Placeholder until its owner implements it.
+// Preferences contribution (preferences.contribution.ts): the Settings editor commands and the
+// workspace settings reload.
+
+import { registerCommand, registerHiddenCommand, registerKeybinding } from "../../../platform/commands";
+import { invoke, onHost, readFile, writeFile, mkdir } from "../../../base/host";
+import { loadWorkspaceSettings, workspaceSettingsPath } from "../../../platform/configuration";
+import { openFile, pinnedOptions } from "../../services/editorService";
+import { workspace, onDidChangeWorkspace } from "../../services/workspace";
+import { toStr, jsonStringify } from "vscode-base/src/common/js";
+import { SettingsEditor } from "./settingsEditor";
+
+SettingsEditor? editor = null;
+
+void openSettings(JsValue arg) {
+  string q = "";
+  if (arg is string) {
+    q = toStr(arg);
+  } else if (arg != null && jsonStringify(arg).startsWith("[")) {
+    q = "@id:" + toStr(arg[0]);
+  } else if (arg != null && arg["query"] is string) {
+    q = toStr(arg["query"]);
+  }
+  if (editor == null) {
+    editor = new SettingsEditor();
+  }
+  SettingsEditor e = editor as JsValue as SettingsEditor;
+  e.open(q);
+}
+
+async void openUserJson() {
+  string path = toStr(await invoke("settings.path", null as JsValue));
+  openFile(path, pinnedOptions());
+}
+
+async void openWorkspaceJson() {
+  string path = workspaceSettingsPath();
+  if (path.length == 0) {
+    return;
+  }
+  string current = await readFile(path);
+  if (current.length == 0) {
+    await mkdir(workspace.folder + "/.vscode");
+    await writeFile(path, "{\n}");
+  }
+  openFile(path, pinnedOptions());
+}
+
+async void reloadWorkspace() {
+  await loadWorkspaceSettings(workspace.folder);
+}
 
 export void registerPreferences() {
+  registerCommand("workbench.action.openSettings", "Open Settings", "Preferences", (JsValue a) => { openSettings(a); });
+  registerCommand("workbench.action.openSettings2", "Open Settings (UI)", "Preferences", (JsValue a) => { openSettings(a); });
+  registerCommand("workbench.action.openSettingsJson", "Open User Settings (JSON)", "Preferences", (JsValue a) => { openUserJson(); });
+  registerCommand("workbench.action.openWorkspaceSettingsFile", "Open Workspace Settings (JSON)", "Preferences", (JsValue a) => { openWorkspaceJson(); });
+  registerHiddenCommand("settings.action.clearSearchResults", (JsValue a) => {
+    if (editor != null) {
+      SettingsEditor e = editor as JsValue as SettingsEditor;
+      e.clearSearch();
+    }
+  });
+  registerKeybinding("cmd+,", "workbench.action.openSettings", "");
+  onDidChangeWorkspace.on(() => { reloadWorkspace(); });
+  onHost("fs.changed", (JsValue e) => {
+    string p = workspaceSettingsPath();
+    if (p.length > 0 && toStr(e["path"]) == p) {
+      reloadWorkspace();
+    }
+  });
 }

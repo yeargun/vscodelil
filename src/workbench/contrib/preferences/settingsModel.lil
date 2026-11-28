@@ -1,0 +1,472 @@
+// The settings editor's model (vs/workbench/contrib/preferences/browser/settingsTreeModels.ts,
+// preferencesSearch.ts): value types and scopes as int-tag enums over the flat registry, the
+// visible rows for a TOC category or a search, and the local search's matching and ordering.
+
+import { SETTING_COUNT, NODE_COUNT, S_VTYPE, S_SCOPE, S_KEY, S_LABEL, S_SEARCH_CAT, S_DESC, S_TAGS, S_EXT, S_DEFAULT, S_ENUM0, S_ENUMN, E_TEXT, T_SET, T_END, T_PARENT } from "./settingsRegistry";
+import { getUserValue, hasUserValue, getWorkspaceValue, hasWorkspaceValue } from "../../../platform/configuration";
+import { jsonParse, jsonStringify } from "vscode-base/src/common/js";
+import { sortBy } from "vscode-base/src/common/strings";
+
+// SettingValueType, in the order the generator writes the tags.
+export enum VType: int {
+  Null = 0, Enum = 1, String = 2, MultilineString = 3, Integer = 4, Number = 5, Boolean = 6, Array = 7,
+  Exclude = 8, Include = 9, Complex = 10, NullableInteger = 11, NullableNumber = 12, Object = 13,
+  BooleanObject = 14, LanguageTag = 15, ExtensionToggle = 16, ComplexObject = 17
+}
+
+// ConfigurationScope.
+export enum Scope: int {
+  Application = 1, Machine = 2, ApplicationMachine = 3, Window = 4, Resource = 5, LanguageOverridable = 6, MachineOverridable = 7
+}
+
+// The row renderers (settingsTree.ts templates); arrays and objects use the complex one here.
+export enum Template { Group, Bool, Number, Text, Enum, Complex }
+
+export enum Target { User, Workspace }
+
+export VType vtypeOf(int s) {
+  return VType.from(S_VTYPE[s]) ?? VType.Complex;
+}
+
+export Template templateOf(int s) {
+  return match (vtypeOf(s)) {
+    VType.Boolean => Template.Bool,
+    VType.Integer => Template.Number,
+    VType.Number => Template.Number,
+    VType.NullableInteger => Template.Number,
+    VType.NullableNumber => Template.Number,
+    VType.String => Template.Text,
+    VType.MultilineString => Template.Text,
+    VType.Enum => Template.Enum,
+    _ => Template.Complex
+  };
+}
+
+export string templateClass(Template t) {
+  return match (t) {
+    Template.Group => "",
+    Template.Bool => "setting-item-bool",
+    Template.Number => "setting-item-number",
+    Template.Text => "setting-item-text",
+    Template.Enum => "setting-item-enum",
+    Template.Complex => "setting-item-complex"
+  };
+}
+
+// SettingsTreeSettingElement.matchesScope (WORKSPACE_SCOPES for the workspace target).
+export bool matchesScope(int s, Target target) {
+  if (target == Target.User) {
+    return true;
+  }
+  Scope sc = Scope.from(S_SCOPE[s]) ?? Scope.Window;
+  return match (sc) {
+    Scope.Window => true,
+    Scope.Resource => true,
+    Scope.LanguageOverridable => true,
+    Scope.MachineOverridable => true,
+    _ => false
+  };
+}
+
+export bool isConfigured(int s, Target target) {
+  if (target == Target.User) {
+    return hasUserValue(S_KEY[s]);
+  }
+  return hasWorkspaceValue(S_KEY[s]);
+}
+
+export JsValue defaultValue(int s) {
+  return jsonParse(S_DEFAULT[s]);
+}
+
+// The value the row shows: the target's own value when configured there, else the default.
+export JsValue displayValue(int s, Target target) {
+  if (isConfigured(s, target)) {
+    if (target == Target.User) {
+      return getUserValue(S_KEY[s]);
+    }
+    return getWorkspaceValue(S_KEY[s]);
+  }
+  return defaultValue(s);
+}
+
+export bool equalsDefault(int s, JsValue value) {
+  return jsonStringify(value) == S_DEFAULT[s];
+}
+
+// ---- TOC order (createSettingsOrderByTocIndex: first appearance, Commonly Used left out) -------
+
+int[] tocOrder = [];
+
+int orderOf(int s) {
+  if (tocOrder.length == 0) {
+    for (int i = 0; i < SETTING_COUNT; i++) {
+      tocOrder.push(1000000 + i);
+    }
+    int counter = 0;
+    for (int n = T_END[0]; n < NODE_COUNT; n++) {
+      int si = T_SET[n];
+      if (si >= 0 && tocOrder[si] >= 1000000) {
+        tocOrder[si] = counter;
+        counter = counter + 1;
+      }
+    }
+  }
+  return tocOrder[s];
+}
+
+// ---- query (SettingsEditor2.parseSettingFromQuery / settingsEditorFilter) -------------------
+
+export class Query {
+  string text = "";          // what is left for the local search, cleaned
+  bool modified = false;
+  string[] ids = [];
+  string[] tags = [];
+  string[] exts = [];
+  bool isEmpty() {
+    return this.text.length == 0 && !this.modified && this.ids.length == 0 && this.tags.length == 0 && this.exts.length == 0;
+  }
+}
+
+export Query parseQuery(string raw) {
+  Query q = new Query();
+  string[] rest = [];
+  for (string part of raw.split(" ")) {
+    if (part.length == 0) {
+      continue;
+    }
+    if (part == "@modified") {
+      q.modified = true;
+    } else if (part.startsWith("@id:")) {
+      for (string id of part.slice(4).split(",")) {
+        if (id.length > 0) {
+          q.ids.push(id);
+        }
+      }
+    } else if (part.startsWith("@tag:")) {
+      q.tags.push(part.slice(5).toLowerCase());
+    } else if (part.startsWith("@ext:")) {
+      q.exts.push(part.slice(5).toLowerCase());
+    } else {
+      rest.push(part);
+    }
+  }
+  // cleanFilter: quotes and colons become spaces, the rest is matched lower-case
+  string t = rest.join(" ").split("\"").join(" ").split(":").join(" ").trim();
+  while (t.indexOf("  ") >= 0) {
+    t = t.split("  ").join(" ");
+  }
+  q.text = t.toLowerCase();
+  return q;
+}
+
+bool passesFilters(int s, Query q, Target target) {
+  if (q.modified && !isConfigured(s, target)) {
+    return false;
+  }
+  if (q.ids.length > 0 && q.ids.indexOf(S_KEY[s]) < 0) {
+    return false;
+  }
+  if (q.tags.length > 0) {
+    string[] tags = S_TAGS[s].toLowerCase().split(",");
+    bool any = false;
+    for (string t of q.tags) {
+      if (tags.indexOf(t) >= 0) {
+        any = true;
+      }
+    }
+    if (!any) {
+      return false;
+    }
+  }
+  if (q.exts.length > 0 && q.exts.indexOf(S_EXT[s].toLowerCase()) < 0) {
+    return false;
+  }
+  return true;
+}
+
+// ---- local search (preferencesSearch.ts SettingMatches) -------------------------------------
+
+int M_NON_CONTIGUOUS_ID = 4;
+int M_DESCRIPTION_OR_VALUE = 8;
+int M_NON_CONTIGUOUS_WORDS = 16;
+int M_CONTIGUOUS_WORDS = 32;
+int M_CONTIGUOUS_ID = 64;
+int M_ALL_WORDS = 128;
+int M_EXACT = 256;
+int M_KEY_TYPES = 4 + 16 + 32 + 64 + 128;
+
+string[] keyWords = [];   // _keyToLabel per setting, built on the first search
+string[] keyAlnum = [];
+string[] descLower = [];
+
+bool isLower(int c) { return c >= 97 && c <= 122; }
+bool isUpper(int c) { return c >= 65 && c <= 90; }
+bool isDigit(int c) { return c >= 48 && c <= 57; }
+bool isAlnum(int c) { return isLower(c) || isUpper(c) || isDigit(c) || c >= 128; }
+
+string keyToLabel(string key) {
+  string out = "";
+  int prev = 0;
+  for (int i = 0; i < key.length; i++) {
+    int c = key.codeUnitAt(i);
+    if (c == 45 || c == 46 || c == 95) {
+      out = out + " ";
+      prev = 32;
+      continue;
+    }
+    bool split = (isUpper(c) && isLower(prev)) || (isDigit(c) && (isLower(prev) || isUpper(prev))) || ((isLower(c) || isUpper(c)) && isDigit(prev));
+    if (split) {
+      out = out + " ";
+    }
+    out = out + key.charAt(i);
+    prev = c;
+  }
+  return out.toLowerCase();
+}
+
+string toAlnum(string s) {
+  string out = "";
+  for (int i = 0; i < s.length; i++) {
+    if (isAlnum(s.codeUnitAt(i))) {
+      out = out + s.charAt(i);
+    }
+  }
+  return out.toLowerCase();
+}
+
+void ensureSearchIndex() {
+  if (keyWords.length > 0) {
+    return;
+  }
+  for (int s = 0; s < SETTING_COUNT; s++) {
+    keyWords.push(keyToLabel(S_KEY[s]));
+    keyAlnum.push(toAlnum(S_KEY[s]));
+    descLower.push(S_DESC[s].toLowerCase());
+  }
+}
+
+bool isWordStart(string t, int p) {
+  return p == 0 || t.codeUnitAt(p - 1) == 32;
+}
+
+// filters.ts matchesWords: the word's characters against the target's words, starting at a word
+// start; contiguous keeps going across word separators, otherwise a miss may jump to a later word.
+bool matchesWords(string word, string target, bool contiguous) {
+  for (int p = 0; p < target.length; p++) {
+    if (!isWordStart(target, p) || target.codeUnitAt(p) != word.codeUnitAt(0)) {
+      continue;
+    }
+    int i = 0;
+    int j = p;
+    while (i < word.length && j < target.length) {
+      int tc = target.codeUnitAt(j);
+      if (tc == word.codeUnitAt(i)) {
+        i = i + 1;
+        j = j + 1;
+      } else if (tc == 32 && contiguous) {
+        j = j + 1;
+      } else if (!contiguous) {
+        int k = j;
+        while (k < target.length && !(isWordStart(target, k) && target.codeUnitAt(k) == word.codeUnitAt(i))) {
+          k = k + 1;
+        }
+        if (k >= target.length) {
+          break;
+        }
+        j = k;
+      } else {
+        break;
+      }
+    }
+    if (i == word.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isSubsequence(string a, string b) {
+  int i = 0;
+  for (int j = 0; j < b.length && i < a.length; j++) {
+    if (b.codeUnitAt(j) == a.codeUnitAt(i)) {
+      i = i + 1;
+    }
+  }
+  return i == a.length && a.length > 0;
+}
+
+int matchScore = 0;   // keyMatchScore of the last matchSetting call
+
+int matchSetting(int s, string query, string[] words) {
+  int type = 0;
+  matchScore = 0;
+  string kw = keyWords[s];
+  int keyHits = 0;
+  for (string w of words) {
+    if (matchesWords(w, kw, true)) {
+      keyHits = keyHits + 1;
+    }
+  }
+  if (keyHits == words.length) {
+    type = type | M_ALL_WORDS;
+  } else if (keyHits >= 2) {
+    type = type | M_CONTIGUOUS_WORDS;
+    matchScore = keyHits;
+  }
+  string qa = toAlnum(query);
+  if (qa.length > 0 && keyAlnum[s].indexOf(qa) >= 0) {
+    type = type | M_CONTIGUOUS_ID;
+  }
+  if (type == 0) {
+    keyHits = 0;
+    for (string w of words) {
+      if (matchesWords(w, kw, false)) {
+        keyHits = keyHits + 1;
+      }
+    }
+    if (keyHits >= 2 || (keyHits == 1 && words.length == 1)) {
+      type = type | M_NON_CONTIGUOUS_WORDS;
+      matchScore = keyHits;
+    } else if (isSubsequence(qa, keyAlnum[s])) {
+      type = type | M_NON_CONTIGUOUS_ID;
+    }
+  }
+  if (type < M_CONTIGUOUS_WORDS) {
+    bool all = true;
+    for (string w of words) {
+      if (descLower[s].indexOf(w) < 0) {
+        all = false;
+      }
+    }
+    if (all) {
+      type = type | M_DESCRIPTION_OR_VALUE;
+    } else if (S_ENUMN[s] > 0) {
+      for (int e = S_ENUM0[s]; e < S_ENUM0[s] + S_ENUMN[s]; e++) {
+        string opt = E_TEXT[e].toLowerCase();
+        bool every = true;
+        for (string w of words) {
+          if (opt.indexOf(w) < 0) {
+            every = false;
+          }
+        }
+        if (every) {
+          type = type | M_DESCRIPTION_OR_VALUE;
+          break;
+        }
+      }
+    }
+  }
+  if (type != 0 && query == S_KEY[s].toLowerCase()) {
+    type = M_EXACT;
+  }
+  return type;
+}
+
+// The settings a query shows, best first (SearchResultModel.sortResults).
+export int[] searchSettings(Query q, Target target) {
+  int[] hits = [];
+  int[] types = [];
+  int[] scores = [];
+  string[] words = [];
+  if (q.text.length > 0) {
+    ensureSearchIndex();
+    for (string w of q.text.split(" ")) {
+      if (w.length > 0 && words.indexOf(w) < 0) {
+        words.push(w);
+      }
+    }
+  }
+  int top = 0;
+  for (int s = 0; s < SETTING_COUNT; s++) {
+    if (!matchesScope(s, target) || !passesFilters(s, q, target)) {
+      continue;
+    }
+    int t = 0;
+    if (words.length > 0) {
+      t = matchSetting(s, q.text, words);
+      if (t == 0) {
+        continue;
+      }
+      if ((t & M_KEY_TYPES) > top) {
+        top = t & M_KEY_TYPES;
+      }
+    }
+    hits.push(s);
+    types.push(t);
+    scores.push(matchScore);
+  }
+  int[] idx = [];
+  for (int i = 0; i < hits.length; i++) {
+    int t = types[i];
+    if (words.length == 0 || (t & top) != 0 || (t & M_DESCRIPTION_OR_VALUE) != 0 || t == M_EXACT) {
+      idx.push(i);
+    }
+  }
+  int[] sorted = sortBy(idx, (int a, int b) => {
+    if (types[a] != types[b]) {
+      return types[b] - types[a];
+    }
+    if ((types[a] & (M_NON_CONTIGUOUS_WORDS | M_CONTIGUOUS_WORDS)) != 0 && scores[a] != scores[b]) {
+      return scores[b] - scores[a];
+    }
+    return orderOf(hits[a]) - orderOf(hits[b]);
+  });
+  int[] out = [];
+  for (int i of sorted) {
+    out.push(hits[i]);
+  }
+  return out;
+}
+
+// ---- groups --------------------------------------------------------------------------------
+
+// Settings each group holds for the target (and, when `only` is given, only those marked in it).
+export int[] groupCounts(Target target, bool[]? only) {
+  int[] counts = [];
+  for (int n = 0; n < NODE_COUNT; n++) {
+    counts.push(0);
+  }
+  for (int n = NODE_COUNT - 1; n >= 0; n--) {
+    int s = T_SET[n];
+    if (s >= 0) {
+      bool visible = matchesScope(s, target);
+      if (visible && only != null) {
+        visible = only[s];
+      }
+      if (visible) {
+        int p = T_PARENT[n];
+        while (p >= 0) {
+          counts[p] = counts[p] + 1;
+          p = T_PARENT[p];
+        }
+      }
+    }
+  }
+  return counts;
+}
+
+export bool isAncestorOrSelf(int a, int n) {
+  int p = n;
+  while (p >= 0) {
+    if (p == a) {
+      return true;
+    }
+    p = T_PARENT[p];
+  }
+  return false;
+}
+
+// Is node `n` inside group `g` (its subtree in pre-order)?
+export bool inGroup(int n, int g) {
+  return n > g && n < T_END[g];
+}
+
+// The setting's category label in search results.
+export string searchCategory(int s) {
+  return S_SEARCH_CAT[s];
+}
+
+export string settingLabel(int s) {
+  return S_LABEL[s];
+}

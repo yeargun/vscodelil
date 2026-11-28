@@ -1,0 +1,1534 @@
+// The Settings editor (vs/workbench/contrib/preferences/browser/settingsEditor2.ts, settingsTree.ts,
+// tocTree.ts): header with the search box, User/Workspace tabs, the TOC tree and the virtualized
+// settings tree. The model is the flat registry; rows are pooled per template and bound by index,
+// events are delegated on the rows containers, and strings are built only where they meet the DOM.
+
+import { HTMLElement, HTMLInputElement, HTMLSelectElement, Event, MouseEvent, KeyboardEvent, WheelEvent, PointerEvent, div, asMouse, asKey, asWheel, asPointer, document, window, localStorage, navigator, setTimeout, clearTimeout, parseFloat, parseInt, isNaN, decodeURIComponent } from "vscode-base/src/browser/dom";
+import { escapeHtml } from "vscode-base/src/common/strings";
+import { jsonStringify, jsonParse, toStr } from "vscode-base/src/common/js";
+import { MenuEntry, menuItem, menuSeparator, showContextMenuThen } from "vscode-base/src/browser/ui/contextmenu";
+import { SETTING_COUNT, NODE_COUNT, S_KEY, S_LABEL, S_DESC, S_DESC_HTML, S_ARIA, S_DEPRECATION, S_SCOPE, S_ENUM0, S_ENUMN, E_TEXT, E_JSON, T_SET, T_DEPTH, T_END, T_PARENT, T_POS, T_SIZE, T_ID, T_LABEL, T_CAT } from "./settingsRegistry";
+import { VType, Template, Target, vtypeOf, templateOf, templateClass, isConfigured, defaultValue, displayValue, equalsDefault, Query, parseQuery, searchSettings, groupCounts, searchCategory } from "./settingsModel";
+import { TOC_STICKY_STYLE, TOC_LIST_STYLE, TREE_STICKY_STYLE, TREE_LIST_STYLE } from "./settingsListStyles";
+import { ModalEditor } from "./modalEditor";
+import { updateValue, updateWorkspaceValue, replaceUserValues, loadWorkspaceSettings, workspaceSettingsPath, onDidChangeConfiguration } from "../../../platform/configuration";
+import { executeCommand } from "../../../platform/commands";
+import { invoke, sendHost, readFile, writeFile, mkdir } from "../../../base/host";
+import { openFile, OpenOptions, pinnedOptions } from "../../services/editorService";
+import { workspace } from "../../services/workspace";
+
+int TOC_ROW = 22;
+int HEADER_TO_LIST = 97;    // settings header + body padding above the split view
+int SCROLLBAR_HIDE_MS = 500;
+
+// ---- templates (settingsTree.ts renderTemplate, as the DOM ends up) ---------------------------
+
+string DEPRECATION_TOOLBAR = `<div class="setting-item-deprecation-message"><div class="codicon codicon-error" role="img" aria-label="Warning"></div></div><div class="setting-toolbar-container"><div class="monaco-toolbar"><div class="monaco-action-bar has-overflow"><ul class="actions-container" role="toolbar"><li class="action-item" role="presentation"><div class="monaco-dropdown"><div class="dropdown-label"><a class="action-label codicon codicon-settings-more-action" role="button" aria-haspopup="true" aria-expanded="false" aria-label="More Actions...  (⇧F9)" custom-hover="true" aria-disabled="false" tabindex="-1" data-focusable="true"></a></div></div></li></ul></div></div></div>`;
+string COMMON_TITLE = `<div class="setting-item-title"><div class="setting-item-cat-label-container"><span class="setting-item-category"></span><span class="setting-item-label" custom-hover="true"></span></div><div class="setting-indicators-container" role="button" style="display: none;"></div></div><div class="setting-item-description"></div>`;
+string ROW_HEAD = `<div class="monaco-tl-row"><div class="monaco-tl-indent" style="width: 0px;"></div><div class="monaco-tl-twistie" style="padding-left: 8px;"></div>`;
+
+string inputControl(string kind, string step) {
+  return `<div class="setting-item-value"><div class="setting-item-control"><div class="monaco-inputbox idle" style="background-color: var(--vscode-settings-${kind}InputBackground); color: var(--vscode-settings-${kind}InputForeground); border: 1px solid var(--vscode-settings-${kind}InputBorder, transparent);"><div class="ibwrapper"><input class="input setting-control-focus-target" autocorrect="off" autocapitalize="off" spellcheck="false" type="${if (kind == "number") { "number" } else { "text" }}" wrap="off" tabindex="-1"${step} aria-label="" data-focusable="true" style="background-color: inherit; color: var(--vscode-settings-${kind}InputForeground);"></div></div></div></div>`;
+}
+
+string templateHtml(Template t) {
+  string inner = match (t) {
+    Template.Group => "",
+    Template.Bool => `<div class="setting-item-title"><span class="setting-item-category"></span><span class="setting-item-label" custom-hover="true"></span><div class="setting-indicators-container" role="button" style="display: none;"></div></div><div class="setting-item-value-description"><div class="setting-item-bool-control"><div class="monaco-custom-toggle codicon codicon-check setting-value-checkbox setting-control-focus-target" tabindex="-1" role="checkbox" aria-checked="false" aria-label="" aria-disabled="false" data-focusable="true" style="color: inherit;"></div></div><div class="setting-item-description"></div></div><div class="setting-item-modified-indicator"></div>${DEPRECATION_TOOLBAR}`,
+    Template.Number => `${COMMON_TITLE}<div class="setting-item-modified-indicator"></div>${inputControl("number", " step=\"any\"")}${DEPRECATION_TOOLBAR}<div class="setting-item-validation-message"></div>`,
+    Template.Text => `${COMMON_TITLE}<div class="setting-item-modified-indicator"></div>${inputControl("text", "")}${DEPRECATION_TOOLBAR}<div class="setting-item-validation-message"></div>`,
+    Template.Enum => `${COMMON_TITLE}<div class="setting-item-enumDescription"></div><div class="setting-item-modified-indicator"></div><div class="setting-item-value"><div class="setting-item-control select-container"><select class="monaco-select-box setting-control-focus-target" tabindex="-1" aria-label="" custom-hover="true" data-focusable="true" style="background-color: var(--vscode-settings-dropdownBackground); color: var(--vscode-settings-dropdownForeground); border-color: var(--vscode-settings-dropdownBorder);"></select></div></div>${DEPRECATION_TOOLBAR}`,
+    Template.Complex => `${COMMON_TITLE}<div class="setting-item-modified-indicator"></div><div class="setting-item-value"><div class="setting-item-control"><a class="edit-in-settings-button setting-control-focus-target" role="button" tabindex="-1" data-focusable="true">Edit in settings.json</a></div></div>${DEPRECATION_TOOLBAR}<div class="setting-item-validation-message"></div>`
+  };
+  if (t == Template.Group) {
+    return `${ROW_HEAD}<div class="monaco-tl-contents group-title"><div class="settings-group-title-label settings-row-inner-container"></div></div></div>`;
+  }
+  return `${ROW_HEAD}<div class="monaco-tl-contents setting-item ${templateClass(t)}"><div class="setting-item-contents settings-row-inner-container">${inner}</div></div></div>`;
+}
+
+int estimateHeight(Template t) {
+  return match (t) {
+    Template.Group => 42,
+    Template.Bool => 98,
+    Template.Number => 106,
+    Template.Text => 106,
+    Template.Enum => 107,
+    Template.Complex => 104
+  };
+}
+
+HTMLElement need(HTMLElement root, string sel) {
+  return root.querySelector(sel) ?? root;
+}
+
+// One pooled row: the DOM of a template and the parts a bind touches.
+class RowView {
+  Template tpl;
+  int row = -1;
+  HTMLElement root;
+  HTMLElement indent;
+  HTMLElement twistie;
+  HTMLElement label;        // group: the title label; setting: the label span
+  HTMLElement inner;        // .setting-item-contents
+  HTMLElement category;
+  HTMLElement description;
+  HTMLElement control;      // checkbox, input, select or the edit button
+  HTMLElement validation;
+  HTMLElement deprecation;
+  HTMLElement gear;
+
+  init(Template t) {
+    this.tpl = t;
+    this.root = document.createElement("div");
+    this.root.className = "monaco-list-row";
+    this.root.setAttribute("role", "treeitem");
+    this.root.innerHTML = templateHtml(t);
+    this.indent = need(this.root, ".monaco-tl-indent");
+    this.twistie = need(this.root, ".monaco-tl-twistie");
+    if (t == Template.Group) {
+      this.label = need(this.root, ".settings-group-title-label");
+      this.inner = this.label;
+      this.category = this.label;
+      this.description = this.label;
+      this.control = this.label;
+      this.validation = this.label;
+      this.deprecation = this.label;
+      this.gear = this.label;
+      return;
+    }
+    this.inner = need(this.root, ".setting-item-contents");
+    this.label = need(this.root, ".setting-item-label");
+    this.category = need(this.root, ".setting-item-category");
+    this.description = need(this.root, ".setting-item-description");
+    this.control = need(this.root, ".setting-control-focus-target");
+    this.validation = need(this.root, ".setting-item-validation-message");
+    this.deprecation = need(this.root, ".setting-item-deprecation-message");
+    this.gear = need(this.root, ".codicon-settings-more-action");
+  }
+}
+
+// ---- the list chrome (listView.ts + scrollableElement.ts): rows, scrollbar, shadows ------------
+
+class ListShell {
+  HTMLElement list;
+  HTMLElement scroll;
+  HTMLElement rows;
+  HTMLElement vbar;
+  HTMLElement vslider;
+  HTMLElement[] shadows = [];
+  bool translate;
+  int scrollTop = 0;
+  int view = 0;
+  int total = 0;
+  bool mouseOver = false;
+  bool revealed = false;
+  int hideTimer = 0;
+  func()->void onScroll = () => {};
+
+  init(HTMLElement parent, string cls, string aria, string stickyStyle, string listStyle, bool translate) {
+    ListShell self = this;
+    this.translate = translate;
+    this.list = div(parent, cls);
+    this.list.tabIndex = 0;
+    this.list.setAttribute("role", "tree");
+    this.list.setAttribute("aria-label", aria);
+    this.scroll = div(this.list, "monaco-scrollable-element  mac");
+    this.scroll.setAttribute("role", "presentation");
+    this.scroll.setAttribute("style", "position: relative; overflow: hidden;");
+    this.rows = div(this.scroll, "monaco-list-rows");
+    HTMLElement hbar = div(this.scroll, "invisible scrollbar horizontal");
+    hbar.setAttribute("role", "presentation");
+    hbar.setAttribute("aria-hidden", "true");
+    hbar.setAttribute("style", "position: absolute; width: 0px; height: 8px; left: 0px; bottom: 0px;");
+    div(hbar, "slider").setAttribute("style", "position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; width: 0px;");
+    this.vbar = div(this.scroll, "invisible scrollbar vertical");
+    this.vbar.setAttribute("role", "presentation");
+    this.vbar.setAttribute("aria-hidden", "true");
+    this.vslider = div(this.vbar, "slider");
+    for (int i = 0; i < 3; i++) {
+      this.shadows.push(div(this.scroll, "shadow"));
+    }
+    HTMLElement sticky = div(this.scroll, "monaco-tree-sticky-container empty");
+    div(sticky, "monaco-tree-sticky-container-shadow");
+    this.list.appendChild(styleElement(stickyStyle));
+    parent.appendChild(styleElement(listStyle));
+
+    this.scroll.addEventListener("wheel", (Event e) => {
+      WheelEvent w = asWheel(e);
+      float dy = if (w.deltaMode == 1) { w.deltaY * 20.0 } else { w.deltaY };
+      int before = self.scrollTop;
+      self.setScrollTop(self.scrollTop + (dy as JsValue as int));
+      if (self.scrollTop != before) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    });
+    this.scroll.addEventListener("mouseover", (Event e) => {
+      self.mouseOver = true;
+      self.reveal();
+    });
+    this.scroll.addEventListener("mouseleave", (Event e) => {
+      self.mouseOver = false;
+      self.scheduleHide();
+    });
+    this.vslider.addEventListener("pointerdown", (Event e) => { self.dragSlider(asPointer(e)); });
+  }
+
+  int maxScroll() {
+    int m = this.total - this.view;
+    return if (m < 0) { 0 } else { m };
+  }
+
+  void layout(int view) {
+    this.view = view;
+    this.setScrollTop(this.scrollTop);
+    this.paint();
+  }
+
+  void setTotal(int total) {
+    this.total = total;
+    if (this.scrollTop > this.maxScroll()) {
+      this.scrollTop = this.maxScroll();
+    }
+    this.paint();
+  }
+
+  void setScrollTop(int y) {
+    int m = this.maxScroll();
+    int ny = if (y > m) { m } else { y };
+    ny = if (ny < 0) { 0 } else { ny };
+    if (ny == this.scrollTop) {
+      return;
+    }
+    this.scrollTop = ny;
+    this.paint();
+    this.reveal();
+    this.onScroll();
+  }
+
+  void paint() {
+    int y = this.scrollTop;
+    if (this.translate) {
+      this.rows.setAttribute("style", `transform: translate3d(0px, ${-y}px, 0px); overflow: hidden; contain: strict; left: 0px; top: 0px; height: ${this.total}px;`);
+    } else {
+      this.rows.setAttribute("style", `overflow: hidden; left: 0px; top: ${-y}px; height: ${this.total}px;`);
+    }
+    int v = this.view;
+    int size = v;
+    int pos = 0;
+    if (this.total > v && v > 0) {
+      size = (v * v) / this.total;
+      size = if (size < 20) { 20 } else { size };
+      pos = (y * (v - size)) / (this.total - v);
+    }
+    this.vbar.setAttribute("style", `position: absolute; width: 8px; height: ${v}px; right: 0px; top: 0px;`);
+    this.vslider.setAttribute("style", `position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, ${pos}px, 0px); contain: strict; height: ${size}px;`);
+    bool top = y > 0;
+    this.shadows[1].className = if (top) { "shadow top" } else { "shadow" };
+    this.shadows[2].className = if (top) { "shadow top-left-corner top" } else { "shadow" };
+  }
+
+  // ScrollbarVisibilityController: visible while scrolling or hovered, then fades out.
+  void reveal() {
+    if (this.total <= this.view) {
+      return;
+    }
+    this.revealed = true;
+    this.vbar.className = "visible scrollbar vertical";
+    this.scheduleHide();
+  }
+
+  void scheduleHide() {
+    ListShell self = this;
+    clearTimeout(this.hideTimer);
+    this.hideTimer = setTimeout(() => {
+      if (!self.mouseOver && self.revealed) {
+        self.vbar.className = "invisible scrollbar vertical fade";
+      }
+    }, SCROLLBAR_HIDE_MS);
+  }
+
+  void dragSlider(PointerEvent e) {
+    if (e.button != 0 || this.total <= this.view) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    ListShell self = this;
+    HTMLElement s = this.vslider;
+    s.setPointerCapture(e.pointerId);
+    this.vslider.classList.add("active");
+    float sy = e.clientY;
+    int st = this.scrollTop;
+    func(Event)->void move = (Event ev) => {
+      int v = self.view;
+      int size = (v * v) / self.total;
+      size = if (size < 20) { 20 } else { size };
+      int dy = (asMouse(ev).clientY - sy) as JsValue as int;
+      if (v > size) {
+        self.setScrollTop(st + (dy * (self.total - v)) / (v - size));
+      }
+    };
+    func(Event)->void up = (Event ev) => {};
+    up = (Event ev) => {
+      s.classList.remove("active");
+      s.removeEventListener("pointermove", move);
+      s.removeEventListener("pointerup", up);
+      s.removeEventListener("pointercancel", up);
+    };
+    s.addEventListener("pointermove", move);
+    s.addEventListener("pointerup", up);
+    s.addEventListener("pointercancel", up);
+  }
+}
+
+HTMLElement styleElement(string css) {
+  HTMLElement s = document.createElement("style");
+  s.setAttribute("type", "text/css");
+  s.setAttribute("media", "screen");
+  s.textContent = css;
+  return s;
+}
+
+int rowIndexOf(Event e) {
+  HTMLElement? r = (e.target as JsValue as HTMLElement).closest(".monaco-list-row");
+  if (r == null) {
+    return -1;
+  }
+  HTMLElement row = r;
+  return parseInt(row.getAttribute("data-index") ?? "-1", 10);
+}
+
+int settingByKey(string key) {
+  for (int s = 0; s < SETTING_COUNT; s++) {
+    if (S_KEY[s] == key) {
+      return s;
+    }
+  }
+  return -1;
+}
+
+bool hasSubgroups(int n) {
+  for (int c = n + 1; c < T_END[n]; c++) {
+    if (T_SET[c] < 0 && T_PARENT[c] == n) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- the editor ------------------------------------------------------------------------------
+
+string HEADER_HTML = `<div class="search-container"><div class="suggest-input-container" data-mode-id="plaintext" style="--editor-font-size: 13px; background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border-width: 1px; border-style: solid; border-color: var(--vscode-settings-textInputBorder, transparent);"><div class="suggest-input-placeholder" style="color: var(--vscode-input-placeholderForeground);">Search settings</div></div><div class="search-container-widgets"><div class="settings-count-widget monaco-count-badge long" style="display: none;"></div><div class="monaco-action-bar"><ul class="actions-container" role="toolbar"><li class="action-item disabled" role="presentation" custom-hover="true"><a class="action-label codicon codicon-preferences-clear-input disabled" role="button" aria-disabled="true" aria-label="Clear Settings Search Input" tabindex="0"></a></li><li class="action-item" role="presentation"><div class="monaco-dropdown"><div class="dropdown-label"><a class="action-label codicon codicon-preferences-filter" role="button" aria-haspopup="true" aria-expanded="false" aria-label="Filter Settings" custom-hover="true" aria-disabled="false" tabindex="-1"></a></div></div></li></ul></div></div></div><div class="settings-header-controls" style="border-color: var(--vscode-settings-headerBorder);"><div class="settings-target-container"><div class="settings-tabs-widget"><div class="monaco-action-bar"><ul class="actions-container" role="tablist" aria-label="Settings Switcher"><li class="action-item" role="presentation" custom-hover="true"><a class="action-label checked" role="tab" aria-label="User" tabindex="0" aria-selected="true">User</a></li><li class="action-item disabled" role="presentation" custom-hover="true"><a class="action-label disabled" role="tab" aria-label="Remote" aria-disabled="true" tabindex="-1" aria-selected="false">Remote</a></li><li class="action-item" role="presentation" custom-hover="true"><a class="action-label" role="tab" aria-label="Workspace" tabindex="-1" aria-selected="false">Workspace</a></li><li class="action-item disabled" role="presentation" tabindex="-1"><a class="action-label folder-settings" role="button" aria-haspopup="true" tabindex="0" custom-hover="true"><div class="action-title"></div><div class="action-details">Folder</div><div class="dropdown-icon hide codicon codicon-settings-folder-dropdown"></div></a></li></ul></div></div></div><div class="settings-right-controls"><div class="turn-on-sync"><a class="monaco-button monaco-text-button" tabindex="0" role="button" aria-disabled="false" custom-hover="true" style="color: var(--vscode-button-foreground); background-color: var(--vscode-button-background); border: 1px solid var(--vscode-button-border);">Backup and Sync Settings</a></div><div class="last-synced-label" aria-hidden="true" style="display: none;"></div></div></div>`;
+
+string SPLIT_HTML = `<div class="sash-container"><div class="monaco-sash mac vertical"></div></div><div class="monaco-scrollable-element  mac" role="presentation" style="position: relative; overflow: hidden;"><div class="split-view-container" style="overflow: hidden;"><div class="split-view-view visible"><div class="settings-toc-container"><div class="settings-toc-wrapper" role="navigation" aria-label="Settings"></div></div></div><div class="split-view-view visible"><div class="settings-tree-container"></div></div></div><div role="presentation" aria-hidden="true" class="invisible scrollbar horizontal"><div class="slider"></div></div><div role="presentation" aria-hidden="true" class="invisible scrollbar vertical" style="position: absolute; width: 0px; height: 0px; right: 0px; top: 0px;"><div class="slider" style="position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; height: 0px;"></div></div><div class="shadow"></div><div class="shadow"></div><div class="shadow"></div></div>`;
+
+export class SettingsEditor {
+  ModalEditor modal;
+  HTMLElement root;           // .settings-editor
+  HTMLElement header;
+  HTMLElement searchBox;      // .suggest-input-container
+  HTMLElement placeholder;
+  HTMLElement widgets;
+  HTMLElement countBadge;
+  HTMLElement clearItem;
+  HTMLElement clearAction;
+  HTMLElement filterAction;
+  HTMLElement userTab;
+  HTMLElement workspaceItem;
+  HTMLElement workspaceTab;
+  HTMLElement folderItem;
+  HTMLElement body;
+  HTMLElement split;
+  HTMLElement sash;
+  HTMLElement tocView;
+  HTMLElement tocContainer;
+  HTMLElement treeView;
+  HTMLElement treeContainer;
+  ListShell toc;
+  ListShell tree;
+  HTMLElement editorShell;
+  HTMLElement guard;
+  HTMLInputElement input;
+  bool searchFocused = false;
+
+  Target target = Target.User;
+  int width = 0;
+  int height = 0;
+  int bodyWidth = 0;
+  int tocWidth = 0;
+  int treeWidth = 0;
+
+  // TOC
+  int[] counts = [];
+  bool[] expanded = [];
+  int[] tocNodes = [];
+  int tocSelection = 0;       // node; -1 = none (search results unfiltered)
+  int tocFocus = 0;           // row index
+  int browseSelection = 0;    // the selection to return to when the search clears
+
+  // search
+  string queryText = "";
+  Query query = new Query();
+  bool searching = false;
+  int[] results = [];
+  int searchTimer = 0;
+
+  // tree rows (parallel arrays)
+  int[] rowSet = [];          // setting, -1 for a group row
+  int[] rowNode = [];         // node, -1 for a search result
+  int[] rowLevel = [];
+  int[] rowPos = [];
+  int[] rowSize = [];
+  int[] rowTop = [];
+  int[] rowHeight = [];
+  bool[] rowMeasured = [];
+  int[] rowView = [];         // index into views, -1 when not rendered
+  RowView[] views = [];
+  int firstGroupRow = -1;
+  int rangeStart = 0;
+  int rangeEnd = 0;
+
+  // writes
+  int pendingSetting = -1;
+  JsValue pendingValue = null as JsValue;
+  Target pendingTarget = Target.User;
+  int pendingTimer = 0;
+
+  init() {
+    SettingsEditor self = this;
+    this.modal = new ModalEditor("Settings", "codicon-settings-editor-label-icon", `<li class="action-item" role="presentation" custom-hover="true"><a class="action-label codicon codicon-preferences-open-settings" role="button" aria-label="Open Settings (JSON)" tabindex="0"></a></li>`);
+    this.root = div(this.modal.editorInstance, "settings-editor");
+    this.root.tabIndex = -1;
+    this.header = div(this.root, "settings-header");
+    this.header.innerHTML = HEADER_HTML;
+    this.searchBox = need(this.header, ".suggest-input-container");
+    this.placeholder = need(this.header, ".suggest-input-placeholder");
+    this.widgets = need(this.header, ".search-container-widgets");
+    this.countBadge = need(this.header, ".settings-count-widget");
+    this.clearAction = need(this.header, ".codicon-preferences-clear-input");
+    this.clearItem = this.clearAction.parentElement ?? this.clearAction;
+    this.filterAction = need(this.header, ".codicon-preferences-filter");
+    this.userTab = need(this.header, "a[aria-label=\"User\"]");
+    this.workspaceTab = need(this.header, "a[aria-label=\"Workspace\"]");
+    this.workspaceItem = this.workspaceTab.parentElement ?? this.workspaceTab;
+    HTMLElement folder = need(this.header, ".folder-settings");
+    this.folderItem = folder.parentElement ?? folder;
+
+    this.body = div(this.root, "settings-body");
+    HTMLElement noResults = div(this.body, "no-results-message");
+    noResults.setAttribute("style", "color: var(--vscode-editor-foreground);");
+    noResults.innerHTML = `No Settings Found<span class="clear-search-filters" style="display: none;"> - <a class="pointer prominent" tabindex="0">Clear Filters</a></span>`;
+    this.split = div(this.body, "monaco-split-view2 horizontal separator-border");
+    this.split.innerHTML = SPLIT_HTML;
+    this.sash = need(this.split, ".monaco-sash");
+    this.tocContainer = need(this.split, ".settings-toc-container");
+    this.tocView = this.tocContainer.parentElement ?? this.tocContainer;
+    this.treeContainer = need(this.split, ".settings-tree-container");
+    this.treeView = this.treeContainer.parentElement ?? this.treeContainer;
+    HTMLElement outerH = need(this.split, ".scrollbar.horizontal");
+    HTMLElement outerHSlider = need(outerH, ".slider");
+    outerH.setAttribute("style", "position: absolute; width: 0px; height: 8px; left: 0px; bottom: 0px;");
+    outerHSlider.setAttribute("style", "position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; width: 0px;");
+    this.toc = new ListShell(need(this.split, ".settings-toc-wrapper"), "monaco-list list_id_14 mouse-support element-focused selection-single", "Settings Table of Contents", TOC_STICKY_STYLE, TOC_LIST_STYLE, true);
+    this.tree = new ListShell(this.treeContainer, "monaco-list list_id_15 mouse-support settings-editor-tree selection-none", "Settings", TREE_STICKY_STYLE, TREE_LIST_STYLE, false);
+    this.toc.onScroll = () => { self.renderToc(); };
+    this.tree.onScroll = () => { self.renderTree(); };
+
+    for (int n = 0; n < NODE_COUNT; n++) {
+      this.expanded.push(false);
+    }
+    string? stored = localStorage.getItem("settingsEditor2.splitViewWidth");
+    if (stored != null) {
+      this.tocWidth = parseInt(stored, 10);
+    }
+
+    this.modal.onLayout = (int w, int h) => { self.layout(w, h); };
+    this.modal.onClose = () => { self.flushWrite(); };
+    this.modal.header.addEventListener("click", (Event e) => {
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      if (t.classList.contains("codicon-preferences-open-settings")) {
+        self.openJson();
+      }
+    });
+    this.modal.block.addEventListener("keydown", (Event e) => { self.onKeyDown(asKey(e)); }, true);
+    this.wireHeader();
+    this.wireToc();
+    this.wireTree();
+    this.wireSash();
+    onDidChangeConfiguration.event((string key) => {
+      if (self.modal.open) {
+        self.refresh();
+      }
+    });
+    this.createSearch();
+  }
+
+  // ---- open / close --------------------------------------------------------------------------
+
+  void open(string query) {
+    this.updateTabs();
+    bool wasOpen = this.modal.open;
+    this.modal.show();
+    if (!wasOpen && query.length == 0 && !this.searching) {
+      this.rebuild();
+    }
+    if (query.length > 0 || wasOpen) {
+      this.setQuery(query);
+    }
+    this.focusSearch();
+  }
+
+  void setQuery(string q) {
+    this.input.value = q;
+    this.placeholder.style.visibility = if (q.length > 0) { "hidden" } else { "" };
+    this.runSearch(q);
+  }
+
+  void focusSearch() {
+    this.input.focus();
+    int n = this.input.value.length;
+    this.input.setSelectionRange(n, n);
+  }
+
+  // SuggestEnabledInput: a single-line editor in the search box. The workbench's code editor
+  // takes over its container, so the box keeps upstream's editor shell around a native input.
+  void createSearch() {
+    SettingsEditor self = this;
+    this.editorShell = div(this.searchBox, "monaco-editor no-user-select mac  showUnused showDeprecated vs-dark");
+    this.editorShell.setAttribute("role", "code");
+    this.editorShell.setAttribute("data-uri", "settingseditor:searchinput0");
+    HTMLElement guard = div(this.editorShell, "overflow-guard");
+    guard.setAttribute("data-mprt", "3");
+    this.guard = guard;
+    this.input = document.createElement("input") as JsValue as HTMLInputElement;
+    HTMLElement ie = this.input as JsValue as HTMLElement;
+    ie.className = "native-edit-context";
+    ie.setAttribute("autocorrect", "off");
+    ie.setAttribute("autocapitalize", "off");
+    ie.setAttribute("autocomplete", "off");
+    ie.setAttribute("spellcheck", "false");
+    ie.setAttribute("role", "textbox");
+    ie.setAttribute("aria-label", "Search settings");
+    ie.setAttribute("style", "position: absolute; left: 0px; top: 0px; width: 100%; height: 20px; margin: 0px; padding: 0px; border: none; outline: none; background: transparent; color: inherit; font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; line-height: 20px;");
+    guard.appendChild(ie);
+    ie.addEventListener("input", (Event e) => {
+      string v = self.input.value;
+      self.placeholder.style.visibility = if (v.length > 0) { "hidden" } else { "" };
+      self.updateClear(v);
+      clearTimeout(self.searchTimer);
+      self.searchTimer = setTimeout(() => { self.runSearch(self.input.value); }, 200);
+    });
+    ie.addEventListener("focus", (Event e) => {
+      self.searchFocused = true;
+      self.searchBox.classList.add("synthetic-focus");
+      self.editorShell.classList.add("focused");
+    });
+    ie.addEventListener("blur", (Event e) => {
+      self.searchFocused = false;
+      self.searchBox.classList.remove("synthetic-focus");
+      self.editorShell.classList.remove("focused");
+    });
+  }
+
+  void onKeyDown(KeyboardEvent e) {
+    if (!this.modal.open) {
+      return;
+    }
+    if (e.key == "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.searchFocused && this.input.value.length > 0) {
+        this.clearSearch();
+        return;
+      }
+      this.modal.close();
+      return;
+    }
+    if (e.key == "f" && e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.focusSearch();
+      return;
+    }
+    if (e.key == "Enter" && this.searchFocused) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
+  void clearSearch() {
+    this.input.value = "";
+    this.placeholder.style.visibility = "";
+    this.input.focus();
+    clearTimeout(this.searchTimer);
+    this.runSearch("");
+  }
+
+  void updateClear(string v) {
+    bool on = v.length > 0;
+    this.clearItem.classList.toggle("disabled", !on);
+    this.clearAction.classList.toggle("disabled", !on);
+    this.clearAction.setAttribute("aria-disabled", if (on) { "false" } else { "true" });
+  }
+
+  // ---- header --------------------------------------------------------------------------------
+
+  void wireHeader() {
+    SettingsEditor self = this;
+    this.clearAction.addEventListener("click", (Event e) => {
+      if (!self.clearAction.classList.contains("disabled")) {
+        self.clearSearch();
+      }
+    });
+    this.filterAction.addEventListener("click", (Event e) => { self.showFilterMenu(); });
+    this.userTab.addEventListener("click", (Event e) => { self.setTarget(Target.User); });
+    this.workspaceTab.addEventListener("click", (Event e) => {
+      if (workspace.folder.length > 0) {
+        self.setTarget(Target.Workspace);
+      }
+    });
+  }
+
+  void updateTabs() {
+    bool hasFolder = workspace.folder.length > 0;
+    if (!hasFolder && this.target == Target.Workspace) {
+      this.target = Target.User;
+    }
+    this.workspaceItem.classList.toggle("disabled", !hasFolder);
+    this.workspaceTab.classList.toggle("disabled", !hasFolder);
+    if (hasFolder) {
+      this.workspaceTab.removeAttribute("aria-disabled");
+    } else {
+      this.workspaceTab.setAttribute("aria-disabled", "true");
+    }
+    this.folderItem.style.display = if (hasFolder) { "" } else { "none" };
+    need(this.folderItem, ".action-title").textContent = workspace.name;
+    bool user = this.target == Target.User;
+    this.userTab.classList.toggle("checked", user);
+    this.userTab.setAttribute("aria-selected", if (user) { "true" } else { "false" });
+    this.userTab.setAttribute("tabindex", if (user) { "0" } else { "-1" });
+    this.workspaceTab.classList.toggle("checked", !user);
+    this.workspaceTab.setAttribute("aria-selected", if (user) { "false" } else { "true" });
+    this.workspaceTab.setAttribute("tabindex", if (user) { "-1" } else { "0" });
+  }
+
+  void setTarget(Target t) {
+    if (t == this.target) {
+      return;
+    }
+    this.flushWrite();
+    this.target = t;
+    this.updateTabs();
+    if (this.searching) {
+      this.runSearch(this.queryText);
+    } else {
+      this.rebuild();
+    }
+  }
+
+  void showFilterMenu() {
+    SettingsEditor self = this;
+    MenuEntry[] items = [
+      menuItem("Modified", () => { self.appendFilter("@modified"); }),
+      menuItem("Extension ID...", () => { self.appendFilter("@ext:"); }),
+      menuItem("Feature...", () => { self.appendFilter("@feature:"); }),
+      menuItem("Setting ID...", () => { self.appendFilter("@id:"); }),
+      menuItem("Language...", () => { self.appendFilter("@lang:"); }),
+      menuItem("Tag...", () => { self.appendFilter("@tag:"); }),
+      menuItem("Online services", () => { self.appendFilter("@tag:usesOnlineServices"); })
+    ];
+    DOMRectLike r = rectOf(this.filterAction);
+    this.filterAction.setAttribute("aria-expanded", "true");
+    showContextMenuThen(items, r.left, r.bottom, () => { self.filterAction.setAttribute("aria-expanded", "false"); });
+  }
+
+  void appendFilter(string f) {
+    string cur = this.input.value;
+    string next = if (cur.length > 0 && !cur.endsWith(" ")) { `${cur} ${f}` } else { `${cur}${f}` };
+    if (!f.endsWith(":")) {
+      next = next + " ";
+    }
+    this.setQuery(next);
+    this.focusSearch();
+  }
+
+  // ---- layout (SettingsEditor2.layout) -------------------------------------------------------
+
+  void layout(int w, int h) {
+    this.width = w;
+    this.height = h;
+    this.root.classList.toggle("narrow-width", w < 700);
+    int listHeight = h - HEADER_TO_LIST;
+    listHeight = if (listHeight < 0) { 0 } else { listHeight };
+    bool hidden = this.searching && this.results.length == 0;
+    this.split.setAttribute("style", `--separator-border: #2a2b2c; height: ${listHeight}px; visibility: ${if (hidden) { "hidden" } else { "visible" }};`);
+    int bw = this.body.clientWidth;
+    if (this.bodyWidth == 0 || this.tocWidth == 0) {
+      this.tocWidth = if (this.tocWidth > 0) { this.tocWidth } else { 200 };
+    } else if (bw != this.bodyWidth) {
+      this.tocWidth = (this.tocWidth * bw * 2 + this.bodyWidth) / (this.bodyWidth * 2);
+    }
+    this.bodyWidth = bw;
+    this.applySplit(listHeight);
+
+    int headerW = this.header.clientWidth;
+    int inner = (if (headerW < w) { headerW } else { w }) - 48;
+    int monacoW = inner - 10 - this.countBadge.clientWidth - this.widgets.clientWidth - 12;
+    monacoW = if (monacoW < 0) { 0 } else { monacoW };
+    this.placeholder.style.width = `${monacoW - 2}px`;
+    this.editorShell.setAttribute("style", `width: ${monacoW}px; height: 20px;`);
+    this.guard.setAttribute("style", `width: ${monacoW}px; height: 20px;`);
+  }
+
+  void applySplit(int listHeight) {
+    int bw = this.bodyWidth;
+    int minEditor = 500;
+    int t = this.tocWidth;
+    t = if (t > bw - minEditor) { bw - minEditor } else { t };
+    t = if (t < 100) { 100 } else { t };
+    this.tocWidth = t;
+    int ew = bw - t;
+    ew = if (ew < 0) { 0 } else { ew };
+    this.sash.setAttribute("style", `left: ${t - 2}px;`);
+    this.tocView.setAttribute("style", `left: 0px; width: ${t}px;`);
+    this.tocContainer.setAttribute("style", `width: ${t}px;`);
+    this.treeView.setAttribute("style", `left: ${t}px; width: ${ew}px;`);
+    this.treeContainer.setAttribute("style", `width: ${ew}px;`);
+    this.toc.layout(listHeight);
+    this.renderToc();
+    if (ew != this.treeWidth) {
+      this.treeWidth = ew;
+      for (int i = 0; i < this.rowMeasured.length; i++) {
+        this.rowMeasured[i] = false;
+      }
+    }
+    this.tree.layout(listHeight);
+    this.renderTree();
+  }
+
+  void wireSash() {
+    SettingsEditor self = this;
+    this.sash.addEventListener("pointerdown", (Event e) => {
+      PointerEvent p = asPointer(e);
+      if (p.button != 0) {
+        return;
+      }
+      e.preventDefault();
+      HTMLElement s = self.sash;
+      s.setPointerCapture(p.pointerId);
+      s.classList.add("active");
+      float sx = p.clientX;
+      int start = self.tocWidth;
+      func(Event)->void move = (Event ev) => {
+        self.tocWidth = start + ((asMouse(ev).clientX - sx) as JsValue as int);
+        self.applySplit(self.tree.view);
+      };
+      func(Event)->void up = (Event ev) => {};
+      up = (Event ev) => {
+        s.classList.remove("active");
+        s.removeEventListener("pointermove", move);
+        s.removeEventListener("pointerup", up);
+        s.removeEventListener("pointercancel", up);
+        localStorage.setItem("settingsEditor2.splitViewWidth", `${self.tocWidth}`);
+      };
+      s.addEventListener("pointermove", move);
+      s.addEventListener("pointerup", up);
+      s.addEventListener("pointercancel", up);
+    });
+    this.sash.addEventListener("dblclick", (Event e) => {
+      self.tocWidth = 200;
+      localStorage.setItem("settingsEditor2.splitViewWidth", "200");
+      self.applySplit(self.tree.view);
+    });
+  }
+
+  // ---- search --------------------------------------------------------------------------------
+
+  void runSearch(string raw) {
+    this.flushWrite();
+    this.queryText = raw;
+    this.updateClear(raw);
+    if (raw.trim().length == 0) {
+      bool was = this.searching;
+      this.searching = false;
+      this.results = [];
+      this.root.classList.remove("no-results");
+      this.countBadge.style.display = "none";
+      if (was) {
+        this.tocSelection = this.browseSelection;
+      }
+      this.rebuild();
+      return;
+    }
+    if (!this.searching) {
+      this.browseSelection = this.tocSelection;
+    }
+    this.searching = true;
+    this.tocSelection = -1;
+    this.tocFocus = 0;
+    this.query = parseQuery(raw);
+    this.results = searchSettings(this.query, this.target);
+    int n = this.results.length;
+    this.countBadge.style.display = "";
+    this.countBadge.textContent = if (n == 0) { "No Settings Found" } else { if (n == 1) { "1 Setting Found" } else { `${n} Settings Found` } };
+    this.root.classList.toggle("no-results", n == 0);
+    this.rebuild();
+  }
+
+  // ---- model to rows -------------------------------------------------------------------------
+
+  void rebuild() {
+    bool[]? only = null;
+    if (this.searching) {
+      bool[] mask = [];
+      for (int s = 0; s < SETTING_COUNT; s++) {
+        mask.push(false);
+      }
+      for (int s of this.results) {
+        mask[s] = true;
+      }
+      only = mask;
+    }
+    this.counts = groupCounts(this.target, only);
+    if (!this.searching && (this.tocSelection < 0 || this.counts[this.tocSelection] == 0)) {
+      this.tocSelection = this.firstVisibleGroup();
+    }
+    this.buildToc();
+    this.buildRows();
+    if (this.width > 0) {
+      this.layout(this.width, this.height);
+    }
+    this.tree.reveal();
+  }
+
+  int firstVisibleGroup() {
+    for (int n = 0; n < NODE_COUNT; n++) {
+      if (T_SET[n] < 0 && T_PARENT[n] < 0 && this.counts[n] > 0) {
+        return n;
+      }
+    }
+    return 0;
+  }
+
+  void buildToc() {
+    this.tocNodes = [];
+    for (int n = 0; n < NODE_COUNT; n++) {
+      if (T_SET[n] >= 0 || this.counts[n] == 0) {
+        continue;
+      }
+      bool open = true;
+      int p = T_PARENT[n];
+      while (p >= 0) {
+        if (!this.expanded[p]) {
+          open = false;
+        }
+        p = T_PARENT[p];
+      }
+      if (open) {
+        this.tocNodes.push(n);
+      }
+    }
+    for (int i = 0; i < this.tocNodes.length; i++) {
+      if (this.tocNodes[i] == this.tocSelection) {
+        this.tocFocus = i;
+      }
+    }
+    this.toc.setTotal(this.tocNodes.length * TOC_ROW);
+  }
+
+  void releaseAll() {
+    for (RowView v of this.views) {
+      if (v.row >= 0) {
+        v.root.remove();
+        v.row = -1;
+      }
+    }
+    this.rangeStart = 0;
+    this.rangeEnd = 0;
+  }
+
+  void pushRow(int s, int node, int level, int pos, int size) {
+    this.rowSet.push(s);
+    this.rowNode.push(node);
+    this.rowLevel.push(level);
+    this.rowPos.push(pos);
+    this.rowSize.push(size);
+    this.rowTop.push(0);
+    Template t = if (s < 0) { Template.Group } else { templateOf(s) };
+    this.rowHeight.push(estimateHeight(t));
+    this.rowMeasured.push(false);
+    this.rowView.push(-1);
+    if (s < 0 && this.firstGroupRow < 0) {
+      this.firstGroupRow = this.rowSet.length - 1;
+    }
+  }
+
+  void buildRows() {
+    this.releaseAll();
+    this.rowSet = [];
+    this.rowNode = [];
+    this.rowLevel = [];
+    this.rowPos = [];
+    this.rowSize = [];
+    this.rowTop = [];
+    this.rowHeight = [];
+    this.rowMeasured = [];
+    this.rowView = [];
+    this.firstGroupRow = -1;
+    if (this.searching) {
+      int g = this.tocSelection;
+      int[] shown = [];
+      for (int s of this.results) {
+        if (g < 0 || this.groupHolds(g, s)) {
+          shown.push(s);
+        }
+      }
+      for (int i = 0; i < shown.length; i++) {
+        this.pushRow(shown[i], -1, 1, i + 1, shown.length);
+      }
+    } else {
+      int g = this.tocSelection;
+      int[] chain = [];
+      int p = T_PARENT[g];
+      while (p >= 0) {
+        chain.push(p);
+        p = T_PARENT[p];
+      }
+      for (int ci = chain.length - 1; ci >= 0; ci--) {
+        int a = chain[ci];
+        this.pushRow(-1, a, T_DEPTH[a], T_POS[a], if (T_PARENT[a] < 0) { 1 } else { T_SIZE[a] });
+      }
+      this.pushRow(-1, g, T_DEPTH[g], if (T_PARENT[g] < 0) { 1 } else { T_POS[g] }, if (T_PARENT[g] < 0) { 1 } else { T_SIZE[g] });
+      int n = g + 1;
+      while (n < T_END[g]) {
+        int s = T_SET[n];
+        if (s < 0) {
+          if (this.counts[n] == 0) {
+            n = T_END[n];
+            continue;
+          }
+          this.pushRow(-1, n, T_DEPTH[n], T_POS[n], T_SIZE[n]);
+        } else if (this.counts[T_PARENT[n]] > 0 && this.inScope(s)) {
+          this.pushRow(s, n, T_DEPTH[n], T_POS[n], T_SIZE[n]);
+        }
+        n = n + 1;
+      }
+    }
+    this.layoutRows(0);
+    this.tree.scrollTop = 0;
+  }
+
+  bool inScope(int s) {
+    if (this.target == Target.User) {
+      return true;
+    }
+    int sc = S_SCOPE[s];
+    return sc == 4 || sc == 5 || sc == 6 || sc == 7;
+  }
+
+  bool groupHolds(int g, int s) {
+    for (int n = g + 1; n < T_END[g]; n++) {
+      if (T_SET[n] == s) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void layoutRows(int from) {
+    int top = if (from > 0) { this.rowTop[from - 1] + this.rowHeight[from - 1] } else { 0 };
+    for (int i = from; i < this.rowTop.length; i++) {
+      this.rowTop[i] = top;
+      top = top + this.rowHeight[i];
+    }
+    this.tree.setTotal(top);
+  }
+
+  // ---- TOC rendering (tocTree.ts) ------------------------------------------------------------
+
+  void renderToc() {
+    int y = this.toc.scrollTop;
+    int a = y / TOC_ROW;
+    int b = (y + this.toc.view + TOC_ROW - 1) / TOC_ROW;
+    b = if (b > this.tocNodes.length) { this.tocNodes.length } else { b };
+    string html = "";
+    for (int i = a; i < b; i++) {
+      int n = this.tocNodes[i];
+      int depth = T_DEPTH[n];
+      int pos = 1;
+      int size = 0;
+      for (int j = 0; j < this.tocNodes.length; j++) {
+        int m = this.tocNodes[j];
+        if (T_PARENT[m] == T_PARENT[n]) {
+          size = size + 1;
+          if (j < i) {
+            pos = pos + 1;
+          }
+        }
+      }
+      bool sel = n == this.tocSelection;
+      bool foc = i == this.tocFocus;
+      string cls = "monaco-list-row" + (if (foc) { " focused" } else { "" }) + (if (sel) { " selected" } else { "" });
+      string twistie = "";
+      string expandedAttr = "";
+      if (hasSubgroups(n)) {
+        bool open = this.expanded[n];
+        twistie = " codicon codicon-tree-item-expanded collapsible" + (if (open) { "" } else { " collapsed" });
+        expandedAttr = ` aria-expanded="${if (open) { "true" } else { "false" }}"`;
+      }
+      string label = escapeHtml(T_LABEL[n]);
+      html = html + `<div class="${cls}" role="treeitem" data-index="${i}" data-last-element="${if (i == this.tocNodes.length - 1) { "true" } else { "false" }}" data-parity="${if (i % 2 == 0) { "even" } else { "odd" }}" aria-setsize="${size}" aria-posinset="${pos}" id="list_id_14_${i}" aria-selected="${if (sel) { "true" } else { "false" }}" aria-label="${label}, group" aria-level="${depth + 1}"${expandedAttr} draggable="false" style="top: ${i * TOC_ROW}px; height: 22px; line-height: 22px;"><div class="monaco-tl-row"><div class="monaco-tl-indent" style="width: ${(depth - 1) * 8}px;"></div><div class="monaco-tl-twistie${twistie}" style="padding-left: ${depth * 8}px;"></div><div class="monaco-tl-contents"><div class="settings-toc-entry">${label}</div><div class="settings-toc-count"> (${this.counts[n]})</div></div></div></div>`;
+    }
+    this.toc.rows.innerHTML = html;
+    if (this.tocNodes.length > 0) {
+      this.toc.list.setAttribute("aria-activedescendant", `list_id_14_${this.tocFocus}`);
+    }
+  }
+
+  void wireToc() {
+    SettingsEditor self = this;
+    this.toc.rows.addEventListener("click", (Event e) => {
+      int i = rowIndexOf(e);
+      if (i < 0 || i >= self.tocNodes.length) {
+        return;
+      }
+      int n = self.tocNodes[i];
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      if (t.classList.contains("monaco-tl-twistie") && hasSubgroups(n)) {
+        self.expanded[n] = !self.expanded[n];
+        self.buildToc();
+        self.renderToc();
+        return;
+      }
+      self.tocFocus = i;
+      if (self.searching && self.tocSelection == n) {
+        self.tocSelection = -1;
+      } else {
+        self.tocSelection = n;
+      }
+      self.buildRows();
+      self.renderToc();
+      self.renderTree();
+      self.tree.reveal();
+    });
+  }
+
+  // ---- tree rendering (listView.ts with dynamic heights) -------------------------------------
+
+  int acquire(Template t) {
+    for (int i = 0; i < this.views.length; i++) {
+      RowView v = this.views[i];
+      if (v.row < 0 && v.tpl == t) {
+        return i;
+      }
+    }
+    this.views.push(new RowView(t));
+    return this.views.length - 1;
+  }
+
+  void renderTree() {
+    int count = this.rowSet.length;
+    for (int pass = 0; pass < 3; pass++) {
+      int y = this.tree.scrollTop;
+      int bottom = y + this.tree.view;
+      int a = 0;
+      while (a < count && this.rowTop[a] + this.rowHeight[a] <= y) {
+        a = a + 1;
+      }
+      int b = a;
+      while (b < count && this.rowTop[b] < bottom) {
+        b = b + 1;
+      }
+      // release what left the range
+      for (int i = this.rangeStart; i < this.rangeEnd && i < count; i++) {
+        if ((i < a || i >= b) && this.rowView[i] >= 0) {
+          RowView v = this.views[this.rowView[i]];
+          v.root.remove();
+          v.row = -1;
+          this.rowView[i] = -1;
+        }
+      }
+      // bind what entered it, inserted in index order
+      int[] fresh = [];
+      HTMLElement? next = null;
+      for (int i = b - 1; i >= a; i--) {
+        if (this.rowView[i] < 0) {
+          int s = this.rowSet[i];
+          Template t = if (s < 0) { Template.Group } else { templateOf(s) };
+          int vi = this.acquire(t);
+          RowView v = this.views[vi];
+          v.row = i;
+          this.rowView[i] = vi;
+          this.bind(v, i);
+          this.tree.rows.insertBefore(v.root, next);
+          fresh.push(i);
+        }
+        next = this.views[this.rowView[i]].root;
+      }
+      this.rangeStart = a;
+      this.rangeEnd = b;
+      // measure rows that have not been measured at this width
+      for (int i = a; i < b; i++) {
+        if (!this.rowMeasured[i]) {
+          this.views[this.rowView[i]].root.setAttribute("style", `top: ${this.rowTop[i]}px;`);
+        }
+      }
+      int changed = -1;
+      for (int i = a; i < b; i++) {
+        if (!this.rowMeasured[i]) {
+          int h = this.views[this.rowView[i]].root.offsetHeight;
+          this.rowMeasured[i] = true;
+          if (h > 0 && h != this.rowHeight[i]) {
+            this.rowHeight[i] = h;
+            if (changed < 0) {
+              changed = i;
+            }
+          }
+        }
+      }
+      if (changed >= 0) {
+        this.layoutRows(changed);
+      }
+      for (int i = a; i < b; i++) {
+        this.placeRow(i);
+      }
+      if (changed < 0) {
+        return;
+      }
+    }
+  }
+
+  void placeRow(int i) {
+    RowView v = this.views[this.rowView[i]];
+    int h = this.rowHeight[i];
+    if (v.tpl == Template.Group) {
+      v.root.setAttribute("style", `top: ${this.rowTop[i]}px; height: ${h}px; line-height: ${h}px;`);
+    } else {
+      v.root.setAttribute("style", `top: ${this.rowTop[i]}px; line-height: ${h}px; height: ${h}px;`);
+    }
+  }
+
+  string categoryOf(int i) {
+    int s = this.rowSet[i];
+    if (this.rowNode[i] < 0) {
+      return searchCategory(s);
+    }
+    return T_CAT[this.rowNode[i]];
+  }
+
+  void bind(RowView v, int i) {
+    HTMLElement r = v.root;
+    int s = this.rowSet[i];
+    int level = this.rowLevel[i];
+    r.setAttribute("data-index", `${i}`);
+    r.setAttribute("data-last-element", if (i == this.rowSet.length - 1) { "true" } else { "false" });
+    r.setAttribute("data-parity", if (i % 2 == 0) { "even" } else { "odd" });
+    r.setAttribute("aria-setsize", `${this.rowSize[i]}`);
+    r.setAttribute("aria-posinset", `${this.rowPos[i]}`);
+    r.setAttribute("id", `list_id_15_${i}`);
+    r.setAttribute("aria-selected", "false");
+    v.indent.style.width = `${(level - 1) * 8}px`;
+    v.twistie.style.paddingLeft = `${level * 8}px`;
+    if (s < 0) {
+      int n = this.rowNode[i];
+      r.setAttribute("aria-label", T_LABEL[n]);
+      r.setAttribute("aria-level", `${level}`);
+      r.setAttribute("aria-expanded", "true");
+      r.setAttribute("draggable", "false");
+      v.twistie.className = "monaco-tl-twistie codicon codicon-tree-item-expanded collapsible";
+      v.label.className = `settings-group-title-label settings-row-inner-container settings-group-level-${level}${if (i == this.firstGroupRow) { " settings-group-first" } else { "" }}`;
+      v.label.textContent = T_LABEL[n];
+      return;
+    }
+    string cat = this.categoryOf(i);
+    string label = S_LABEL[s];
+    string head = if (cat.length > 0) { `${cat} ${label}` } else { label };
+    r.setAttribute("aria-label", `${head}. ${S_ARIA[s]}`);
+    r.setAttribute("aria-level", `${level}`);
+    r.setAttribute("draggable", "false");
+    string key = S_KEY[s];
+    string id = if (this.rowNode[i] < 0) { "searchResultModel_" + key.split(".").join("_") } else { T_ID[this.rowNode[i]] };
+    v.inner.setAttribute("data-key", key);
+    v.inner.setAttribute("data-id", id);
+    v.category.textContent = if (cat.length > 0) { `${cat}: ` } else { "" };
+    v.label.textContent = label;
+    if (S_DESC_HTML[s].length > 0) {
+      v.description.innerHTML = S_DESC_HTML[s];
+    } else {
+      v.description.textContent = S_DESC[s];
+    }
+    string depr = S_DEPRECATION[s];
+    v.inner.classList.toggle("is-deprecated", depr.length > 0);
+    v.deprecation.innerHTML = `<div class="codicon codicon-error" role="img" aria-label="Warning"></div>${escapeHtml(depr)}`;
+    v.control.setAttribute("aria-label", key);
+    this.bindValue(v, s);
+  }
+
+  void bindValue(RowView v, int s) {
+    v.inner.classList.toggle("is-configured", isConfigured(s, this.target));
+    JsValue value = displayValue(s, this.target);
+    match (v.tpl) {
+      Template.Bool => this.bindBool(v, value.truthy()),
+      Template.Number => this.bindInput(v, s, value),
+      Template.Text => this.bindInput(v, s, value),
+      Template.Enum => this.bindEnum(v, s, value),
+      _ => this.noop()
+    };
+  }
+
+  void noop() {
+  }
+
+  void bindBool(RowView v, bool on) {
+    v.control.classList.toggle("checked", on);
+    v.control.setAttribute("aria-checked", if (on) { "true" } else { "false" });
+  }
+
+  void bindInput(RowView v, int s, JsValue value) {
+    HTMLInputElement input = v.control as JsValue as HTMLInputElement;
+    if (document.activeElement == input as JsValue as HTMLElement) {
+      return;
+    }
+    input.value = if (value == null) { "" } else { toStr(value) };
+    v.validation.textContent = "";
+    v.inner.classList.remove("invalid-input");
+  }
+
+  void bindEnum(RowView v, int s, JsValue value) {
+    HTMLSelectElement sel = v.control as JsValue as HTMLSelectElement;
+    int e0 = S_ENUM0[s];
+    int en = S_ENUMN[s];
+    string html = "";
+    string current = jsonStringify(value);
+    int selected = 0;
+    for (int k = 0; k < en; k++) {
+      string t = escapeHtml(E_TEXT[e0 + k]);
+      html = html + `<option value="${t}">${t}</option>`;
+      if (E_JSON[e0 + k] == current) {
+        selected = k;
+      }
+    }
+    sel.innerHTML = html;
+    sel.selectedIndex = selected;
+  }
+
+  void refresh() {
+    if (this.searching && this.query.modified) {
+      this.runSearch(this.queryText);
+      return;
+    }
+    this.counts = groupCounts(this.target, if (this.searching) { this.maskOfResults() } else { null });
+    this.renderToc();
+    for (int i = this.rangeStart; i < this.rangeEnd && i < this.rowSet.length; i++) {
+      int vi = this.rowView[i];
+      if (vi >= 0 && this.rowSet[i] >= 0) {
+        this.bindValue(this.views[vi], this.rowSet[i]);
+      }
+    }
+  }
+
+  bool[]? maskOfResults() {
+    bool[] mask = [];
+    for (int s = 0; s < SETTING_COUNT; s++) {
+      mask.push(false);
+    }
+    for (int s of this.results) {
+      mask[s] = true;
+    }
+    return mask;
+  }
+
+  // ---- tree events ---------------------------------------------------------------------------
+
+  void wireTree() {
+    SettingsEditor self = this;
+    HTMLElement rows = this.tree.rows;
+    rows.addEventListener("click", (Event e) => {
+      int i = rowIndexOf(e);
+      if (i < 0 || i >= self.rowSet.length || self.rowSet[i] < 0) {
+        return;
+      }
+      int s = self.rowSet[i];
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      HTMLElement? link = t.closest("a[data-href]");
+      if (link != null) {
+        e.preventDefault();
+        self.followLink((link as JsValue as HTMLElement).getAttribute("data-href") ?? "");
+        return;
+      }
+      if (t.classList.contains("setting-value-checkbox")) {
+        self.toggleBool(i, s);
+      } else if (t.classList.contains("codicon-settings-more-action")) {
+        self.showGearMenu(s, t);
+      } else if (t.classList.contains("edit-in-settings-button")) {
+        self.editInJson(s);
+      }
+    });
+    rows.addEventListener("mousedown", (Event e) => {
+      int i = rowIndexOf(e);
+      if (i < 0 || i >= self.rowSet.length || self.rowSet[i] < 0) {
+        return;
+      }
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      if (t.closest(".setting-item-bool .setting-item-description") != null && t.closest("a") == null) {
+        e.preventDefault();
+        self.toggleBool(i, self.rowSet[i]);
+      }
+    });
+    rows.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      if ((k.key == "Enter" || k.key == " ") && t.classList.contains("setting-value-checkbox")) {
+        int i = rowIndexOf(e);
+        if (i >= 0 && self.rowSet[i] >= 0) {
+          e.preventDefault();
+          self.toggleBool(i, self.rowSet[i]);
+        }
+      }
+    });
+    rows.addEventListener("input", (Event e) => {
+      int i = rowIndexOf(e);
+      if (i < 0 || self.rowSet[i] < 0) {
+        return;
+      }
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      if (t.tagName == "INPUT") {
+        self.onInput(i, self.rowSet[i], t as JsValue as HTMLInputElement);
+      }
+    });
+    rows.addEventListener("change", (Event e) => {
+      int i = rowIndexOf(e);
+      if (i < 0 || self.rowSet[i] < 0) {
+        return;
+      }
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      if (t.tagName == "SELECT") {
+        int s = self.rowSet[i];
+        int k = (t as JsValue as HTMLSelectElement).selectedIndex;
+        self.scheduleWrite(s, jsonParse(E_JSON[S_ENUM0[s] + k]), 200);
+      }
+    });
+  }
+
+  void toggleBool(int i, int s) {
+    bool next = !displayValue(s, this.target).truthy();
+    int vi = this.rowView[i];
+    if (vi >= 0) {
+      this.bindBool(this.views[vi], next);
+    }
+    this.scheduleWrite(s, next as JsValue, 200);
+  }
+
+  void onInput(int i, int s, HTMLInputElement input) {
+    RowView v = this.views[this.rowView[i]];
+    string text = input.value;
+    if (v.tpl == Template.Text) {
+      this.scheduleWrite(s, text as JsValue, 1000);
+      return;
+    }
+    VType vt = vtypeOf(s);
+    bool nullable = vt == VType.NullableInteger || vt == VType.NullableNumber;
+    bool integer = vt == VType.Integer || vt == VType.NullableInteger;
+    string message = "";
+    JsValue value = null as JsValue;
+    if (text.trim().length == 0) {
+      if (!nullable) {
+        message = "Value must be a number.";
+      }
+    } else {
+      float f = parseFloat(text);
+      if (isNaN(f)) {
+        message = "Value must be a number.";
+      } else if (integer && (parseInt(text, 10) as JsValue as float) != f) {
+        message = "Value must be an integer.";
+      } else {
+        value = f as JsValue;
+      }
+    }
+    v.validation.textContent = message;
+    v.inner.classList.toggle("invalid-input", message.length > 0);
+    if (message.length == 0) {
+      this.scheduleWrite(s, value, 1000);
+    }
+  }
+
+  // ---- writes (settingsEditor2.ts onDidChangeSetting debounce) -------------------------------
+
+  void scheduleWrite(int s, JsValue value, int ms) {
+    SettingsEditor self = this;
+    if (this.pendingSetting >= 0 && this.pendingSetting != s) {
+      this.flushWrite();
+    }
+    this.pendingSetting = s;
+    this.pendingValue = value;
+    this.pendingTarget = this.target;
+    clearTimeout(this.pendingTimer);
+    this.pendingTimer = setTimeout(() => { self.flushWrite(); }, ms);
+  }
+
+  void flushWrite() {
+    if (this.pendingSetting < 0) {
+      return;
+    }
+    clearTimeout(this.pendingTimer);
+    int s = this.pendingSetting;
+    this.pendingSetting = -1;
+    this.write(s, this.pendingValue, this.pendingTarget);
+  }
+
+  void write(int s, JsValue value, Target t) {
+    JsValue v = value;
+    if (t == Target.User && v != null && equalsDefault(s, v)) {
+      v = null as JsValue;
+    }
+    if (t == Target.User) {
+      updateValue(S_KEY[s], v);
+    } else {
+      updateWorkspaceValue(S_KEY[s], v);
+    }
+  }
+
+  // ---- gear menu (SettingsTreeGearActions) ---------------------------------------------------
+
+  void showGearMenu(int s, HTMLElement gear) {
+    SettingsEditor self = this;
+    string key = S_KEY[s];
+    Target t = this.target;
+    MenuEntry reset = menuItem("Reset Setting", () => {
+      self.pendingSetting = -1;
+      self.write(s, null as JsValue, t);
+    });
+    reset.enabled = isConfigured(s, t);
+    MenuEntry[] items = [
+      reset,
+      menuSeparator(),
+      menuItem("Copy Setting ID", () => { navigator.clipboard.writeText(key); }),
+      menuItem("Copy Setting as JSON", () => {
+        navigator.clipboard.writeText(`${jsonStringify(key as JsValue)}: ${jsonStringify(displayValue(s, t))}`);
+      }),
+      menuItem("Copy Setting as URL", () => { navigator.clipboard.writeText(`vscode://settings/${key}`); })
+    ];
+    if (t == Target.User && S_SCOPE[s] != 1) {
+      items.push(menuSeparator());
+      MenuEntry all = menuItem("Apply Setting to all Profiles", () => {});
+      all.checkbox = true;
+      items.push(all);
+    }
+    DOMRectLike r = rectOf(gear);
+    gear.setAttribute("aria-expanded", "true");
+    showContextMenuThen(items, r.left, r.bottom, () => { gear.setAttribute("aria-expanded", "false"); });
+  }
+
+  // ---- links and JSON --------------------------------------------------------------------------
+
+  void followLink(string href) {
+    if (href.startsWith("#")) {
+      this.revealSetting(href.slice(1));
+    } else if (href.startsWith("command:")) {
+      string rest = href.slice(8);
+      int q = rest.indexOf("?");
+      string id = if (q >= 0) { rest.slice(0, q) } else { rest };
+      JsValue arg = null as JsValue;
+      if (q >= 0) {
+        string raw = decodeURIComponent(rest.slice(q + 1));
+        if (raw.startsWith("%")) {
+          raw = decodeURIComponent(raw);
+        }
+        arg = jsonParse(raw);
+        if (arg != null && jsonStringify(arg).startsWith("[")) {
+          arg = arg[0];
+        }
+      }
+      executeCommand(id, arg);
+    } else if (href.startsWith("http")) {
+      sendHost("shell.openExternal", href as JsValue);
+    }
+  }
+
+  void revealSetting(string key) {
+    for (int i = 0; i < this.rowSet.length; i++) {
+      if (this.rowSet[i] >= 0 && S_KEY[this.rowSet[i]] == key) {
+        this.tree.setScrollTop(this.rowTop[i]);
+        this.renderTree();
+        return;
+      }
+    }
+    if (settingByKey(key) >= 0) {
+      this.setQuery(`@id:${key}`);
+    }
+  }
+
+  async void editInJson(int s) {
+    string key = S_KEY[s];
+    Target t = this.target;
+    this.flushWrite();
+    string path = "";
+    if (t == Target.User) {
+      if (!isConfigured(s, t)) {
+        JsValue next = await invoke("settings.update", object { key: key, value: defaultValue(s) });
+        if (next.truthy()) {
+          replaceUserValues(next);
+        }
+      }
+      path = toStr(await invoke("settings.path", null as JsValue));
+    } else {
+      path = workspaceSettingsPath();
+      if (path.length == 0) {
+        return;
+      }
+      if (!isConfigured(s, t)) {
+        await invoke("settings.updateAt", object { path: path, key: key, value: defaultValue(s) });
+        await loadWorkspaceSettings(workspace.folder);
+      }
+    }
+    this.modal.close();
+    string text = await readFile(path);
+    OpenOptions o = pinnedOptions();
+    string needle = jsonStringify(key as JsValue);
+    string[] lines = text.split("\n");
+    for (int i = 0; i < lines.length; i++) {
+      int c = lines[i].indexOf(needle);
+      if (c >= 0) {
+        o.line = i + 1;
+        o.column = c + 1;
+        o.endLine = i + 1;
+        o.endColumn = c + 1 + needle.length;
+        break;
+      }
+    }
+    openFile(path, o);
+  }
+
+  async void openJson() {
+    this.flushWrite();
+    string path = "";
+    if (this.target == Target.User) {
+      path = toStr(await invoke("settings.path", null as JsValue));
+    } else {
+      path = workspaceSettingsPath();
+      if (path.length == 0) {
+        return;
+      }
+      string current = await readFile(path);
+      if (current.length == 0) {
+        await mkdir(workspace.folder + "/.vscode");
+        await writeFile(path, "{\n}");
+      }
+    }
+    this.modal.close();
+    openFile(path, pinnedOptions());
+  }
+}
+
+class DOMRectLike {
+  int left = 0;
+  int bottom = 0;
+}
+
+DOMRectLike rectOf(HTMLElement e) {
+  DOMRectLike r = new DOMRectLike();
+  r.left = (e.getBoundingClientRect().left as JsValue as int);
+  r.bottom = (e.getBoundingClientRect().bottom as JsValue as int);
+  return r;
+}

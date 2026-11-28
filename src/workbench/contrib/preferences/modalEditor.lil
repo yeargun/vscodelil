@@ -1,0 +1,335 @@
+// The modal editor part (vs/workbench/browser/parts/editor/modalEditorPart.ts) as the Settings
+// editor uses it: the block over the workbench, the resizable dialog with its four sashes, the
+// header (title, the editor's actions, open in main window, maximize, close), and the one editor
+// group whose editor container hosts the editor's own element. Default size, maximize, header
+// drag with the centre snap, sash resizing and the window-resize relayout follow upstream.
+
+import { HTMLElement, Event, PointerEvent, MouseEvent, div, asPointer, asMouse, window, onWindowResize } from "vscode-base/src/browser/dom";
+import { workbench } from "../../layout";
+
+int TITLE_HEIGHT = 35;      // the workbench title bar (mainContainerOffset.top)
+int HEADER_HEIGHT = 35;     // .modal-editor-header
+int MIN_WIDTH = 400;
+int MIN_HEIGHT = 300;
+int SNAP = 20;
+
+int EAST = 0;
+int WEST = 1;
+int NORTH = 2;
+int SOUTH = 3;
+
+string headerHtml(string title, string iconClass, string editorActions) {
+  return `<div class="modal-editor-sidebar-toggle" aria-hidden="true" style="display: none;"><div class="monaco-action-bar"><ul class="actions-container" role="toolbar"><li class="action-item" role="presentation" custom-hover="true"><a class="action-label codicon codicon-layout-sidebar-left" role="button" aria-label="Toggle Sidebar" tabindex="0"></a></li></ul></div></div><div class="modal-editor-title show-file-icons" id="modal-editor-title"><div class="monaco-icon-label ${iconClass} predefined-file-icon" aria-label="${title}" custom-hover="true"><div class="monaco-icon-label-container"><span class="monaco-icon-name-container"><a class="label-name">${title}</a></span></div></div></div><div class="modal-editor-navigation" aria-hidden="true" style="display: none;"><a class="monaco-button codicon codicon-chevron-left modal-editor-nav-button" tabindex="0" role="button" custom-hover="true" aria-disabled="false" aria-label="Previous"></a><span class="modal-editor-nav-label" aria-live="polite"></span><a class="monaco-button codicon codicon-chevron-right modal-editor-nav-button" tabindex="0" role="button" custom-hover="true" aria-disabled="false" aria-label="Next"></a></div><div class="modal-editor-action-container"><div class="modal-editor-editor-actions"><div class="monaco-toolbar"><div class="monaco-action-bar"><ul class="actions-container highlight-toggled" role="toolbar">${editorActions}</ul></div></div></div><div class="modal-editor-action-separator" style=""></div><div class="monaco-toolbar"><div class="monaco-action-bar"><ul class="actions-container highlight-toggled" role="toolbar"><li class="action-item menu-entry" role="presentation" custom-hover="true"><a class="action-label codicon codicon-open-in-product" role="button" aria-label="Open Modal Editor in Main Window" tabindex="0"></a></li><li class="action-item menu-entry" role="presentation" custom-hover="true"><a class="action-label codicon codicon-screen-full" role="button" aria-label="Maximize Modal Editor" aria-pressed="false" tabindex="-1"></a></li><li class="action-item menu-entry" role="presentation" custom-hover="true"><a class="action-label codicon codicon-close" role="button" aria-label="Close Modal Editor (Escape)" tabindex="-1"></a></li></ul></div></div></div>`;
+}
+
+string GROUP_HTML = `<div class="editor-group-container-toolbar"><div class="monaco-action-bar"><ul class="actions-container highlight-toggled" role="toolbar" aria-label="Empty editor group actions"></ul></div></div><div class="editor-group-watermark-wrapper"><div class="editor-group-watermark-toolbar-container has-no-actions"><div class="monaco-toolbar"><div class="monaco-action-bar"><ul class="actions-container highlight-toggled" role="toolbar"></ul></div></div></div><div class="editor-group-watermark"><div class="watermark-container"><div class="letterpress"></div><div class="shortcuts"></div></div></div></div><div class="monaco-progress-container done" role="progressbar" aria-valuemin="0" aria-label="Progress" aria-hidden="true" style="display: none; top: 0px;"><div class="progress-bit" style="background-color: var(--vscode-progressBar-background); width: inherit; opacity: 1;"></div></div><div class="title tab-actions-reserve-space show-file-icons" style="--editor-group-tab-height: 35px; background-color: rgb(18, 19, 20);"><div class="breadcrumbs-below-tabs hidden"><div class="breadcrumbs-control with-editor-type hidden"><div class="monaco-scrollable-element  mac" role="presentation" style="position: relative; overflow: hidden;"><div class="monaco-breadcrumbs" tabindex="0" role="list" style="overflow: hidden;"><style type="text/css" media="screen">.monaco-breadcrumbs { background-color: var(--vscode-breadcrumb-background)}
+.monaco-breadcrumbs .monaco-breadcrumb-item { color: var(--vscode-breadcrumb-foreground)}
+.monaco-breadcrumbs .monaco-breadcrumb-item.focused { color: var(--vscode-breadcrumb-focusForeground)}
+.monaco-breadcrumbs .monaco-breadcrumb-item.focused.selected { color: var(--vscode-breadcrumb-activeSelectionForeground)}
+.monaco-breadcrumbs:not(.disabled) .monaco-breadcrumb-item:hover:not(.focused):not(.selected) { color: var(--vscode-breadcrumb-focusForeground)}
+</style></div><div role="presentation" aria-hidden="true" class="invisible scrollbar horizontal" style="position: absolute;"><div class="slider" style="position: absolute; top: 0px; left: 0px; height: 3px; transform: translate3d(0px, 0px, 0px); contain: strict;"></div></div><div role="presentation" aria-hidden="true" class="invisible scrollbar vertical" style="position: absolute;"><div class="slider" style="position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict;"></div></div></div></div></div></div>`;
+
+export class ModalEditor {
+  HTMLElement block;            // .monaco-modal-editor-block
+  HTMLElement resizable;        // .modal-editor-resizable
+  HTMLElement[] sashes = [];    // east, west, north, south
+  HTMLElement part;             // .part.editor.modal-editor-part
+  HTMLElement header;
+  HTMLElement maximizeButton;
+  HTMLElement content;          // .content
+  HTMLElement view;             // .split-view-view of the one group
+  HTMLElement outerVBar;
+  HTMLElement outerVSlider;
+  HTMLElement editorContainer;
+  HTMLElement editorInstance;   // .editor-instance: the editor builds into it
+  bool open = false;
+  bool maximized = false;
+  bool custom = false;          // moved or resized: keep left/top/width/height
+  int left = 0;
+  int top = 0;
+  int width = 0;
+  int height = 0;
+  func(int, int)->void onLayout = (int w, int h) => {};
+  func()->void onClose = () => {};
+  func()->void onOpenInMain = () => {};
+
+  init(string title, string iconClass, string editorActions) {
+    ModalEditor self = this;
+    this.block = div(workbench, "monaco-modal-editor-block");
+    this.block.remove();
+    this.resizable = div(this.block, "modal-editor-resizable");
+    this.sashes.push(this.sash("monaco-sash mac vertical", false));
+    this.sashes.push(this.sash("monaco-sash mac vertical", false));
+    this.sashes.push(this.sash("monaco-sash orthogonal-edge-north mac horizontal", true));
+    this.sashes.push(this.sash("monaco-sash orthogonal-edge-south mac horizontal", true));
+    HTMLElement shadow = div(this.resizable, "modal-editor-shadow");
+    this.part = div(shadow, "part editor modal-editor-part");
+    this.part.setAttribute("role", "dialog");
+    this.part.setAttribute("aria-modal", "true");
+    this.part.setAttribute("aria-labelledby", "modal-editor-title");
+    this.header = div(this.part, "modal-editor-header");
+    this.header.innerHTML = headerHtml(title, iconClass, editorActions);
+    this.maximizeButton = this.header.querySelector(".codicon-screen-full") ?? this.header;
+    this.content = div(this.part, "content");
+    HTMLElement grid = div(div(this.content, "grid-view-container"), "monaco-grid-view");
+    HTMLElement split = div(div(grid, "monaco-grid-branch-node"), "monaco-split-view2 vertical separator-border");
+    split.setAttribute("style", "--separator-border: rgba(255, 255, 255, 0.09);");
+    div(split, "sash-container");
+    HTMLElement scroll = div(split, "monaco-scrollable-element  mac");
+    scroll.setAttribute("role", "presentation");
+    scroll.setAttribute("style", "position: relative; overflow: hidden;");
+    HTMLElement container = div(scroll, "split-view-container");
+    container.setAttribute("style", "overflow: hidden;");
+    this.view = div(container, "split-view-view visible");
+    HTMLElement group = div(this.view, "editor-group-container active");
+    group.innerHTML = GROUP_HTML;
+    this.editorContainer = div(group, "editor-container");
+    this.editorInstance = div(this.editorContainer, "editor-instance");
+    this.editorInstance.tabIndex = -1;
+    HTMLElement hBar = div(scroll, "invisible scrollbar horizontal");
+    hBar.setAttribute("role", "presentation");
+    hBar.setAttribute("aria-hidden", "true");
+    hBar.setAttribute("style", "position: absolute; width: 0px; height: 0px; left: 0px; bottom: 0px;");
+    div(hBar, "slider").setAttribute("style", "position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; width: 0px;");
+    this.outerVBar = div(scroll, "invisible scrollbar vertical");
+    this.outerVBar.setAttribute("role", "presentation");
+    this.outerVBar.setAttribute("aria-hidden", "true");
+    this.outerVSlider = div(this.outerVBar, "slider");
+    div(scroll, "shadow");
+    div(scroll, "shadow");
+    div(scroll, "shadow");
+    div(this.part, "drop-block-overlay");
+
+    this.block.addEventListener("mousedown", (Event e) => {
+      if (e.target == self.block as JsValue) {
+        e.preventDefault();
+        e.stopPropagation();
+        self.close();
+      }
+    });
+    this.header.addEventListener("click", (Event e) => {
+      HTMLElement? t = (e.target as JsValue as HTMLElement).closest("a.action-label");
+      if (t == null) {
+        return;
+      }
+      HTMLElement a = t;
+      if (a.classList.contains("codicon-close")) {
+        self.close();
+      } else if (a.classList.contains("codicon-screen-full")) {
+        self.toggleMaximized();
+      } else if (a.classList.contains("codicon-open-in-product")) {
+        self.onOpenInMain();
+      }
+    });
+    this.header.addEventListener("dblclick", (Event e) => {
+      HTMLElement t = e.target as JsValue as HTMLElement;
+      if (t.closest(".action-item") == null && t.closest(".monaco-button") == null) {
+        self.toggleMaximized();
+      }
+    });
+    this.header.addEventListener("pointerdown", (Event e) => { self.startDrag(asPointer(e)); });
+    for (int i = 0; i < 4; i++) {
+      int edge = i;
+      this.sashes[i].addEventListener("pointerdown", (Event e) => { self.startResize(edge, asPointer(e)); });
+      this.sashes[i].addEventListener("dblclick", (Event e) => {
+        self.custom = false;
+        self.layout();
+      });
+    }
+    onWindowResize(() => {
+      if (self.open) {
+        self.layout();
+      }
+    });
+  }
+
+  HTMLElement sash(string cls, bool handles) {
+    HTMLElement s = div(this.resizable, cls);
+    if (handles) {
+      div(s, "orthogonal-drag-handle start");
+      div(s, "orthogonal-drag-handle end");
+    }
+    return s;
+  }
+
+  void show() {
+    if (this.open) {
+      return;
+    }
+    this.open = true;
+    workbench.appendChild(this.block);
+    this.layout();
+  }
+
+  void close() {
+    if (!this.open) {
+      return;
+    }
+    this.open = false;
+    this.block.remove();
+    this.onClose();
+  }
+
+  void toggleMaximized() {
+    this.maximized = !this.maximized;
+    this.maximizeButton.classList.toggle("checked", this.maximized);
+    this.maximizeButton.setAttribute("aria-label", if (this.maximized) { "Restore Modal Editor" } else { "Maximize Modal Editor" });
+    this.maximizeButton.setAttribute("aria-pressed", if (this.maximized) { "true" } else { "false" });
+    for (HTMLElement s of this.sashes) {
+      s.classList.toggle("disabled", this.maximized);
+    }
+    this.layout();
+  }
+
+  // doLayoutModal: 80% of the area below the title bar (at most 1400 x 900), centred.
+  void layout() {
+    int w = window.innerWidth;
+    int h = window.innerHeight - TITLE_HEIGHT;
+    if (this.maximized) {
+      this.width = w - 16;
+      this.height = h - TITLE_HEIGHT;
+      this.left = 8;
+      this.top = TITLE_HEIGHT;
+    } else if (this.custom) {
+      this.width = if (this.width > w) { w } else { this.width };
+      this.height = if (this.height > h) { h } else { this.height };
+      int maxLeft = w - this.width;
+      int maxTop = window.innerHeight - this.height;
+      this.left = if (this.left > maxLeft) { maxLeft } else { this.left };
+      this.top = if (this.top > maxTop) { maxTop } else { this.top };
+    } else {
+      int dw = (w as JsValue as float * 0.8) as JsValue as int;
+      int dh = (h as JsValue as float * 0.8) as JsValue as int;
+      this.width = if (dw > 1400) { 1400 } else { dw };
+      this.height = if (dh > 900) { 900 } else { dh };
+      this.left = (w - this.width) / 2;
+      int t = (window.innerHeight - this.height) / 2;
+      this.top = if (t < TITLE_HEIGHT) { TITLE_HEIGHT } else { t };
+    }
+    this.apply();
+  }
+
+  void apply() {
+    int W = this.width;
+    int H = this.height;
+    this.resizable.setAttribute("style", `height: ${H}px; width: ${W}px; left: ${this.left}px; top: ${this.top}px;`);
+    this.sashes[0].style.left = `${W - 2}px`;
+    this.sashes[1].style.left = "-2px";
+    this.sashes[2].style.top = "-2px";
+    this.sashes[3].style.top = `${H - 2}px`;
+    int cw = W - 2;
+    int ch = H - HEADER_HEIGHT;
+    this.content.setAttribute("style", `overflow: hidden; background-color: rgb(18, 19, 20); width: ${cw}px; height: ${ch}px;`);
+    this.view.setAttribute("style", `top: 0px; height: ${ch}px;`);
+    this.outerVBar.setAttribute("style", `position: absolute; width: 8px; height: ${ch}px; right: 0px; top: 0px;`);
+    this.outerVSlider.setAttribute("style", `position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; height: ${ch}px;`);
+    this.editorContainer.setAttribute("style", `background-color: rgb(18, 19, 20); width: ${cw}px; height: ${ch}px;`);
+    this.onLayout(cw, ch);
+  }
+
+  void startDrag(PointerEvent e) {
+    if (this.maximized || e.button != 0) {
+      return;
+    }
+    HTMLElement t = e.target as JsValue as HTMLElement;
+    if (t.closest(".monaco-button") != null || t.closest(".action-item") != null) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    ModalEditor self = this;
+    HTMLElement h = this.header;
+    h.classList.add("dragging");
+    h.setPointerCapture(e.pointerId);
+    float sx = e.clientX;
+    float sy = e.clientY;
+    int sl = this.left;
+    int st = this.top;
+    func(Event)->void move = (Event ev) => {
+      MouseEvent m = asMouse(ev);
+      int maxLeft = window.innerWidth - self.width;
+      int maxTop = window.innerHeight - self.height;
+      int nl = sl + ((m.clientX - sx) as JsValue as int);
+      int nt = st + ((m.clientY - sy) as JsValue as int);
+      nl = if (nl > maxLeft) { maxLeft } else { nl };
+      nl = if (nl < 0) { 0 } else { nl };
+      nt = if (nt > maxTop) { maxTop } else { nt };
+      nt = if (nt < TITLE_HEIGHT) { TITLE_HEIGHT } else { nt };
+      int cl = (window.innerWidth - self.width) / 2;
+      int ct0 = (window.innerHeight - self.height) / 2;
+      int ct = if (ct0 < TITLE_HEIGHT) { TITLE_HEIGHT } else { ct0 };
+      if (nl - cl < SNAP && cl - nl < SNAP && nt - ct < SNAP && ct - nt < SNAP) {
+        nl = cl;
+        nt = ct;
+      }
+      self.left = nl;
+      self.top = nt;
+      self.custom = true;
+      self.resizable.style.left = `${nl}px`;
+      self.resizable.style.top = `${nt}px`;
+    };
+    func(Event)->void up = (Event ev) => {};
+    up = (Event ev) => {
+      h.classList.remove("dragging");
+      h.removeEventListener("pointermove", move);
+      h.removeEventListener("pointerup", up);
+      h.removeEventListener("pointercancel", up);
+    };
+    h.addEventListener("pointermove", move);
+    h.addEventListener("pointerup", up);
+    h.addEventListener("pointercancel", up);
+  }
+
+  // Sash resizing: the opposite edge stays where it is.
+  void startResize(int edge, PointerEvent e) {
+    if (this.maximized || e.button != 0) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    ModalEditor self = this;
+    HTMLElement s = this.sashes[edge];
+    s.classList.add("active");
+    s.setPointerCapture(e.pointerId);
+    float sx = e.clientX;
+    float sy = e.clientY;
+    int sl = this.left;
+    int st = this.top;
+    int sw = this.width;
+    int sh = this.height;
+    func(Event)->void move = (Event ev) => {
+      MouseEvent m = asMouse(ev);
+      int dx = (m.clientX - sx) as JsValue as int;
+      int dy = (m.clientY - sy) as JsValue as int;
+      if (edge == EAST) {
+        int nw = sw + dx;
+        self.width = if (nw < MIN_WIDTH) { MIN_WIDTH } else { nw };
+      } else if (edge == WEST) {
+        int nw = sw - dx;
+        nw = if (nw < MIN_WIDTH) { MIN_WIDTH } else { nw };
+        self.left = sl + sw - nw;
+        self.width = nw;
+      } else if (edge == NORTH) {
+        int nh = sh - dy;
+        nh = if (nh < MIN_HEIGHT) { MIN_HEIGHT } else { nh };
+        self.top = st + sh - nh;
+        self.height = nh;
+      } else {
+        int nh = sh + dy;
+        self.height = if (nh < MIN_HEIGHT) { MIN_HEIGHT } else { nh };
+      }
+      self.custom = true;
+      self.apply();
+    };
+    func(Event)->void up = (Event ev) => {};
+    up = (Event ev) => {
+      s.classList.remove("active");
+      s.removeEventListener("pointermove", move);
+      s.removeEventListener("pointerup", up);
+      s.removeEventListener("pointercancel", up);
+    };
+    s.addEventListener("pointermove", move);
+    s.addEventListener("pointerup", up);
+    s.addEventListener("pointercancel", up);
+  }
+}

@@ -28,6 +28,8 @@ export class SettingSchema {
 export SettingSchema[] settingsSchema = [];
 export Map<string, SettingSchema> schemaByKey = new Map();
 JsValue userValues = JSON.parse("{}");
+JsValue workspaceValues = JSON.parse("{}");
+string workspaceSettingsFile = "";
 export Emitter<string> onDidChangeConfiguration = new Emitter();
 
 export SettingSchema registerSetting(string key, string type, JsValue defaultValue, string description, string section) {
@@ -67,6 +69,10 @@ bool isDefined(JsValue v) {
 }
 
 export JsValue getValue(string key) {
+  JsValue w = workspaceValues[key];
+  if (isDefined(w)) {
+    return w;
+  }
   JsValue u = userValues[key];
   if (isDefined(u)) {
     return u;
@@ -116,4 +122,44 @@ export void updateValue(string key, JsValue value) {
 export void replaceUserValues(JsValue values) {
   userValues = values;
   onDidChangeConfiguration.fire("*");
+}
+
+// ---- workspace settings (<folder>/.vscode/settings.json), read over the user's ----------------
+
+export string workspaceSettingsPath() {
+  return workspaceSettingsFile;
+}
+
+export async bool loadWorkspaceSettings(string folder) {
+  if (folder.length == 0) {
+    workspaceSettingsFile = "";
+    workspaceValues = JSON.parse("{}");
+    return false;
+  }
+  workspaceSettingsFile = folder + "/.vscode/settings.json";
+  JsValue v = await invoke("settings.readAt", object { path: workspaceSettingsFile });
+  workspaceValues = if (v.truthy()) { v } else { JSON.parse("{}") };
+  onDidChangeConfiguration.fire("*");
+  return true;
+}
+
+export JsValue getWorkspaceValue(string key) {
+  return workspaceValues[key];
+}
+
+export bool hasWorkspaceValue(string key) {
+  return isDefined(workspaceValues[key]);
+}
+
+// Writes the workspace value (null removes it) and persists .vscode/settings.json.
+export void updateWorkspaceValue(string key, JsValue value) {
+  if (workspaceSettingsFile.length == 0) {
+    return;
+  }
+  invoke("settings.updateAt", object { path: workspaceSettingsFile, key: key, value: value }).then((JsValue next) => {
+    if (next.truthy()) {
+      workspaceValues = next;
+    }
+    onDidChangeConfiguration.fire(key);
+  });
 }

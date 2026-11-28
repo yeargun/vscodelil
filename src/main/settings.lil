@@ -1,7 +1,7 @@
 // User settings (vs/platform/configuration + userDataProfile): <userData>/User/settings.json,
 // read with comments and trailing commas allowed, written back pretty-printed.
 
-import { ipcMain, app, join, existsSync, readFileSync, writeFileSync, mkdirSync, watch } from "./node";
+import { ipcMain, app, join, dirname, existsSync, readFileSync, writeFileSync, mkdirSync, watch } from "./node";
 import { jsonParse, jsonPretty, newObject, setProp, deleteProp, isUndefined } from "vscode-base/src/common/js";
 
 export string settingsPath() {
@@ -79,6 +79,22 @@ void writeSettings(JsValue values) {
   writeFileSync(settingsPath(), jsonPretty(values) + "\n", "utf8");
 }
 
+// Workspace settings (<folder>/.vscode/settings.json): the same read/update for a given path.
+JsValue readSettingsAt(string p) {
+  if (!existsSync(p)) {
+    return newObject();
+  }
+  try {
+    string text = stripJsonc(readFileSync(p, "utf8"));
+    if (text.trim().length == 0) {
+      return newObject();
+    }
+    return jsonParse(text);
+  } catch (auto e) {
+    return newObject();
+  }
+}
+
 export void registerSettings() {
   ipcMain.handle("settings.read", (JsValue event, JsValue arg) => {
     return readSettings();
@@ -106,6 +122,22 @@ export void registerSettings() {
       setProp(values, key, arg.value);
     }
     writeSettings(values);
+    return values;
+  });
+  ipcMain.handle("settings.readAt", (JsValue event, JsValue arg) => {
+    return readSettingsAt(arg.path as string);
+  });
+  ipcMain.handle("settings.updateAt", (JsValue event, JsValue arg) => {
+    string p = arg.path as string;
+    JsValue values = readSettingsAt(p);
+    string key = arg.key as string;
+    if (isUndefined(arg.value) || JS.strictEqual(arg.value, null as JsValue)) {
+      deleteProp(values, key);
+    } else {
+      setProp(values, key, arg.value);
+    }
+    mkdirSync(dirname(p), object { recursive: true });
+    writeFileSync(p, jsonPretty(values) + "\n", "utf8");
     return values;
   });
   ipcMain.on("settings.watch", (JsValue event, JsValue arg) => {
