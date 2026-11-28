@@ -1,5 +1,327 @@
-// Explorer view container: Explorer, Outline, Timeline (vs/workbench/contrib/files).
-// Placeholder until its owner implements it.
+// Explorer view container: Explorer, Outline, Timeline (vs/workbench/contrib/files,
+// vs/workbench/contrib/outline, vs/workbench/contrib/timeline).
+
+import { HTMLElement, Event, el, div, append, setTimeout } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
+import { registerView, ViewDescriptor, ViewPane, viewDescriptors } from "../../views";
+import { registerCommand, registerHiddenCommand, registerKeybinding, executeCommand } from "../../../platform/commands";
+import { onHost } from "../../../base/host";
+import { watchFolder } from "../../../base/host";
+import { workspace, hasFolder, onDidChangeWorkspace } from "../../services/workspace";
+import { activeFile, openFiles, onDidActiveEditorChange } from "../../services/editorService";
+import { onDidChangeDecorations } from "../../services/decorations";
+import { renderWelcome, clearWelcome } from "../../welcomeView";
+import { ExplorerView } from "./explorerView";
+
+extern JsValue globalThis;
+
+string EXPLORER_VIEW = "workbench.explorer.fileView";
+ExplorerView? current = null;
+ViewPane? explorerPane = null;
+ViewPane? timelinePane = null;
+
+void withView(func(ExplorerView)->void fn) {
+  ExplorerView? v = current;
+  if (v != null) {
+    fn(v);
+  }
+}
+
+// Upstream header DOM: the h3 and icon carry custom-hover and aria labels instead of titles.
+void fixHeader(ViewPane pane, string headerAria, string titleAria, string iconAria) {
+  pane.header.setAttribute("aria-label", headerAria);
+  pane.titleEl.removeAttribute("title");
+  pane.titleEl.setAttribute("custom-hover", "true");
+  if (titleAria.length > 0) {
+    pane.titleEl.setAttribute("aria-label", titleAria);
+  } else {
+    pane.titleEl.removeAttribute("aria-label");
+  }
+  HTMLElement? icon = pane.header.querySelector(".icon");
+  if (icon != null) {
+    HTMLElement ic = icon as JsValue as HTMLElement;
+    ic.setAttribute("custom-hover", "true");
+    ic.setAttribute("aria-label", iconAria);
+    ic.setAttribute("style", "color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));");
+  }
+}
+
+// Upstream toolbar DOM: hovers instead of titles, one tab stop, the More item's ARIA state.
+void fixToolbar(ViewPane pane, string ariaLabel) {
+  HTMLElement ul = pane.toolbar.bar.container;
+  ul.setAttribute("aria-label", ariaLabel);
+  JsValue items = (ul as JsValue).children;
+  int count = items.length as JsValue as int;
+  for (int i = 0; i < count; i++) {
+    HTMLElement li = items[i] as JsValue as HTMLElement;
+    HTMLElement? a = li.querySelector("a.action-label");
+    if (a == null) {
+      continue;
+    }
+    HTMLElement ae = a as JsValue as HTMLElement;
+    ae.removeAttribute("title");
+    ae.tabIndex = if (i == 0) { 0 } else { -1 };
+    if (li.classList.contains("menu-entry") && li.querySelector(".monaco-dropdown") == null) {
+      li.setAttribute("custom-hover", "true");
+    } else {
+      ae.setAttribute("aria-haspopup", "true");
+      ae.setAttribute("aria-expanded", "false");
+      ae.setAttribute("custom-hover", "true");
+      ae.setAttribute("aria-disabled", "false");
+      // attribute order as upstream: role, aria-haspopup, aria-expanded, aria-label, custom-hover, aria-disabled, tabindex
+      string label = ae.getAttribute("aria-label") ?? "";
+      ae.removeAttribute("aria-label");
+      ae.removeAttribute("custom-hover");
+      ae.removeAttribute("aria-disabled");
+      ae.removeAttribute("tabindex");
+      ae.removeAttribute("aria-haspopup");
+      ae.removeAttribute("aria-expanded");
+      ae.setAttribute("aria-haspopup", "true");
+      ae.setAttribute("aria-expanded", "false");
+      ae.setAttribute("aria-label", label);
+      ae.setAttribute("custom-hover", "true");
+      ae.setAttribute("aria-disabled", "false");
+      ae.tabIndex = -1;
+    }
+  }
+}
+
+string explorerTitle() {
+  return if (hasFolder()) { workspace.name } else { "No Folder Opened" };
+}
+
+void applyExplorerHeader(ViewPane pane) {
+  string t = explorerTitle();
+  if (pane.titleEl.textContent != t) {
+    pane.titleEl.textContent = t;
+  }
+  fixHeader(pane, `Explorer Section: ${t}`, `Explorer Section: ${t}`, t);
+  if (hasFolder()) {
+    fixToolbar(pane, `${t} actions`);
+  }
+}
+
+void setExplorerActions(ViewPane pane) {
+  if (!hasFolder()) {
+    pane.setActions([], []);
+    return;
+  }
+  pane.setActions([
+    new Action("explorer.newFile", "New File...", "new-file", () => { executeCommand("explorer.newFile", null as JsValue); }),
+    new Action("explorer.newFolder", "New Folder...", "new-folder", () => { executeCommand("explorer.newFolder", null as JsValue); }),
+    new Action("workbench.files.action.refreshFilesExplorer", "Refresh Explorer", "refresh", () => { executeCommand("workbench.files.action.refreshFilesExplorer", null as JsValue); }),
+    new Action("workbench.files.action.collapseExplorerFolders", "Collapse Folders in Explorer", "collapse-all", () => { executeCommand("workbench.files.action.collapseExplorerFolders", null as JsValue); })
+  ], []);
+  JsValue lis = (pane.toolbar.bar.container as JsValue).children;
+  int n = lis.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    (lis[i] as JsValue as HTMLElement).classList.add("menu-entry");
+  }
+}
+
+string welcomeContent() {
+  string s = "You have not yet opened a folder.\n[Open Folder](command:workbench.action.files.openFolder)";
+  if (openFiles().length > 0) {
+    s = s + "\nOpening a folder will close all currently open editors. To keep them open, [add a folder](command:workbench.action.addRootFolder) instead.";
+  }
+  return s;
+}
+
+void renderExplorer(ViewPane pane) {
+  if (!hasFolder()) {
+    renderWelcome(pane.body, welcomeContent());
+    return;
+  }
+  clearWelcome(pane.body);
+  ExplorerView view = new ExplorerView(pane.body);
+  current = view;
+  view.setRoot(workspace.folder, workspace.name);
+  pane.onLayout((int w, int h) => { view.layout(w, h); });
+  if (pane.width > 0) {
+    view.layout(pane.width, pane.height);
+  }
+  startExplorer(view);
+}
+
+async void startExplorer(ExplorerView view) {
+  await view.resolve(view.root);
+  view.refreshRows();
+  watchFolder(workspace.folder);
+  onHost("fs.changed", (JsValue d) => {
+    JsValue p = d.path;
+    if (p.truthy()) {
+      view.onFileChanged(p as string);
+    }
+  });
+  onDidChangeDecorations.on(() => { view.render(); });
+  onDidActiveEditorChange.on(() => {
+    if (autoReveal()) {
+      view.revealPath(activeFile(), false);
+    }
+  });
+  string a = activeFile();
+  if (a.length > 0 && autoReveal()) {
+    view.revealPath(a, false);
+  }
+}
+
+bool autoReveal() {
+  JsValue v = globalThis.__explorerAutoReveal;
+  if (v is bool) {
+    return v;
+  }
+  return true;
+}
+
+// ---- Outline and Timeline (empty-state panes) ---------------------------------------------
+
+void renderOutline(ViewPane pane) {
+  HTMLElement root = div(pane.body, "outline-pane message");
+  div(root, "outline-progress");
+  HTMLElement msg = div(root, "outline-message");
+  msg.textContent = "The active editor cannot provide outline information.";
+  div(root, "outline-tree");
+}
+
+void renderTimeline(ViewPane pane) {
+  HTMLElement root = div(pane.body, "tree-explorer-viewlet-tree-view timeline-tree-view");
+  HTMLElement msg = div(root, "message timeline-subtle");
+  msg.textContent = "The active editor cannot provide timeline information.";
+  div(root, "customview-tree file-icon-themable-tree show-file-icons hide-arrows");
+}
+
+MenuEntry check(string label, bool checked) {
+  MenuEntry m = menuItem(label, () => {});
+  m.checkbox = true;
+  m.checked = checked;
+  return m;
+}
+
+void setupOutline(ViewPane pane) {
+  MenuEntry sortBy = menuItem("Sort By", () => {});
+  sortBy.submenu = [check("Position", true), check("Name", false), check("Category", false)];
+  pane.setActions([new Action("outline.collapse", "Collapse All", "collapse-all", () => {})], [
+    check("Follow Cursor", true),
+    check("Filter on Type", true),
+    menuSeparator(),
+    sortBy
+  ]);
+  fixHeader(pane, "Outline Section", "", "Outline");
+  fixToolbar(pane, "Outline actions");
+  pane.onDidChangeExpansion.on(() => { fixHeader(pane, "Outline Section", "", "Outline"); });
+}
+
+void setupTimeline(ViewPane pane) {
+  timelinePane = pane;
+  Action filter = new Action("timeline.filter", "Filter Timeline", "timeline-filter", () => {});
+  pane.setActions([
+    new Action("timeline.pin", "Pin the Current Timeline", "timeline-pin", () => {}),
+    new Action("timeline.refresh", "Refresh", "timeline-refresh", () => {}),
+    filter
+  ], [check("Git History", true), check("Local History", true)]);
+  JsValue lis = (pane.toolbar.bar.container as JsValue).children;
+  int n = lis.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    HTMLElement li = lis[i] as JsValue as HTMLElement;
+    if (i < 3) {
+      li.classList.add("menu-entry");
+    }
+    if (i == 2) {
+      // the filter is a drop-down action view item
+      HTMLElement? a = li.querySelector("a.action-label");
+      if (a != null) {
+        HTMLElement ae = a as JsValue as HTMLElement;
+        HTMLElement dd = el("div", "monaco-dropdown");
+        HTMLElement lab = div(dd, "dropdown-label");
+        lab.appendChild(ae);
+        li.appendChild(dd);
+      }
+    }
+  }
+  fixHeader(pane, "Timeline Section", "", "Timeline");
+  fixToolbar(pane, "Timeline actions");
+  pane.onDidChangeExpansion.on(() => { fixHeader(pane, "Timeline Section", "", "Timeline"); });
+}
+
+// ---- registration -------------------------------------------------------------------------
 
 export void registerExplorer() {
+  ViewDescriptor ex = registerView(EXPLORER_VIEW, "Explorer", "workbench.view.explorer", "explorer-view-icon", 0, (ViewPane pane) => { renderExplorer(pane); });
+  ex.paneClass = "preserve-workspace-name-case";
+  ex.weight = 2.0;
+  ex.onCreate = (ViewPane pane) => {
+    explorerPane = pane;
+    setExplorerActions(pane);
+    applyExplorerHeader(pane);
+    pane.onDidChangeExpansion.on(() => { applyExplorerHeader(pane); });
+    onDidChangeWorkspace.on(() => {
+      setExplorerActions(pane);
+      applyExplorerHeader(pane);
+    });
+  };
+
+  ViewDescriptor ol = registerView("outline", "Outline", "workbench.view.explorer", "outline-view-icon", 1, (ViewPane pane) => { renderOutline(pane); });
+  ol.collapsed = true;
+  ol.onCreate = (ViewPane pane) => { setupOutline(pane); };
+
+  ViewDescriptor tl = registerView("timeline", "Timeline", "workbench.view.explorer", "timeline-view-icon", 2, (ViewPane pane) => { renderTimeline(pane); });
+  tl.collapsed = true;
+  tl.headerClass = "timeline-view";
+  tl.onCreate = (ViewPane pane) => { setupTimeline(pane); };
+
+  registerCommand("explorer.newFile", "New File...", "File", (JsValue a) => { withView((ExplorerView v) => { v.cmdNewFile(); }); });
+  registerCommand("explorer.newFolder", "New Folder...", "File", (JsValue a) => { withView((ExplorerView v) => { v.cmdNewFolder(); }); });
+  registerCommand("workbench.files.action.refreshFilesExplorer", "Refresh Explorer", "File", (JsValue a) => { withView((ExplorerView v) => { v.refresh(); }); });
+  registerCommand("workbench.files.action.collapseExplorerFolders", "Collapse Folders in Explorer", "File", (JsValue a) => { withView((ExplorerView v) => { v.collapseAll(); }); });
+  registerCommand("workbench.files.action.showActiveFileInExplorer", "Reveal Active File in Explorer View", "File", (JsValue a) => {
+    executeCommand("workbench.view.explorer", null as JsValue);
+    withView((ExplorerView v) => { v.revealPath(activeFile(), true); });
+  });
+  registerCommand("workbench.explorer.fileView.focus", "Focus on Folders View", "Explorer", (JsValue a) => {
+    executeCommand("workbench.view.explorer", null as JsValue);
+    withView((ExplorerView v) => { v.focusList(); });
+  });
+  registerHiddenCommand("renameFile", (JsValue a) => { withView((ExplorerView v) => { v.cmdRename(); }); });
+  registerHiddenCommand("moveFileToTrash", (JsValue a) => { withView((ExplorerView v) => { v.cmdDelete(true); }); });
+  registerHiddenCommand("deleteFile", (JsValue a) => { withView((ExplorerView v) => { v.cmdDelete(false); }); });
+  registerHiddenCommand("filesExplorer.copy", (JsValue a) => { withView((ExplorerView v) => { v.cmdCopy(); }); });
+  registerHiddenCommand("filesExplorer.cut", (JsValue a) => { withView((ExplorerView v) => { v.cmdCut(); }); });
+  registerHiddenCommand("filesExplorer.paste", (JsValue a) => { withView((ExplorerView v) => { v.cmdPaste(); }); });
+  registerHiddenCommand("explorer.openToSide", (JsValue a) => { withView((ExplorerView v) => { v.cmdOpenToSide(); }); });
+  registerHiddenCommand("filesExplorer.openFilePreserveFocus", (JsValue a) => { withView((ExplorerView v) => { v.cmdOpenPreserveFocus(); }); });
+  registerHiddenCommand("explorer.openAndPassFocus", (JsValue a) => { withView((ExplorerView v) => { v.cmdOpenAndPassFocus(); }); });
+  registerHiddenCommand("files.openTimeline", (JsValue a) => {
+    ViewPane? p = timelinePane;
+    if (p != null) {
+      p.setExpanded(true);
+    }
+  });
+  registerHiddenCommand("explorer.internal.copyPath", (JsValue a) => { withView((ExplorerView v) => { v.cmdCopyPath(false); }); });
+  registerHiddenCommand("explorer.internal.copyRelativePath", (JsValue a) => { withView((ExplorerView v) => { v.cmdCopyPath(true); }); });
+  registerHiddenCommand("explorer.internal.reveal", (JsValue a) => { withView((ExplorerView v) => { v.cmdReveal(); }); });
+  registerHiddenCommand("explorer.internal.find", (JsValue a) => { withView((ExplorerView v) => { v.openFind(); }); });
+  registerHiddenCommand("explorer.internal.clear", (JsValue a) => { withView((ExplorerView v) => { v.cmdClear(); }); });
+  registerHiddenCommand("explorer.internal.selectAll", (JsValue a) => { withView((ExplorerView v) => { v.cmdSelectAll(); }); });
+
+  // after every other area registered its bindings: later registrations win in dispatchKey
+  setTimeout(() => {
+    string w = "filesExplorerFocus";
+    registerKeybinding("enter", "renameFile", w);
+    registerKeybinding("f2", "renameFile", w);
+    registerKeybinding("cmd+backspace", "moveFileToTrash", w);
+    registerKeybinding("shift+delete", "deleteFile", w);
+    registerKeybinding("cmd+c", "filesExplorer.copy", w);
+    registerKeybinding("cmd+x", "filesExplorer.cut", w);
+    registerKeybinding("cmd+v", "filesExplorer.paste", w);
+    registerKeybinding("ctrl+enter", "explorer.openToSide", w);
+    registerKeybinding("space", "filesExplorer.openFilePreserveFocus", w);
+    registerKeybinding("cmd+down", "explorer.openAndPassFocus", w);
+    registerKeybinding("alt+cmd+c", "explorer.internal.copyPath", w);
+    registerKeybinding("shift+alt+cmd+c", "explorer.internal.copyRelativePath", w);
+    registerKeybinding("alt+cmd+r", "explorer.internal.reveal", w);
+    registerKeybinding("alt+cmd+f", "explorer.internal.find", w);
+    registerKeybinding("escape", "explorer.internal.clear", w);
+    registerKeybinding("cmd+a", "explorer.internal.selectAll", w);
+  }, 0);
 }

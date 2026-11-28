@@ -1,0 +1,2615 @@
+// Files Explorer tree (vs/workbench/contrib/files/browser/views/explorerView.ts + explorerViewer.ts
+// on top of vs/base/browser/ui/list/listView.ts and tree/abstractTree.ts). Same DOM and behaviour as
+// upstream; internally one flat node store (parallel arrays, int ids, flag bits), a flat row table
+// rebuilt on structural change, and a pool of row templates reused while scrolling. Every DOM event
+// is delegated on the list element: no closures per row.
+
+import { HTMLElement, HTMLInputElement, Event, MouseEvent, KeyboardEvent, DragEvent, WheelEvent, document, window, navigator, el, div, span, append, clearNode, toggleClass, asMouse, asKey, asDrag, asWheel, asInput, eventTarget, setTimeout, clearTimeout } from "vscode-base/src/browser/dom";
+import { MenuEntry, menuItem, menuSeparator, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { Toggle, ToggleOptions } from "vscode-base/src/browser/ui/toggle/toggle";
+import { ContextViewDelegate, AnchorRect, anchorOfElement, showContextView, hideContextView } from "vscode-base/src/browser/ui/contextview/contextview";
+import { basename, dirname, joinPath, relativePath, tildify, fuzzyScore, FuzzyScore, contiguousMatch, sortBy } from "vscode-base/src/common/strings";
+import { compareFileNames } from "vscode-base/src/common/comparers";
+import { FileStat, readDir, readFile, writeFile, mkdir, rename, trash, copyPath, watchFolder, onHost, invoke, isMac } from "../../../base/host";
+import { setContextBool, executeCommand } from "../../../platform/commands";
+import { getValue } from "../../../platform/configuration";
+import { workspace } from "../../services/workspace";
+import { iconClassString, FILE, FOLDER, ROOT_FOLDER } from "../../services/fileIcons";
+import { classesFor, labelDecorationClasses, onDidChangeDecorations } from "../../services/decorations";
+import { openFile, openDiff, DiffInput, OpenOptions, defaultOpenOptions, pinnedOptions, activeFile, onDidActiveEditorChange } from "../../services/editorService";
+import { explorerListRules, explorerTreeRules } from "./explorerStyles";
+
+extern JsValue globalThis;
+
+export flags enum NF: int { Dir = 1, Resolved = 2, Expanded = 4, Selected = 8, Cut = 16, Dead = 32, Resolving = 64, Keep = 128 }
+export enum EditKind { None, Rename, NewFile, NewFolder }
+export enum FindMode { Closed, Highlight, Filter }
+
+// One visible row. node is the last element of a compressed chain (the one that owns the
+// expanded state and the children); chain is how many folders the row shows (1 = not compressed).
+struct RowInfo { int node; int depth; int parentRow; int setSize; int pos; int chain; }
+
+int ROW_H = 22;
+int PLACEHOLDER = -2;
+string LIST_ID = "list_id_1";
+string[] EXCLUDES = [".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
+int compressedIds = 0;
+
+bool configBool(string key, bool fallback) {
+  JsValue v = getValue(key);
+  if (v is bool) {
+    return v;
+  }
+  return fallback;
+}
+
+float nowMs() {
+  return globalThis.performance.now() as JsValue as float;
+}
+
+// A pooled DOM row (upstream's IRow + IFileTemplateData).
+class RowTpl {
+  HTMLElement row;
+  HTMLElement indent;
+  HTMLElement twistie;
+  HTMLElement contents;
+  HTMLElement label;
+  HTMLElement nameContainer;
+  int guides = 0;
+  int shown = -1;       // row index rendered, -1 = detached
+  init(HTMLElement parent) {
+    this.row = el("div", "monaco-list-row");
+    this.row.setAttribute("role", "treeitem");
+    this.row.setAttribute("data-index", "0");
+    this.row.setAttribute("data-last-element", "false");
+    this.row.setAttribute("data-parity", "even");
+    this.row.setAttribute("aria-setsize", "1");
+    this.row.setAttribute("aria-posinset", "1");
+    this.row.id = LIST_ID + "_0";
+    this.row.setAttribute("aria-selected", "false");
+    this.row.setAttribute("aria-label", "");
+    this.row.setAttribute("aria-level", "1");
+    this.row.setAttribute("draggable", "true");
+    this.row.setAttribute("style", "top: 0px; height: 22px; line-height: 22px;");
+    HTMLElement tl = div(this.row, "monaco-tl-row");
+    this.indent = div(tl, "monaco-tl-indent");
+    this.indent.setAttribute("style", "width: 0px;");
+    this.twistie = div(tl, "monaco-tl-twistie");
+    this.twistie.setAttribute("style", "padding-left: 8px;");
+    this.contents = div(tl, "monaco-tl-contents");
+    this.label = div(this.contents, "monaco-icon-label");
+    this.label.setAttribute("aria-label", "");
+    this.label.setAttribute("custom-hover", "true");
+    this.label.setAttribute("style", "display: flex;");
+    HTMLElement lc = div(this.label, "monaco-icon-label-container");
+    this.nameContainer = append(lc, el("span", "monaco-icon-name-container"));
+    append(parent, this.row);
+  }
+}
+
+// span.monaco-highlighted-label with span.highlight runs for the matched character indices.
+void renderHighlighted(HTMLElement parent, string text, int[] matches, int offset) {
+  HTMLElement h = append(parent, el("span", "monaco-highlighted-label"));
+  if (matches.length == 0) {
+    h.textContent = text;
+    return;
+  }
+  JsValue hj = h as JsValue;
+  int pos = 0;
+  int i = 0;
+  while (i < matches.length) {
+    int start = matches[i] - offset;
+    int end = start + 1;
+    i = i + 1;
+    while (i < matches.length && matches[i] - offset == end) {
+      end = end + 1;
+      i = i + 1;
+    }
+    if (start < 0 || start >= text.length) {
+      continue;
+    }
+    if (end > text.length) {
+      end = text.length;
+    }
+    if (start > pos) {
+      hj.append(text.slice(pos, start));
+    }
+    HTMLElement m = el("span", "highlight");
+    m.textContent = text.slice(start, end);
+    h.appendChild(m);
+    pos = end;
+  }
+  if (pos < text.length) {
+    hj.append(text.slice(pos));
+  }
+}
+
+string incrementName(string name, bool isFolder, int n) {
+  string stem = name;
+  string ext = "";
+  int dot = name.lastIndexOf(".");
+  if (!isFolder && dot > 0) {
+    stem = name.slice(0, dot);
+    ext = name.slice(dot);
+  }
+  if (n <= 1) {
+    return stem + " copy" + ext;
+  }
+  return stem + " copy " + n + ext;
+}
+
+export class ExplorerView {
+  HTMLElement host;          // .pane-body
+  HTMLElement container;     // .explorer-folders-view
+  HTMLElement list;          // .monaco-list
+  HTMLElement scroll;        // .monaco-scrollable-element
+  HTMLElement rowsEl;        // .monaco-list-rows
+  HTMLElement hbar;
+  HTMLElement vbar;
+  HTMLElement vslider;
+  HTMLElement shadowTop;
+  // node store
+  string[] nPath = [];
+  string[] nName = [];
+  int[] nParent = [];
+  NF[] nFlags = [];
+  int[][] nKids = [];
+  int[] nRow = [];
+  Map<string, int> byPath = new Map();   // edges only: watcher, reveal, paste
+  int root = -1;
+  // rows
+  RowInfo[] rows = [];
+  RowTpl[] pool = [];
+  int focus = -1;            // focused node
+  int anchor = -1;           // range-selection anchor node
+  int selCount = 0;
+  int activeSegment = -1;    // compressed row: which segment is focused (-1 = last)
+  int scrollTop = 0;
+  int viewH = 0;
+  int viewW = 0;
+  bool hovering = false;
+  bool domFocused = false;
+  int renderFirst = 0;
+  int renderCount = 0;
+  // editing
+  EditKind editKind = EditKind.None;
+  int editNode = -1;         // renamed node, or the parent folder for a new item
+  HTMLElement editLabel;
+  HTMLElement editNameLabel;
+  HTMLElement inputBox;
+  HTMLInputElement input;
+  string editError = "";
+  int selectCycle = 0;
+  bool committing = false;
+  // find
+  FindMode findMode = FindMode.Closed;
+  bool findFilter = false;
+  bool findFuzzy = true;
+  HTMLElement findWidget;
+  HTMLElement findBox;
+  HTMLInputElement findInput;
+  Toggle filterToggle;
+  Toggle fuzzyToggle;
+  bool findAttached = false;
+  // type navigation
+  string typed = "";
+  int typedTimer = 0;
+  // clipboard
+  string[] clipPaths = [];
+  bool clipCut = false;
+  float lastClipboardOp = 0.0;
+  // compare
+  string compareSource = "";
+  // drag and drop
+  int[] dragNodes = [];
+  int dropTarget = -1;
+  HTMLElement? dropSegment = null;
+  int expandTimer = 0;
+  int expandCandidate = -1;
+  // watcher
+  int watchTimer = 0;
+  string[] pendingDirs = [];
+  int resolving = 0;
+
+  init(HTMLElement host) {
+    this.host = host;
+    this.container = div(host, "explorer-folders-view file-icon-themable-tree show-file-icons align-icons-and-twisties");
+    this.container.setAttribute("style", "--vscode-explorer-align-offset-margin-left: 14px;");
+    this.list = div(this.container, "monaco-list " + LIST_ID + " mouse-support");
+    this.list.tabIndex = 0;
+    this.list.setAttribute("role", "tree");
+    this.list.setAttribute("aria-label", "Files Explorer");
+    this.list.setAttribute("aria-multiselectable", "true");
+    this.scroll = div(this.list, "monaco-scrollable-element  mac");
+    this.scroll.setAttribute("role", "presentation");
+    this.scroll.setAttribute("style", "position: relative; overflow: hidden;");
+    this.rowsEl = div(this.scroll, "monaco-list-rows");
+    this.rowsEl.setAttribute("style", "transform: translate3d(0px, 0px, 0px); overflow: hidden; contain: strict; left: 0px; top: 0px; height: 0px;");
+    this.hbar = div(this.scroll, "invisible scrollbar horizontal");
+    this.hbar.setAttribute("role", "presentation");
+    this.hbar.setAttribute("aria-hidden", "true");
+    this.hbar.setAttribute("style", "position: absolute; width: 0px; height: 8px; left: 0px; bottom: 0px;");
+    HTMLElement hs = div(this.hbar, "slider");
+    hs.setAttribute("style", "position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; width: 0px;");
+    this.vbar = div(this.scroll, "invisible scrollbar vertical");
+    this.vbar.setAttribute("role", "presentation");
+    this.vbar.setAttribute("aria-hidden", "true");
+    this.vbar.setAttribute("style", "position: absolute; width: 8px; height: 0px; right: 0px; top: 0px;");
+    this.vslider = div(this.vbar, "slider");
+    this.vslider.setAttribute("style", "position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; height: 0px;");
+    div(this.scroll, "shadow");
+    this.shadowTop = div(this.scroll, "shadow");
+    div(this.scroll, "shadow");
+    HTMLElement sticky = div(this.list, "monaco-tree-sticky-container empty");
+    div(sticky, "monaco-tree-sticky-container-shadow");
+    HTMLElement s1 = append(this.list, el("style", ""));
+    s1.setAttribute("type", "text/css");
+    s1.setAttribute("media", "screen");
+    s1.textContent = explorerListRules(LIST_ID);
+    HTMLElement s2 = append(this.list, el("style", ""));
+    s2.setAttribute("type", "text/css");
+    s2.setAttribute("media", "screen");
+    s2.textContent = explorerTreeRules(LIST_ID);
+
+    // persistent edit widgets (renderInputBox)
+    this.editLabel = el("div", "monaco-icon-label explorer-item explorer-item-edited");
+    HTMLElement elc = div(this.editLabel, "monaco-icon-label-container");
+    elc.setAttribute("style", "display: none;");
+    HTMLElement enc = append(elc, el("span", "monaco-icon-name-container"));
+    this.editNameLabel = append(enc, el("a", "label-name"));
+    this.inputBox = div(this.editLabel, "monaco-inputbox idle synthetic-focus");
+    this.inputBox.setAttribute("style", "background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent);");
+    HTMLElement ibw = div(this.inputBox, "ibwrapper");
+    this.input = asInput(append(ibw, el("input", "input")));
+    this.input.setAttribute("autocorrect", "off");
+    this.input.setAttribute("autocapitalize", "off");
+    this.input.setAttribute("spellcheck", "false");
+    this.input.setAttribute("type", "text");
+    this.input.setAttribute("wrap", "off");
+    this.input.setAttribute("aria-label", "Type file name. Press Enter to confirm or Escape to cancel.");
+    this.input.setAttribute("style", "background-color: inherit; color: var(--vscode-input-foreground);");
+
+    // find widget (abstractTree.ts FindWidget)
+    this.findWidget = el("div", "monaco-tree-type-filter");
+    this.findWidget.setAttribute("style", "background-color: var(--vscode-listFilterWidget-background); box-shadow: 0 0 8px 2px var(--vscode-listFilterWidget-shadow);");
+    HTMLElement fi = div(this.findWidget, "monaco-tree-type-filter-input");
+    HTMLElement fin = div(fi, "monaco-findInput");
+    this.findBox = div(fin, "monaco-inputbox idle");
+    this.findBox.setAttribute("style", "background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent);");
+    HTMLElement fw = div(this.findBox, "ibwrapper");
+    this.findInput = asInput(append(fw, el("input", "input")));
+    this.findInput.setAttribute("autocorrect", "off");
+    this.findInput.setAttribute("autocapitalize", "off");
+    this.findInput.setAttribute("spellcheck", "false");
+    this.findInput.setAttribute("type", "text");
+    this.findInput.setAttribute("wrap", "off");
+    this.findInput.setAttribute("aria-label", "Type to search");
+    this.findInput.setAttribute("placeholder", "Type to search");
+    this.findInput.setAttribute("style", "background-color: inherit; color: var(--vscode-input-foreground);");
+    HTMLElement controls = div(fin, "controls");
+    this.filterToggle = new Toggle(ToggleOptions{title: "Filter", isChecked: false, icon: "list-filter", inputActiveOptionBorder: "var(--vscode-inputOption-activeBorder)", inputActiveOptionForeground: "var(--vscode-inputOption-activeForeground)", inputActiveOptionBackground: "var(--vscode-inputOption-activeBackground)"});
+    this.fuzzyToggle = new Toggle(ToggleOptions{title: "Fuzzy Match", isChecked: true, icon: "search-fuzzy", inputActiveOptionBorder: "var(--vscode-inputOption-activeBorder)", inputActiveOptionForeground: "var(--vscode-inputOption-activeForeground)", inputActiveOptionBackground: "var(--vscode-inputOption-activeBackground)"});
+    controls.appendChild(this.filterToggle.domNode);
+    controls.appendChild(this.fuzzyToggle.domNode);
+    HTMLElement fab = div(this.findWidget, "monaco-tree-type-filter-actionbar");
+    HTMLElement fbar = div(fab, "monaco-action-bar");
+    HTMLElement ful = append(fbar, el("ul", "actions-container"));
+    ful.setAttribute("role", "toolbar");
+    HTMLElement fli = append(ful, el("li", "action-item"));
+    fli.setAttribute("role", "presentation");
+    HTMLElement fclose = append(fli, el("a", "action-label codicon codicon-close"));
+    fclose.setAttribute("role", "button");
+    fclose.setAttribute("aria-label", "Close");
+    fclose.setAttribute("custom-hover", "true");
+    fclose.tabIndex = 0;
+
+    this.wire(fclose);
+  }
+
+  // ---- node store ------------------------------------------------------------------------
+
+  int addNode(string path, string name, int parent, bool dir) {
+    int id = this.nPath.length;
+    this.nPath.push(path);
+    this.nName.push(name);
+    this.nParent.push(parent);
+    this.nFlags.push(if (dir) { NF.Dir } else { NF.Dir ^ NF.Dir });
+    this.nKids.push([]);
+    this.nRow.push(-1);
+    this.byPath.set(path, id);
+    return id;
+  }
+  bool has(int n, NF f) {
+    return this.nFlags[n].has(f);
+  }
+  void setFlag(int n, NF f, bool on) {
+    NF cur = this.nFlags[n];
+    if (on) {
+      this.nFlags[n] = cur | f;
+    } else {
+      this.nFlags[n] = cur ^ (cur & f);
+    }
+  }
+  bool isDir(int n) {
+    return this.nFlags[n].has(NF.Dir);
+  }
+  void kill(int n) {
+    this.setFlag(n, NF.Dead, true);
+    if (this.has(n, NF.Selected)) {
+      this.setFlag(n, NF.Selected, false);
+      this.selCount = this.selCount - 1;
+    }
+    int? cur = this.byPath.get(this.nPath[n]);
+    if (cur != null && cur == n) {
+      this.byPath.delete(this.nPath[n]);
+    }
+    if (this.focus == n) {
+      this.focus = -1;
+    }
+    for (int k of this.nKids[n]) {
+      this.kill(k);
+    }
+  }
+  int nodeOf(string path) {
+    int? n = this.byPath.get(path);
+    if (n == null) {
+      return -1;
+    }
+    int id = n;
+    if (this.has(id, NF.Dead)) {
+      return -1;
+    }
+    return id;
+  }
+  bool isAncestorOf(int a, int n) {
+    int p = n;
+    while (p >= 0) {
+      if (p == a) {
+        return true;
+      }
+      p = this.nParent[p];
+    }
+    return false;
+  }
+
+  void setRoot(string folder, string name) {
+    this.root = this.addNode(folder, name, -1, true);
+    this.setFlag(this.root, NF.Expanded, true);
+  }
+
+  // Reads a folder and merges its children: existing ids are kept (state survives refresh).
+  async bool resolve(int n) {
+    if (n < 0 || this.has(n, NF.Dead) || !this.isDir(n)) {
+      return false;
+    }
+    this.setFlag(n, NF.Resolving, true);
+    this.resolving = this.resolving + 1;
+    FileStat[] entries = await readDir(this.nPath[n]);
+    this.resolving = this.resolving - 1;
+    this.setFlag(n, NF.Resolving, false);
+    if (this.has(n, NF.Dead)) {
+      return false;
+    }
+    int[] old = this.nKids[n];
+    for (int k of old) {
+      this.setFlag(k, NF.Keep, false);
+    }
+    int[] kids = [];
+    for (FileStat e of entries) {
+      if (EXCLUDES.includes(e.name)) {
+        continue;
+      }
+      int id = -1;
+      for (int k of old) {
+        if (this.nName[k] == e.name && !this.has(k, NF.Dead)) {
+          id = k;
+          break;
+        }
+      }
+      if (id >= 0 && this.isDir(id) != e.isDirectory) {
+        id = -1;
+      }
+      if (id < 0) {
+        id = this.addNode(e.path, e.name, n, e.isDirectory);
+      }
+      this.setFlag(id, NF.Keep, true);
+      kids.push(id);
+    }
+    for (int k of old) {
+      if (!this.has(k, NF.Keep)) {
+        this.kill(k);
+      }
+    }
+    ExplorerView self = this;
+    this.nKids[n] = sortBy(kids, (int a, int b) => {
+      bool da = self.isDir(a);
+      bool db = self.isDir(b);
+      if (da && !db) {
+        return -1;
+      }
+      if (db && !da) {
+        return 1;
+      }
+      return compareFileNames(self.nName[a], self.nName[b]);
+    });
+    this.setFlag(n, NF.Resolved, true);
+    return true;
+  }
+
+  async bool expand(int n) {
+    if (!this.isDir(n)) {
+      return false;
+    }
+    if (!this.has(n, NF.Resolved)) {
+      await this.resolve(n);
+    }
+    this.setFlag(n, NF.Expanded, true);
+    // a compressed chain shows its sole subfolder's children: resolve down the chain
+    int t = n;
+    while (this.has(t, NF.Resolved) && this.nKids[t].length == 1 && this.isDir(this.nKids[t][0]) && t != this.root) {
+      int c = this.nKids[t][0];
+      if (!this.has(c, NF.Resolved)) {
+        await this.resolve(c);
+      }
+      this.setFlag(c, NF.Expanded, true);
+      t = c;
+    }
+    this.refreshRows();
+    return true;
+  }
+
+  void collapse(int n) {
+    this.setFlag(n, NF.Expanded, false);
+    this.refreshRows();
+  }
+
+  // The first node of the compressed row that ends at n (n itself when not compressed).
+  int chainHead(int r) {
+    RowInfo ri = this.rows[r];
+    int h = ri.node;
+    for (int i = 1; i < ri.chain; i++) {
+      h = this.nParent[h];
+    }
+    return h;
+  }
+
+  // ---- rows ------------------------------------------------------------------------------
+
+  bool compressible(int t) {
+    if (t == this.root || !this.has(t, NF.Resolved) || !this.has(t, NF.Expanded)) {
+      return false;
+    }
+    if (this.nKids[t].length != 1) {
+      return false;
+    }
+    if (this.editKind != EditKind.None && this.editKind != EditKind.Rename && this.editNode == t) {
+      return false;
+    }
+    int c = this.nKids[t][0];
+    return this.isDir(c) && this.has(c, NF.Resolved);
+  }
+
+  bool visibleInFilter(int n) {
+    if (this.findMode != FindMode.Filter || this.findInput.value.length == 0) {
+      return true;
+    }
+    return this.has(n, NF.Keep);
+  }
+
+  // Filter mode: marks Keep on every node that matches or has a matching loaded descendant.
+  bool markMatches(int n) {
+    bool any = false;
+    if (n != this.root) {
+      any = this.matches(this.nName[n]).length > 0;
+    }
+    if (this.has(n, NF.Resolved)) {
+      for (int k of this.nKids[n]) {
+        if (this.markMatches(k)) {
+          any = true;
+        }
+      }
+    }
+    this.setFlag(n, NF.Keep, any);
+    return any;
+  }
+
+  int[] matches(string name) {
+    string q = this.findInput.value;
+    if (this.findMode == FindMode.Closed || q.length == 0) {
+      return [];
+    }
+    if (this.findFuzzy) {
+      FuzzyScore? s = fuzzyScore(q, name);
+      if (s == null) {
+        return [];
+      }
+      FuzzyScore sc = s as JsValue as FuzzyScore;
+      return sc.matches;
+    }
+    return contiguousMatch(q, name);
+  }
+
+  void addRows(int parent, int depth, int parentRow) {
+    int[] kids = this.nKids[parent];
+    int[] shown = [];
+    for (int k of kids) {
+      if (this.visibleInFilter(k)) {
+        shown.push(k);
+      }
+    }
+    bool placeholder = (this.editKind == EditKind.NewFile || this.editKind == EditKind.NewFolder) && this.editNode == parent;
+    int total = shown.length;
+    if (placeholder) {
+      total = total + 1;
+    }
+    int pos = 1;
+    if (placeholder) {
+      this.rows.push(RowInfo{PLACEHOLDER, depth, parentRow, total, pos, 1});
+      pos = pos + 1;
+    }
+    for (int k of shown) {
+      int tail = k;
+      int chain = 1;
+      bool editing = this.editKind == EditKind.Rename && this.editNode == k;
+      if (configBool("explorer.compactFolders", true) && this.findMode != FindMode.Filter) {
+        while (this.compressible(tail) && !editing) {
+          tail = this.nKids[tail][0];
+          chain = chain + 1;
+          if (this.editKind == EditKind.Rename && this.editNode == tail) {
+            editing = true;
+          }
+        }
+      }
+      int r = this.rows.length;
+      this.rows.push(RowInfo{tail, depth, parentRow, total, pos, chain});
+      int c = tail;
+      for (int i = 0; i < chain; i++) {
+        this.nRow[c] = r;
+        c = this.nParent[c];
+      }
+      pos = pos + 1;
+      if (this.isDir(tail) && this.has(tail, NF.Expanded) && this.has(tail, NF.Resolved)) {
+        this.addRows(tail, depth + 1, r);
+      }
+    }
+  }
+
+  void refreshRows() {
+    for (int i = 0; i < this.nRow.length; i++) {
+      this.nRow[i] = -1;
+    }
+    this.rows = [];
+    if (this.root >= 0) {
+      if (this.findMode == FindMode.Filter && this.findInput.value.length > 0) {
+        this.markMatches(this.root);
+      }
+      this.addRows(this.root, 1, -1);
+    }
+    if (this.focus >= 0 && this.nRow[this.focus] < 0) {
+      // the focused node got hidden: focus its visible ancestor
+      int p = this.focus;
+      while (p >= 0 && this.nRow[p] < 0) {
+        p = this.nParent[p];
+      }
+      this.focus = if (p == this.root) { -1 } else { p };
+    }
+    this.clampScroll();
+    this.render();
+  }
+
+  int rowNode(int r) {
+    return this.rows[r].node;
+  }
+
+  int totalHeight() {
+    return this.rows.length * ROW_H;
+  }
+
+  void clampScroll() {
+    int max = this.totalHeight() - this.viewH;
+    if (max < 0) {
+      max = 0;
+    }
+    if (this.scrollTop > max) {
+      this.scrollTop = max;
+    }
+    if (this.scrollTop < 0) {
+      this.scrollTop = 0;
+    }
+  }
+
+  void layout(int width, int height) {
+    this.viewW = width;
+    this.viewH = height;
+    this.clampScroll();
+    this.render();
+  }
+
+  // ---- render ----------------------------------------------------------------------------
+
+  // Upstream's active indent guides: the expanded folder of each focused/selected row, else its parent.
+  bool guideActive(int ancestor) {
+    if (!this.domFocused && !this.list.classList.contains("mouse-over-guides")) {
+      // guides render active the same way; CSS decides visibility
+    }
+    int f = this.focus;
+    if (f >= 0 && this.activeGuideOf(f) == ancestor) {
+      return true;
+    }
+    if (this.selCount > 0) {
+      for (int r = 0; r < this.rows.length; r++) {
+        int n = this.rows[r].node;
+        if (n >= 0 && this.has(n, NF.Selected) && this.activeGuideOf(n) == ancestor) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  int activeGuideOf(int n) {
+    int r = this.nRow[n];
+    if (r < 0) {
+      return -1;
+    }
+    if (this.isDir(n) && this.has(n, NF.Expanded) && this.has(n, NF.Resolved) && this.nKids[n].length > 0) {
+      return r;
+    }
+    return this.rows[r].parentRow;
+  }
+
+  void render() {
+    if (this.root < 0) {
+      return;
+    }
+    int total = this.totalHeight();
+    this.rowsEl.style.height = `${total}px`;
+    this.rowsEl.style.top = `${-this.scrollTop}px`;
+    int first = this.scrollTop / ROW_H;
+    int last = (this.scrollTop + this.viewH + ROW_H - 1) / ROW_H;
+    if (this.viewH == 0) {
+      last = first + 40;
+    }
+    if (last > this.rows.length) {
+      last = this.rows.length;
+    }
+    int count = last - first;
+    if (count < 0) {
+      count = 0;
+    }
+    // active guide rows, computed once per render
+    int[] activeRows = [];
+    if (this.focus >= 0) {
+      activeRows.push(this.activeGuideOf(this.focus));
+    }
+    if (this.selCount > 0) {
+      for (int r = 0; r < this.rows.length; r++) {
+        int n = this.rows[r].node;
+        if (n >= 0 && this.has(n, NF.Selected)) {
+          activeRows.push(this.activeGuideOf(n));
+        }
+      }
+    }
+    while (this.pool.length < count) {
+      this.pool.push(new RowTpl(this.rowsEl));
+    }
+    for (int i = 0; i < this.pool.length; i++) {
+      RowTpl t = this.pool[i];
+      if (i < count) {
+        if (t.shown < 0) {
+          this.rowsEl.appendChild(t.row);
+        }
+        t.shown = first + i;
+        this.renderRow(t, first + i, activeRows);
+      } else if (t.shown >= 0) {
+        t.row.remove();
+        t.shown = -1;
+      }
+    }
+    this.renderFirst = first;
+    this.renderCount = count;
+    // list state classes
+    toggleClass(this.list, "element-focused", this.focus >= 0);
+    this.list.classList.remove("selection-none");
+    this.list.classList.remove("selection-single");
+    this.list.classList.remove("selection-multiple");
+    if (this.selCount == 0) {
+      this.list.classList.add("selection-none");
+    } else if (this.selCount == 1) {
+      this.list.classList.add("selection-single");
+    } else {
+      this.list.classList.add("selection-multiple");
+    }
+    if (this.focus >= 0 && this.nRow[this.focus] >= 0) {
+      this.list.setAttribute("aria-activedescendant", LIST_ID + "_" + this.nRow[this.focus]);
+    } else {
+      this.list.removeAttribute("aria-activedescendant");
+    }
+    this.renderScrollbar();
+  }
+
+  void renderScrollbar() {
+    int total = this.totalHeight();
+    int vh = this.viewH;
+    this.vbar.style.height = `${vh}px`;
+    int size = vh;
+    int top = 0;
+    if (total > vh && vh > 0) {
+      size = (vh * vh) / total;
+      if (size < 20) {
+        size = 20;
+      }
+      top = (this.scrollTop * (vh - size)) / (total - vh);
+    }
+    this.vslider.style.height = `${size}px`;
+    this.vslider.style.transform = `translate3d(0px, ${top}px, 0px)`;
+    bool scrollable = total > vh;
+    if (this.hovering && scrollable) {
+      this.vbar.className = "visible scrollbar vertical";
+    } else if (this.vbar.className.startsWith("visible")) {
+      this.vbar.className = "invisible scrollbar vertical fade";
+    }
+    toggleClass(this.shadowTop, "top", this.scrollTop > 0);
+  }
+
+  void renderRow(RowTpl t, int r, int[] activeRows) {
+    RowInfo ri = this.rows[r];
+    int n = ri.node;
+    HTMLElement row = t.row;
+    bool isPlaceholder = n == PLACEHOLDER;
+    bool focused = !isPlaceholder && n == this.focus;
+    bool selected = !isPlaceholder && this.has(n, NF.Selected);
+    string cls = "monaco-list-row";
+    if (focused) {
+      cls = cls + " focused";
+    }
+    if (selected) {
+      cls = cls + " selected";
+    }
+    if (this.dropTarget >= 0 && this.dropSegment == null && !isPlaceholder && this.inDropFeedback(n)) {
+      cls = cls + " drop-target";
+    }
+    if (row.className != cls) {
+      row.className = cls;
+    }
+    row.setAttribute("data-index", "" + r);
+    row.setAttribute("data-last-element", if (r == this.rows.length - 1) { "true" } else { "false" });
+    row.setAttribute("data-parity", if (r % 2 == 0) { "even" } else { "odd" });
+    row.setAttribute("aria-setsize", "" + ri.setSize);
+    row.setAttribute("aria-posinset", "" + ri.pos);
+    row.id = LIST_ID + "_" + r;
+    row.setAttribute("aria-selected", if (selected) { "true" } else { "false" });
+    row.style.top = `${r * ROW_H}px`;
+    bool editingRow = false;
+    if (isPlaceholder) {
+      row.removeAttribute("aria-label");
+      row.setAttribute("aria-level", "" + ri.depth);
+      row.removeAttribute("aria-expanded");
+      row.setAttribute("draggable", "false");
+      editingRow = true;
+    } else {
+      row.setAttribute("aria-label", this.nName[n]);
+      row.setAttribute("aria-level", "" + (ri.depth + ri.chain - 1));
+      if (this.isDir(n)) {
+        row.setAttribute("aria-expanded", if (this.has(n, NF.Expanded)) { "true" } else { "false" });
+      } else {
+        row.removeAttribute("aria-expanded");
+      }
+      if (this.editKind == EditKind.Rename) {
+        int c = n;
+        for (int i = 0; i < ri.chain; i++) {
+          if (c == this.editNode) {
+            editingRow = true;
+          }
+          c = this.nParent[c];
+        }
+      }
+      row.setAttribute("draggable", if (editingRow) { "false" } else { "true" });
+    }
+    // indent + guides
+    int d = ri.depth;
+    t.indent.style.width = `${(d - 1) * 8}px`;
+    while (t.guides < d - 1) {
+      HTMLElement g = div(t.indent, "indent-guide");
+      g.setAttribute("style", "width: 8px");
+      t.guides = t.guides + 1;
+    }
+    while (t.guides > d - 1) {
+      HTMLElement? lastG = t.indent.lastElementChild;
+      if (lastG != null) {
+        lastG.remove();
+      }
+      t.guides = t.guides - 1;
+    }
+    if (d > 1) {
+      // guide i belongs to the ancestor row at depth i+1
+      int[] ancestors = [];
+      int pr = ri.parentRow;
+      while (pr >= 0) {
+        ancestors.push(pr);
+        pr = this.rows[pr].parentRow;
+      }
+      JsValue gs = t.indent.children;
+      for (int i = 0; i < d - 1; i++) {
+        int ar = ancestors[d - 2 - i];
+        HTMLElement g = gs[i] as JsValue as HTMLElement;
+        string gc = if (activeRows.includes(ar)) { "indent-guide active" } else { "indent-guide" };
+        if (g.className != gc) {
+          g.className = gc;
+        }
+      }
+    }
+    // twistie
+    string tw = "monaco-tl-twistie";
+    if (!isPlaceholder && this.isDir(n)) {
+      tw = "monaco-tl-twistie codicon codicon-tree-item-expanded collapsible";
+      if (!this.has(n, NF.Expanded)) {
+        tw = tw + " collapsed";
+      }
+      if (this.has(n, NF.Resolving)) {
+        tw = "monaco-tl-twistie codicon codicon-tree-item-loading collapsible";
+      }
+    }
+    if (t.twistie.className != tw) {
+      t.twistie.className = tw;
+    }
+    t.twistie.style.paddingLeft = `${8 + (d - 1) * 8}px`;
+    // label or input
+    if (editingRow) {
+      this.renderEditRow(t, r, n);
+    } else {
+      if (this.editLabel.parentElement == t.contents) {
+        this.editLabel.remove();
+      }
+      t.label.style.display = "flex";
+      this.renderLabel(t, ri);
+    }
+  }
+
+  void renderLabel(RowTpl t, RowInfo ri) {
+    int n = ri.node;
+    string path = this.nPath[n];
+    bool dir = this.isDir(n);
+    string cls = "monaco-icon-label " + iconClassString(path, if (dir) { FOLDER } else { FILE }) + " explorer-item";
+    if (this.has(n, NF.Cut)) {
+      cls = cls + " cut";
+    }
+    string deco = labelDecorationClasses(path, dir, true, true);
+    if (deco.length > 0) {
+      cls = cls + " " + deco;
+    }
+    if (t.label.className != cls) {
+      t.label.className = cls;
+    }
+    string tip = classesFor(path, dir).tooltip;
+    if (dir && tip.length == 0 && classesFor(path, dir).labelClass.length > 0) {
+      tip = "Contains emphasized items";
+    }
+    string aria = tildify(path, workspace.home);
+    if (tip.length > 0) {
+      aria = aria + " • " + tip;
+    }
+    t.label.setAttribute("aria-label", aria);
+    HTMLElement nc = t.nameContainer;
+    clearNode(nc);
+    if (ri.chain == 1) {
+      nc.className = "monaco-icon-name-container";
+      HTMLElement a = append(nc, el("a", "label-name"));
+      if (this.dropTarget == n && this.dropSegment != null) {
+        a.classList.add("drop-target");
+      }
+      renderHighlighted(a, this.nName[n], this.matches(this.nName[n]), 0);
+      return;
+    }
+    // compressed: one a.label-name per folder, separated by "/"
+    nc.className = "monaco-icon-name-container multiple";
+    int[] chain = [];
+    int c = n;
+    for (int i = 0; i < ri.chain; i++) {
+      chain.push(c);
+      c = this.nParent[c];
+    }
+    compressedIds = compressedIds + 1;
+    string id = "compressed-explorer_" + compressedIds;
+    int active = if (this.activeSegment >= 0 && this.activeSegment < ri.chain && n == this.focus) { this.activeSegment } else { ri.chain - 1 };
+    string parents = "";
+    for (int i = 0; i < ri.chain; i++) {
+      int node = chain[ri.chain - 1 - i];
+      HTMLElement a = append(nc, el("a", "label-name"));
+      a.id = id + "_" + i;
+      a.setAttribute("data-icon-label-count", "" + ri.chain);
+      a.setAttribute("data-icon-label-index", "" + i);
+      a.setAttribute("role", "treeitem");
+      string nm = this.nName[node];
+      renderHighlighted(a, nm, this.matches(nm), 0);
+      if (i < ri.chain - 1) {
+        span(a, "label-separator", "/");
+      }
+      string al = if (i == 0) { nm } else { `${nm}, compact, ${parents}` };
+      parents = if (i == 0) { nm } else { `${nm} ${parents}` };
+      a.setAttribute("aria-label", al);
+      a.setAttribute("aria-level", "" + (ri.depth + i));
+      a.setAttribute("aria-expanded", if (this.has(n, NF.Expanded)) { "true" } else { "false" });
+      if (i == active) {
+        a.classList.add("active");
+      }
+      if (this.dropSegment != null && this.dropTarget == node) {
+        a.classList.add("drop-target");
+      }
+    }
+  }
+
+  void renderEditRow(RowTpl t, int r, int n) {
+    t.label.style.display = "none";
+    t.label.className = "monaco-icon-label";
+    clearNode(t.nameContainer);
+    int target = if (n == PLACEHOLDER) { -1 } else { this.editNode };
+    string iconPath = "";
+    int kind = FILE;
+    if (target >= 0) {
+      iconPath = this.nPath[target];
+      kind = if (this.isDir(target)) { FOLDER } else { FILE };
+    } else {
+      iconPath = this.nPath[this.editNode] + "/ ";
+      kind = if (this.editKind == EditKind.NewFolder) { FOLDER } else { FILE };
+    }
+    // keep the input's text while typing: derive icons from the typed name when it has one
+    if (this.input.value.length > 0) {
+      string dir = if (target >= 0) { dirname(this.nPath[target]) } else { this.nPath[this.editNode] };
+      iconPath = joinPath(dir, this.input.value);
+    }
+    this.editLabel.className = "monaco-icon-label " + iconClassString(iconPath, kind) + " explorer-item explorer-item-edited";
+    this.editLabel.setAttribute("aria-label", tildify(iconPath, workspace.home));
+    if (this.editLabel.parentElement != t.contents) {
+      t.contents.appendChild(this.editLabel);
+    }
+  }
+
+  // ---- focus & selection -----------------------------------------------------------------
+
+  void clearSelection() {
+    for (int i = 0; i < this.nFlags.length; i++) {
+      if (this.nFlags[i].has(NF.Selected)) {
+        this.setFlag(i, NF.Selected, false);
+      }
+    }
+    this.selCount = 0;
+  }
+  void select(int n, bool on) {
+    if (this.has(n, NF.Selected) != on) {
+      this.setFlag(n, NF.Selected, on);
+      this.selCount = this.selCount + if (on) { 1 } else { -1 };
+    }
+  }
+  void setFocusSelect(int n) {
+    this.clearSelection();
+    if (n >= 0) {
+      this.select(n, true);
+    }
+    this.focus = n;
+    this.anchor = n;
+    this.activeSegment = -1;
+  }
+  int[] selection() {
+    int[] out = [];
+    for (int r = 0; r < this.rows.length; r++) {
+      int n = this.rows[r].node;
+      if (n >= 0 && this.has(n, NF.Selected)) {
+        out.push(n);
+      }
+    }
+    if (out.length == 0 && this.focus >= 0) {
+      out.push(this.focus);
+    }
+    return out;
+  }
+  // The selection the context menu and commands act on: the focused node joins the selection
+  // only when it's part of it (upstream getContext).
+  int[] contextNodes(int n) {
+    if (n >= 0 && this.has(n, NF.Selected)) {
+      return this.selection();
+    }
+    if (n >= 0) {
+      return [n];
+    }
+    return [];
+  }
+  void selectRange(int toRow) {
+    int from = if (this.anchor >= 0 && this.nRow[this.anchor] >= 0) { this.nRow[this.anchor] } else { toRow };
+    this.clearSelection();
+    int a = if (from < toRow) { from } else { toRow };
+    int b = if (from < toRow) { toRow } else { from };
+    for (int r = a; r <= b; r++) {
+      int n = this.rows[r].node;
+      if (n >= 0) {
+        this.select(n, true);
+      }
+    }
+    this.focus = this.rows[toRow].node;
+  }
+  void reveal(int r) {
+    if (r < 0) {
+      return;
+    }
+    int top = r * ROW_H;
+    if (top < this.scrollTop) {
+      this.scrollTop = top;
+    } else if (top + ROW_H > this.scrollTop + this.viewH) {
+      this.scrollTop = top + ROW_H - this.viewH;
+    }
+    this.clampScroll();
+  }
+  void revealCenter(int r) {
+    int top = r * ROW_H;
+    if (top >= this.scrollTop && top + ROW_H <= this.scrollTop + this.viewH) {
+      return;
+    }
+    this.scrollTop = top - (this.viewH - ROW_H) / 2;
+    this.clampScroll();
+  }
+  void focusRow(int r, bool extend) {
+    if (r < 0 || r >= this.rows.length) {
+      return;
+    }
+    if (extend) {
+      this.selectRange(r);
+    } else {
+      this.setFocusSelect(this.rows[r].node);
+    }
+    this.reveal(r);
+    this.render();
+  }
+
+  // ---- open ------------------------------------------------------------------------------
+
+  void openNode(int n, bool pinned, bool preserveFocus, bool side) {
+    if (n < 0 || this.isDir(n)) {
+      return;
+    }
+    OpenOptions o = if (pinned) { pinnedOptions() } else { defaultOpenOptions() };
+    o.preserveFocus = preserveFocus;
+    o.sideBySide = side;
+    openFile(this.nPath[n], o);
+  }
+
+  // ---- events ----------------------------------------------------------------------------
+
+  int rowFromEvent(Event e) {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return -1;
+    }
+    HTMLElement te = t as JsValue as HTMLElement;
+    HTMLElement? rowEl = te.closest(".monaco-list-row");
+    if (rowEl == null) {
+      return -1;
+    }
+    HTMLElement re = rowEl as JsValue as HTMLElement;
+    if (!this.rowsEl.contains(re)) {
+      return -1;
+    }
+    string? di = re.getAttribute("data-index");
+    int r = globalThis.parseInt(di ?? "-1", 10) as JsValue as int;
+    if (r < 0 || r >= this.rows.length) {
+      return -1;
+    }
+    return r;
+  }
+  // The compressed segment under the event (-1 = none), and the node it stands for.
+  int segmentFromEvent(Event e, int r) {
+    HTMLElement? t = eventTarget(e);
+    if (t == null || r < 0) {
+      return -1;
+    }
+    HTMLElement te = t as JsValue as HTMLElement;
+    HTMLElement? a = te.closest("a.label-name");
+    if (a == null) {
+      return -1;
+    }
+    HTMLElement ae = a as JsValue as HTMLElement;
+    string? idx = ae.getAttribute("data-icon-label-index");
+    if (idx == null) {
+      return -1;
+    }
+    return globalThis.parseInt(idx, 10) as JsValue as int;
+  }
+  int segmentNode(int r, int seg) {
+    RowInfo ri = this.rows[r];
+    int n = ri.node;
+    for (int i = ri.chain - 1; i > seg; i--) {
+      n = this.nParent[n];
+    }
+    return n;
+  }
+
+  void wire(HTMLElement fclose) {
+    ExplorerView self = this;
+    HTMLElement list = this.list;
+    list.addEventListener("mousedown", (Event e) => { self.onMouseDown(asMouse(e), e); });
+    list.addEventListener("click", (Event e) => { self.onClick(asMouse(e), e); });
+    list.addEventListener("dblclick", (Event e) => { self.onDblClick(e); });
+    list.addEventListener("contextmenu", (Event e) => { self.onContextMenu(asMouse(e), e); });
+    list.addEventListener("keydown", (Event e) => { self.onKeyDown(asKey(e), e); });
+    list.addEventListener("wheel", (Event e) => { self.onWheel(asWheel(e), e); });
+    list.addEventListener("mouseenter", (Event e) => {
+      self.hovering = true;
+      self.renderScrollbar();
+    });
+    list.addEventListener("mouseleave", (Event e) => {
+      self.hovering = false;
+      self.renderScrollbar();
+    });
+    list.addEventListener("focus", (Event e) => {
+      self.domFocused = true;
+      list.classList.add("last-focused");
+      setContextBool("filesExplorerFocus", true);
+      setContextBool("explorerViewletFocus", true);
+      self.render();
+    });
+    list.addEventListener("blur", (Event e) => {
+      self.domFocused = false;
+      setContextBool("filesExplorerFocus", false);
+      setContextBool("explorerViewletFocus", false);
+      self.render();
+    });
+    list.addEventListener("dragstart", (Event e) => { self.onDragStart(asDrag(e), e); });
+    list.addEventListener("dragover", (Event e) => { self.onDragOver(asDrag(e), e); });
+    list.addEventListener("dragleave", (Event e) => { self.onDragLeave(asDrag(e)); });
+    list.addEventListener("drop", (Event e) => { self.onDrop(asDrag(e), e); });
+    list.addEventListener("dragend", (Event e) => { self.endDrag(); });
+    this.vslider.addEventListener("mousedown", (Event e) => { self.onSliderDown(asMouse(e), e); });
+    // clipboard through Electron's Edit menu roles
+    document.addEventListener("copy", (Event e) => {
+      if (document.activeElement == self.list) {
+        e.preventDefault();
+        self.clipboardOp(false);
+      }
+    });
+    document.addEventListener("cut", (Event e) => {
+      if (document.activeElement == self.list) {
+        e.preventDefault();
+        self.clipboardOp(true);
+      }
+    });
+    document.addEventListener("paste", (Event e) => {
+      if (document.activeElement == self.list) {
+        e.preventDefault();
+        self.pasteOp();
+      }
+    });
+    // edit input
+    this.input.addEventListener("keydown", (Event e) => { self.onInputKey(asKey(e), e); });
+    this.input.addEventListener("input", (Event e) => { self.validateInput(); });
+    this.input.addEventListener("blur", (Event e) => {
+      if (self.editKind != EditKind.None && !self.committing) {
+        self.finishEdit(self.editError.length == 0);
+      }
+    });
+    this.input.addEventListener("mousedown", (Event e) => { e.stopPropagation(); });
+    this.input.addEventListener("click", (Event e) => { e.stopPropagation(); });
+    this.input.addEventListener("dblclick", (Event e) => { e.stopPropagation(); });
+    // find widget
+    this.findWidget.addEventListener("mousedown", (Event e) => { e.stopPropagation(); });
+    this.findWidget.addEventListener("click", (Event e) => { e.stopPropagation(); });
+    this.findWidget.addEventListener("keydown", (Event e) => { e.stopPropagation(); });
+    this.findInput.addEventListener("input", (Event e) => { self.onFindChange(); });
+    this.findInput.addEventListener("keydown", (Event e) => { self.onFindKey(asKey(e), e); });
+    this.filterToggle.onChange((bool kb) => {
+      self.findFilter = self.filterToggle.checked();
+      self.findMode = if (self.findFilter) { FindMode.Filter } else { FindMode.Highlight };
+      self.findInput.setAttribute("placeholder", if (self.findFilter) { "Type to filter" } else { "Type to search" });
+      self.onFindChange();
+    });
+    this.fuzzyToggle.onChange((bool kb) => {
+      self.findFuzzy = self.fuzzyToggle.checked();
+      self.onFindChange();
+    });
+    fclose.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      self.closeFind();
+      self.list.focus();
+    });
+  }
+
+  void onMouseDown(MouseEvent m, Event e) {
+    if (m.button == 0 || m.button == 2) {
+      int r = this.rowFromEvent(e);
+      if (r >= 0) {
+        int seg = this.segmentFromEvent(e, r);
+        if (seg >= 0 && this.rows[r].chain > 1) {
+          this.activeSegment = seg;
+        }
+      }
+    }
+  }
+
+  void onClick(MouseEvent m, Event e) {
+    if (m.button != 0) {
+      return;
+    }
+    int r = this.rowFromEvent(e);
+    if (r < 0) {
+      // empty space clears focus and selection
+      HTMLElement? t = eventTarget(e);
+      if (t != null && (t as JsValue as HTMLElement).closest(".monaco-tree-type-filter") != null) {
+        return;
+      }
+      this.clearSelection();
+      this.focus = -1;
+      this.list.focus();
+      this.render();
+      return;
+    }
+    int n = this.rows[r].node;
+    if (n == PLACEHOLDER) {
+      return;
+    }
+    bool toggleSel = if (isMac()) { m.metaKey } else { m.ctrlKey };
+    if (m.shiftKey) {
+      this.selectRange(r);
+      this.list.focus();
+      this.render();
+      return;
+    }
+    if (toggleSel) {
+      this.select(n, !this.has(n, NF.Selected));
+      this.focus = n;
+      this.anchor = n;
+      this.list.focus();
+      this.render();
+      return;
+    }
+    int seg = this.segmentFromEvent(e, r);
+    this.setFocusSelect(n);
+    if (seg >= 0 && this.rows[r].chain > 1) {
+      this.activeSegment = seg;
+    }
+    this.list.focus();
+    if (this.isDir(n)) {
+      if (m.detail >= 2) {
+        this.render();
+        return;
+      }
+      HTMLElement? t = eventTarget(e);
+      bool onTwistie = t != null && (t as JsValue as HTMLElement).closest(".monaco-tl-twistie") != null;
+      // a click on a compressed segment toggles the whole row (upstream behaviour)
+      if (this.has(n, NF.Expanded)) {
+        this.collapse(n);
+      } else {
+        this.expand(n);
+      }
+      if (onTwistie) {
+        return;
+      }
+      return;
+    }
+    this.render();
+    // upstream ResourceNavigator.onPointer: every click but the second of a double click opens a preview
+    if (m.detail != 2) {
+      this.openNode(n, false, true, m.altKey || m.ctrlKey);
+    }
+  }
+
+  void onDblClick(Event e) {
+    int r = this.rowFromEvent(e);
+    if (r < 0) {
+      return;
+    }
+    int n = this.rows[r].node;
+    if (n >= 0 && !this.isDir(n)) {
+      this.openNode(n, true, false, false);
+    }
+  }
+
+  void onWheel(WheelEvent w, Event e) {
+    if (this.totalHeight() <= this.viewH) {
+      return;
+    }
+    e.preventDefault();
+    this.scrollTop = this.scrollTop + (globalThis.Math.round(w.deltaY) as JsValue as int);
+    this.clampScroll();
+    this.render();
+  }
+
+  void onSliderDown(MouseEvent m, Event e) {
+    e.preventDefault();
+    e.stopPropagation();
+    ExplorerView self = this;
+    float startY = m.clientY;
+    int startTop = this.scrollTop;
+    int total = this.totalHeight();
+    int vh = this.viewH;
+    int size = (vh * vh) / (if (total > 0) { total } else { 1 });
+    if (size < 20) {
+      size = 20;
+    }
+    this.vslider.classList.add("active");
+    func(Event)->void move = (Event ev) => {
+      MouseEvent mm = asMouse(ev);
+      float dy = mm.clientY - startY;
+      int track = if (vh - size > 0) { vh - size } else { 1 };
+      self.scrollTop = startTop + (globalThis.Math.round(dy * ((total - vh) as JsValue as float) / (track as JsValue as float)) as JsValue as int);
+      self.clampScroll();
+      self.render();
+    };
+    JsValue holder = object { up: null };
+    func(Event)->void up = (Event ev) => {
+      self.vslider.classList.remove("active");
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", holder.up as func(Event)->void);
+    };
+    holder.up = up as JsValue;
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  }
+
+  void onKeyDown(KeyboardEvent k, Event e) {
+    if (eventTarget(e) != null && (eventTarget(e) as JsValue as HTMLElement) != this.list) {
+      return;
+    }
+    string key = k.key;
+    int cur = if (this.focus >= 0) { this.nRow[this.focus] } else { -1 };
+    bool handled = true;
+    if (key == "ArrowDown") {
+      if (cur < 0) {
+        this.focusRow(0, false);
+      } else {
+        this.focusRow(cur + 1, k.shiftKey);
+      }
+    } else if (key == "ArrowUp") {
+      if (cur < 0) {
+        this.focusRow(this.rows.length - 1, false);
+      } else if (cur > 0) {
+        this.focusRow(cur - 1, k.shiftKey);
+      }
+    } else if (key == "Home") {
+      this.focusRow(0, k.shiftKey);
+    } else if (key == "End") {
+      this.focusRow(this.rows.length - 1, k.shiftKey);
+    } else if (key == "PageDown") {
+      int page = this.viewH / ROW_H;
+      int t = cur + page - 1;
+      if (t >= this.rows.length) {
+        t = this.rows.length - 1;
+      }
+      this.focusRow(t, k.shiftKey);
+    } else if (key == "PageUp") {
+      int page = this.viewH / ROW_H;
+      int t = cur - page + 1;
+      if (t < 0) {
+        t = 0;
+      }
+      this.focusRow(t, k.shiftKey);
+    } else if (key == "ArrowLeft") {
+      if (cur >= 0) {
+        int n = this.focus;
+        RowInfo ri = this.rows[cur];
+        if (ri.chain > 1 && this.activeSegment > 0) {
+          this.activeSegment = this.activeSegment - 1;
+          this.render();
+        } else if (this.isDir(n) && this.has(n, NF.Expanded)) {
+          this.collapse(n);
+        } else if (ri.parentRow >= 0) {
+          this.focusRow(ri.parentRow, false);
+        }
+      }
+    } else if (key == "ArrowRight") {
+      if (cur >= 0) {
+        int n = this.focus;
+        RowInfo ri = this.rows[cur];
+        int seg = if (this.activeSegment >= 0) { this.activeSegment } else { ri.chain - 1 };
+        if (ri.chain > 1 && seg < ri.chain - 1) {
+          this.activeSegment = seg + 1;
+          this.render();
+        } else if (this.isDir(n)) {
+          if (!this.has(n, NF.Expanded)) {
+            this.expand(n);
+          } else if (cur + 1 < this.rows.length && this.rows[cur + 1].parentRow == cur) {
+            this.focusRow(cur + 1, false);
+          }
+        }
+      }
+    } else if (key.length == 1 && !k.metaKey && !k.ctrlKey && !k.altKey && key != " ") {
+      this.typeNavigate(key);
+    } else {
+      handled = false;
+    }
+    if (handled) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
+
+  // Type navigation: printable keys build a prefix and focus the next matching row.
+  void typeNavigate(string ch) {
+    ExplorerView self = this;
+    if (this.typedTimer != 0) {
+      clearTimeout(this.typedTimer);
+    }
+    this.typed = this.typed + ch.toLowerCase();
+    this.typedTimer = setTimeout(() => {
+      self.typed = "";
+      self.typedTimer = 0;
+    }, 800);
+    int cur = if (this.focus >= 0) { this.nRow[this.focus] } else { -1 };
+    int start = if (this.typed.length == 1) { cur + 1 } else { if (cur < 0) { 0 } else { cur } };
+    for (int i = 0; i < this.rows.length; i++) {
+      int r = (start + i) % this.rows.length;
+      int n = this.rows[r].node;
+      if (n >= 0 && this.nName[n].toLowerCase().startsWith(this.typed)) {
+        this.focusRow(r, false);
+        return;
+      }
+    }
+  }
+
+  // ---- context menu ----------------------------------------------------------------------
+
+  void onContextMenu(MouseEvent m, Event e) {
+    e.preventDefault();
+    e.stopPropagation();
+    int r = this.rowFromEvent(e);
+    int n = -1;
+    if (r >= 0) {
+      n = this.rows[r].node;
+      int seg = this.segmentFromEvent(e, r);
+      if (seg >= 0 && this.rows[r].chain > 1) {
+        n = this.segmentNode(r, seg);
+      }
+      if (n == PLACEHOLDER) {
+        return;
+      }
+      if (!this.has(n, NF.Selected)) {
+        this.setFocusSelect(this.rows[r].node);
+      } else {
+        this.focus = this.rows[r].node;
+      }
+      this.render();
+    }
+    this.list.focus();
+    showContextMenu(this.menuFor(n), m.clientX as JsValue as int, m.clientY as JsValue as int);
+  }
+
+  MenuEntry entry(string label, string accel, func()->void run) {
+    MenuEntry m = menuItem(label, run);
+    m.accelerator = accel;
+    return m;
+  }
+
+  MenuEntry[] menuFor(int n) {
+    ExplorerView self = this;
+    int target = if (n >= 0) { n } else { this.root };
+    bool dir = this.isDir(target);
+    int[] nodes = this.contextNodes(n);
+    MenuEntry[] items = [];
+    if (dir) {
+      items.push(this.entry("New File...", "", () => { self.startNew(target, EditKind.NewFile); }));
+      items.push(this.entry("New Folder...", "", () => { self.startNew(target, EditKind.NewFolder); }));
+      items.push(menuSeparator());
+    } else {
+      items.push(this.entry("Open to the Side", "Ctrl+Enter", () => { self.openNode(target, true, false, true); }));
+      items.push(this.entry("Open With...", "", () => {
+        executeCommand("explorer.openWith", self.nPath[target] as JsValue);
+      }));
+      items.push(menuSeparator());
+    }
+    items.push(this.entry("Reveal in Finder", "Alt+Cmd+R", () => { self.revealInOS(nodes); }));
+    items.push(this.entry("Open in Integrated Terminal", "", () => {
+      string cwd = if (self.isDir(target)) { self.nPath[target] } else { dirname(self.nPath[target]) };
+      executeCommand("workbench.action.terminal.new", object { cwd: cwd });
+    }));
+    items.push(menuSeparator());
+    if (!dir) {
+      if (this.compareSource.length > 0 && this.compareSource != this.nPath[target]) {
+        items.push(this.entry("Compare with Selected", "", () => { self.compareWithSelected(target); }));
+      }
+      items.push(this.entry("Select for Compare", "", () => { self.compareSource = self.nPath[target]; }));
+      items.push(menuSeparator());
+    }
+    if (dir) {
+      items.push(this.entry("Find in Folder...", "Alt+Shift+F", () => {
+        string rel = relativePath(self.nPath[self.root], self.nPath[target]);
+        executeCommand("workbench.action.findInFiles", object { filesToInclude: rel });
+      }));
+      items.push(menuSeparator());
+    }
+    if (!dir) {
+      items.push(this.entry("Open Timeline", "", () => {
+        self.openNode(target, false, true, false);
+        executeCommand("files.openTimeline", null as JsValue);
+      }));
+      items.push(menuSeparator());
+    }
+    if (n >= 0) {
+      items.push(this.entry("Cut", "Cmd+X", () => { self.setClipboard(nodes, true); }));
+      items.push(this.entry("Copy", "Cmd+C", () => { self.setClipboard(nodes, false); }));
+    }
+    if (dir) {
+      MenuEntry paste = this.entry("Paste", "Cmd+V", () => { self.paste(target); });
+      paste.enabled = this.clipPaths.length > 0;
+      items.push(paste);
+    }
+    items.push(menuSeparator());
+    items.push(this.entry("Copy Path", "Alt+Cmd+C", () => { self.copyPaths(nodes, false); }));
+    items.push(this.entry("Copy Relative Path", "Alt+Shift+Cmd+C", () => { self.copyPaths(nodes, true); }));
+    if (n >= 0) {
+      items.push(menuSeparator());
+      items.push(this.entry("Rename...", "Enter", () => { self.startRename(n); }));
+      items.push(this.entry("Delete", "Cmd+Backspace", () => { self.deleteNodes(nodes, true); }));
+    }
+    return items;
+  }
+
+  // ---- commands (called from explorer.lil) -----------------------------------------------
+
+  int focusedOrRoot() {
+    if (this.focus >= 0) {
+      return this.focus;
+    }
+    return this.root;
+  }
+  // The folder new items go in: the focused folder, or the focused file's folder.
+  int newItemParent() {
+    int f = this.focus;
+    if (f < 0) {
+      return this.root;
+    }
+    if (this.isDir(f)) {
+      return f;
+    }
+    return this.nParent[f];
+  }
+  void cmdNewFile() {
+    if (this.root >= 0) {
+      this.startNew(this.newItemParent(), EditKind.NewFile);
+    }
+  }
+  void cmdNewFolder() {
+    if (this.root >= 0) {
+      this.startNew(this.newItemParent(), EditKind.NewFolder);
+    }
+  }
+  void cmdRename() {
+    if (this.focus >= 0) {
+      int n = this.focus;
+      int r = this.nRow[n];
+      if (r >= 0 && this.rows[r].chain > 1 && this.activeSegment >= 0) {
+        n = this.segmentNode(r, this.activeSegment);
+      }
+      this.startRename(n);
+    }
+  }
+  void cmdDelete(bool useTrash) {
+    int[] nodes = this.selection();
+    if (nodes.length > 0) {
+      this.deleteNodes(nodes, useTrash);
+    }
+  }
+  void cmdCopy() {
+    this.clipboardOp(false);
+  }
+  void cmdCut() {
+    this.clipboardOp(true);
+  }
+  void cmdPaste() {
+    this.pasteOp();
+  }
+  void clipboardOp(bool cut) {
+    float t = nowMs();
+    if (t - this.lastClipboardOp < 100.0) {
+      return;
+    }
+    this.lastClipboardOp = t;
+    int[] nodes = this.selection();
+    if (nodes.length > 0) {
+      this.setClipboard(nodes, cut);
+    }
+  }
+  void pasteOp() {
+    float t = nowMs();
+    if (t - this.lastClipboardOp < 100.0) {
+      return;
+    }
+    this.lastClipboardOp = t;
+    this.paste(this.newItemParent());
+  }
+  void cmdCopyPath(bool relative) {
+    this.copyPaths(this.selection(), relative);
+  }
+  void cmdReveal() {
+    this.revealInOS(this.selection());
+  }
+  void cmdOpenToSide() {
+    if (this.focus >= 0) {
+      this.openNode(this.focus, true, false, true);
+    }
+  }
+  void cmdOpenPreserveFocus() {
+    for (int n of this.selection()) {
+      if (!this.isDir(n)) {
+        this.openNode(n, false, true, false);
+      }
+    }
+  }
+  void cmdOpenAndPassFocus() {
+    int[] sel = this.selection();
+    for (int n of sel) {
+      if (!this.isDir(n)) {
+        this.openNode(n, true, false, false);
+      }
+    }
+  }
+  void cmdClear() {
+    if (this.findMode != FindMode.Closed) {
+      this.closeFind();
+      return;
+    }
+    this.clearSelection();
+    this.clearCut();
+    this.render();
+  }
+  void cmdSelectAll() {
+    this.clearSelection();
+    for (int r = 0; r < this.rows.length; r++) {
+      int n = this.rows[r].node;
+      if (n >= 0) {
+        this.select(n, true);
+      }
+    }
+    this.render();
+  }
+  void focusList() {
+    this.list.focus();
+    if (this.focus < 0 && this.rows.length > 0) {
+      this.focus = this.rows[0].node;
+      this.render();
+    }
+  }
+  async void refresh() {
+    if (this.root < 0) {
+      return;
+    }
+    await this.refreshTree(this.root);
+    this.refreshRows();
+  }
+  async bool refreshTree(int n) {
+    await this.resolve(n);
+    for (int k of this.nKids[n]) {
+      if (this.isDir(k) && this.has(k, NF.Resolved) && !this.has(k, NF.Dead)) {
+        await this.refreshTree(k);
+      }
+    }
+    return true;
+  }
+  void collapseAll() {
+    for (int i = 0; i < this.nFlags.length; i++) {
+      if (i != this.root && this.nFlags[i].has(NF.Expanded)) {
+        this.setFlag(i, NF.Expanded, false);
+      }
+    }
+    this.scrollTop = 0;
+    this.refreshRows();
+  }
+
+  // ---- reveal the active file ------------------------------------------------------------
+
+  async void revealPath(string path, bool focusDom) {
+    if (this.root < 0 || path.length == 0) {
+      return;
+    }
+    string rootPath = this.nPath[this.root];
+    if (!path.startsWith(rootPath + "/")) {
+      return;
+    }
+    string[] parts = path.slice(rootPath.length + 1).split("/");
+    int cur = this.root;
+    for (int i = 0; i < parts.length; i++) {
+      if (!this.has(cur, NF.Resolved)) {
+        await this.resolve(cur);
+      }
+      int next = -1;
+      for (int k of this.nKids[cur]) {
+        if (this.nName[k] == parts[i]) {
+          next = k;
+          break;
+        }
+      }
+      if (next < 0) {
+        return;
+      }
+      if (i < parts.length - 1) {
+        this.setFlag(next, NF.Expanded, true);
+      }
+      cur = next;
+    }
+    this.refreshRows();
+    this.setFocusSelect(cur);
+    this.revealCenter(this.nRow[cur]);
+    this.render();
+    if (focusDom) {
+      this.list.focus();
+    }
+  }
+
+  // ---- inline edit (rename / new) --------------------------------------------------------
+
+  void startRename(int n) {
+    if (n < 0 || n == this.root) {
+      return;
+    }
+    this.cancelEdit();
+    this.editKind = EditKind.Rename;
+    this.editNode = n;
+    this.input.value = this.nName[n];
+    this.input.className = "input";
+    this.editError = "";
+    this.selectCycle = 0;
+    this.refreshRows();
+    int r = this.nRow[n];
+    this.reveal(r);
+    this.render();
+    this.input.focus();
+    string name = this.nName[n];
+    int dot = name.lastIndexOf(".");
+    if (!this.isDir(n) && dot > 0) {
+      this.input.setSelectionRange(0, dot);
+    } else {
+      this.input.select();
+    }
+    this.styleInput();
+  }
+
+  async void startNew(int parent, EditKind kind) {
+    if (parent < 0) {
+      return;
+    }
+    this.cancelEdit();
+    if (parent != this.root && !this.has(parent, NF.Expanded)) {
+      await this.expand(parent);
+    } else if (!this.has(parent, NF.Resolved)) {
+      await this.resolve(parent);
+    }
+    this.editKind = kind;
+    this.editNode = parent;
+    this.input.value = "";
+    this.input.className = "input empty";
+    this.editError = "";
+    this.refreshRows();
+    int r = this.placeholderRow();
+    this.reveal(r);
+    this.render();
+    this.input.focus();
+    this.styleInput();
+  }
+
+  int placeholderRow() {
+    for (int r = 0; r < this.rows.length; r++) {
+      if (this.rows[r].node == PLACEHOLDER) {
+        return r;
+      }
+    }
+    return -1;
+  }
+
+  void onInputKey(KeyboardEvent k, Event e) {
+    e.stopPropagation();
+    if (k.key == "Enter") {
+      e.preventDefault();
+      this.validateInput();
+      if (this.editError.length == 0) {
+        this.finishEdit(true);
+      }
+    } else if (k.key == "Escape") {
+      e.preventDefault();
+      this.finishEdit(false);
+    } else if (k.key == "F2" && this.editKind == EditKind.Rename) {
+      e.preventDefault();
+      // cycle: stem -> whole name -> extension
+      string v = this.input.value;
+      int dot = v.lastIndexOf(".");
+      this.selectCycle = (this.selectCycle + 1) % 3;
+      if (dot <= 0) {
+        this.input.select();
+      } else if (this.selectCycle == 1) {
+        this.input.setSelectionRange(0, v.length);
+      } else if (this.selectCycle == 2) {
+        this.input.setSelectionRange(dot + 1, v.length);
+      } else {
+        this.input.setSelectionRange(0, dot);
+      }
+    }
+  }
+
+  void validateInput() {
+    string v = this.input.value;
+    toggleClass(this.input, "empty", v.length == 0);
+    string err = "";
+    string name = v.trim();
+    int parent = if (this.editKind == EditKind.Rename) { this.nParent[this.editNode] } else { this.editNode };
+    if (name.length == 0) {
+      err = "A file or folder name must be provided.";
+    } else if (parent >= 0) {
+      string first = name.split("/")[0];
+      for (int k of this.nKids[parent]) {
+        if (this.editKind == EditKind.Rename && k == this.editNode) {
+          continue;
+        }
+        if (this.nName[k].toLowerCase() == first.toLowerCase() && (first != name || true)) {
+          if (first == name || !this.isDir(k)) {
+            err = `A file or folder **${first}** already exists at this location. Please choose a different name.`;
+          }
+        }
+      }
+    }
+    if (this.editKind == EditKind.Rename && name == this.nName[this.editNode]) {
+      err = "";
+    }
+    this.editError = err;
+    this.styleInput();
+    // keep the edited label's icon in step with the typed name
+    int r = if (this.editKind == EditKind.Rename) { this.nRow[this.editNode] } else { this.placeholderRow() };
+    if (r >= 0) {
+      for (RowTpl t of this.pool) {
+        if (t.shown == r) {
+          this.renderEditRow(t, r, if (this.editKind == EditKind.Rename) { this.editNode } else { PLACEHOLDER });
+        }
+      }
+    }
+  }
+
+  void styleInput() {
+    if (this.editError.length > 0) {
+      this.inputBox.className = "monaco-inputbox synthetic-focus error";
+      this.inputBox.style.setProperty("border", "1px solid var(--vscode-inputValidation-errorBorder)");
+      this.showMessage();
+    } else {
+      this.inputBox.className = "monaco-inputbox idle synthetic-focus";
+      this.inputBox.style.setProperty("border", "1px solid var(--vscode-input-border, transparent)");
+      hideContextView();
+    }
+  }
+
+  void showMessage() {
+    ExplorerView self = this;
+    string text = this.editError;
+    HTMLElement box = this.inputBox;
+    showContextView(ContextViewDelegate{
+      getAnchor: () => anchorOfElement(box),
+      render: (HTMLElement container) => {
+        HTMLElement c = div(container, "monaco-inputbox-container");
+        HTMLElement m = div(c, "monaco-inputbox-message error");
+        m.setAttribute("style", "border: 1px solid var(--vscode-inputValidation-errorBorder); background-color: var(--vscode-inputValidation-errorBackground); color: var(--vscode-inputValidation-errorForeground);");
+        string[] parts = text.split("**");
+        for (int i = 0; i < parts.length; i++) {
+          if (i % 2 == 1) {
+            HTMLElement b = append(m, el("b", ""));
+            b.textContent = parts[i];
+          } else {
+            (m as JsValue).append(parts[i]);
+          }
+        }
+        float w = box.getBoundingClientRect().width;
+        c.style.width = `${w as JsValue as int}px`;
+      },
+      anchorAlignment: 0,
+      anchorPosition: 0
+    });
+  }
+
+  void cancelEdit() {
+    if (this.editKind != EditKind.None) {
+      this.finishEdit(false);
+    }
+  }
+
+  async void finishEdit(bool commit) {
+    if (this.editKind == EditKind.None) {
+      return;
+    }
+    this.committing = true;
+    EditKind kind = this.editKind;
+    int node = this.editNode;
+    string name = this.input.value.trim();
+    hideContextView();
+    this.editKind = EditKind.None;
+    this.editNode = -1;
+    this.editError = "";
+    this.editLabel.remove();
+    this.refreshRows();
+    this.list.focus();
+    this.committing = false;
+    if (!commit || name.length == 0) {
+      return;
+    }
+    if (kind == EditKind.Rename) {
+      if (name == this.nName[node]) {
+        return;
+      }
+      string from = this.nPath[node];
+      string to = joinPath(dirname(from), name);
+      bool ok = await rename(from, to);
+      int parent = this.nParent[node];
+      await this.resolve(parent);
+      this.refreshRows();
+      int nn = this.nodeOf(to);
+      if (nn >= 0) {
+        this.setFocusSelect(nn);
+        this.reveal(this.nRow[nn]);
+        this.render();
+      }
+      return;
+    }
+    // new file / folder, "a/b/c" creates the folders on the way
+    string base = this.nPath[node];
+    string[] parts = name.split("/");
+    string path = base;
+    for (int i = 0; i < parts.length; i++) {
+      if (parts[i].length == 0) {
+        continue;
+      }
+      path = joinPath(path, parts[i]);
+      bool last = i == parts.length - 1;
+      if (!last || kind == EditKind.NewFolder) {
+        await mkdir(path);
+      } else {
+        await writeFile(path, "");
+      }
+    }
+    await this.revealCreated(node, path);
+    if (kind == EditKind.NewFile) {
+      OpenOptions o = pinnedOptions();
+      openFile(path, o);
+    }
+  }
+
+  async bool revealCreated(int parent, string path) {
+    await this.resolve(parent);
+    this.refreshRows();
+    await this.revealPathAsync(path);
+    return true;
+  }
+  async bool revealPathAsync(string path) {
+    this.revealPath(path, true);
+    return true;
+  }
+
+  // ---- delete ----------------------------------------------------------------------------
+
+  // Drops nodes whose ancestor is also in the list (upstream distinctParents).
+  int[] distinct(int[] nodes) {
+    int[] out = [];
+    for (int n of nodes) {
+      bool inner = false;
+      for (int m of nodes) {
+        if (m != n && this.isAncestorOf(m, n)) {
+          inner = true;
+        }
+      }
+      if (!inner && n != this.root) {
+        out.push(n);
+      }
+    }
+    return out;
+  }
+
+  string fileNamesMessage(int[] nodes) {
+    string[] lines = [];
+    int max = 10;
+    for (int i = 0; i < nodes.length && i < max; i++) {
+      lines.push(this.nName[nodes[i]]);
+    }
+    if (nodes.length > max) {
+      if (nodes.length - max == 1) {
+        lines.push("...1 additional file not shown");
+      } else {
+        lines.push(`...${nodes.length - max} additional files not shown`);
+      }
+    }
+    lines.push("");
+    return lines.join("\n");
+  }
+
+  async void deleteNodes(int[] input, bool useTrash) {
+    int[] nodes = this.distinct(input);
+    if (nodes.length == 0) {
+      return;
+    }
+    bool confirm = configBool("explorer.confirmDelete", true);
+    if (confirm) {
+      bool anyDir = false;
+      bool anyFile = false;
+      for (int n of nodes) {
+        if (this.isDir(n)) {
+          anyDir = true;
+        } else {
+          anyFile = true;
+        }
+      }
+      string message = "";
+      string detail = "";
+      if (useTrash) {
+        if (anyDir && anyFile) {
+          message = `Are you sure you want to delete the following ${nodes.length} files/directories and their contents?`;
+          detail = this.fileNamesMessage(nodes);
+        } else if (nodes.length > 1) {
+          message = if (anyDir) { `Are you sure you want to delete the following ${nodes.length} directories and their contents?` } else { `Are you sure you want to delete the following ${nodes.length} files?` };
+          detail = this.fileNamesMessage(nodes);
+        } else if (anyDir) {
+          message = `Are you sure you want to delete '${this.nName[nodes[0]]}' and its contents?`;
+        } else {
+          message = `Are you sure you want to delete '${this.nName[nodes[0]]}'?`;
+        }
+        if (detail.length > 0) {
+          detail = detail + "\n";
+        }
+        detail = detail + if (nodes.length > 1) { "You can restore these files from the Trash." } else { "You can restore this file from the Trash." };
+      } else {
+        if (nodes.length > 1) {
+          message = `Are you sure you want to permanently delete the following ${nodes.length} files?`;
+          detail = this.fileNamesMessage(nodes);
+        } else if (anyDir) {
+          message = `Are you sure you want to permanently delete '${this.nName[nodes[0]]}' and its contents?`;
+        } else {
+          message = `Are you sure you want to permanently delete '${this.nName[nodes[0]]}'?`;
+        }
+        detail = detail + if (anyDir) { "This action is irreversible!" } else { if (nodes.length > 1) { "You can restore these files using the Undo command." } else { "You can restore this file using the Undo command." } };
+      }
+      string button = if (useTrash) { "Move to Trash" } else { "Delete" };
+      JsValue choice = await invoke("window.messageBox", object { type: "question", message: message, detail: detail, buttons: [button, "Cancel"] as JsValue, defaultId: 0, cancelId: 1 });
+      if ((choice as JsValue as int) != 0) {
+        return;
+      }
+    }
+    // focus moves to the row after the deleted ones (upstream: next sibling, else previous)
+    int lastRow = -1;
+    for (int n of nodes) {
+      int r = this.nRow[n];
+      if (r > lastRow) {
+        lastRow = r;
+      }
+    }
+    int[] parents = [];
+    for (int n of nodes) {
+      if (useTrash) {
+        await trash(this.nPath[n]);
+      } else {
+        await invoke("fs.delete", this.nPath[n] as JsValue);
+      }
+      int p = this.nParent[n];
+      if (!parents.includes(p)) {
+        parents.push(p);
+      }
+    }
+    int nextFocus = -1;
+    for (int r = lastRow + 1; r < this.rows.length; r++) {
+      int cand = this.rows[r].node;
+      bool gone = false;
+      for (int n of nodes) {
+        if (cand >= 0 && this.isAncestorOf(n, cand)) {
+          gone = true;
+        }
+      }
+      if (!gone && cand >= 0) {
+        nextFocus = cand;
+        break;
+      }
+    }
+    for (int p of parents) {
+      await this.resolve(p);
+    }
+    this.clearSelection();
+    if (nextFocus >= 0 && !this.has(nextFocus, NF.Dead)) {
+      this.setFocusSelect(nextFocus);
+    } else {
+      this.focus = -1;
+    }
+    this.refreshRows();
+    this.list.focus();
+  }
+
+  // ---- clipboard -------------------------------------------------------------------------
+
+  void clearCut() {
+    for (int i = 0; i < this.nFlags.length; i++) {
+      if (this.nFlags[i].has(NF.Cut)) {
+        this.setFlag(i, NF.Cut, false);
+      }
+    }
+  }
+  void setClipboard(int[] nodes, bool cut) {
+    this.clearCut();
+    this.clipPaths = [];
+    for (int n of this.distinct(nodes)) {
+      this.clipPaths.push(this.nPath[n]);
+      if (cut) {
+        this.setFlag(n, NF.Cut, true);
+      }
+    }
+    this.clipCut = cut;
+    setContextBool("explorerResourceCut", cut);
+    setContextBool("fileCopied", true);
+    this.render();
+  }
+
+  async void paste(int target) {
+    if (target < 0 || this.clipPaths.length == 0) {
+      return;
+    }
+    int folder = if (this.isDir(target)) { target } else { this.nParent[target] };
+    if (!this.has(folder, NF.Resolved)) {
+      await this.resolve(folder);
+    }
+    string dir = this.nPath[folder];
+    string[] created = [];
+    string[] sources = this.clipPaths;
+    bool cut = this.clipCut;
+    for (string src of sources) {
+      int sn = this.nodeOf(src);
+      bool srcDir = if (sn >= 0) { this.isDir(sn) } else { false };
+      string name = basename(src);
+      if (cut) {
+        if (dirname(src) == dir || (dir + "/").startsWith(src + "/")) {
+          continue;
+        }
+        string to = joinPath(dir, name);
+        await rename(src, to);
+        created.push(to);
+        int sp = if (sn >= 0) { this.nParent[sn] } else { -1 };
+        if (sp >= 0) {
+          await this.resolve(sp);
+        }
+      } else {
+        string to = joinPath(dir, name);
+        int k = 1;
+        while (this.childNamed(folder, basename(to)) >= 0) {
+          to = joinPath(dir, incrementName(name, srcDir, k));
+          k = k + 1;
+        }
+        await copyPath(src, to);
+        created.push(to);
+      }
+    }
+    if (cut) {
+      this.clipPaths = [];
+      this.clipCut = false;
+      this.clearCut();
+      setContextBool("explorerResourceCut", false);
+    }
+    await this.resolve(folder);
+    if (folder != this.root) {
+      this.setFlag(folder, NF.Expanded, true);
+    }
+    this.refreshRows();
+    this.clearSelection();
+    int lastNode = -1;
+    for (string p of created) {
+      int n = this.nodeOf(p);
+      if (n >= 0) {
+        this.select(n, true);
+        lastNode = n;
+      }
+    }
+    if (lastNode >= 0) {
+      this.focus = lastNode;
+      this.anchor = lastNode;
+      this.reveal(this.nRow[lastNode]);
+    }
+    this.render();
+    if (created.length == 1 && lastNode >= 0 && !this.isDir(lastNode)) {
+      OpenOptions o = pinnedOptions();
+      o.preserveFocus = true;
+      openFile(created[0], o);
+    }
+  }
+
+  int childNamed(int folder, string name) {
+    for (int k of this.nKids[folder]) {
+      if (this.nName[k].toLowerCase() == name.toLowerCase()) {
+        return k;
+      }
+    }
+    return -1;
+  }
+
+  void copyPaths(int[] nodes, bool relative) {
+    string[] lines = [];
+    int[] list = if (nodes.length > 0) { nodes } else { [this.root] };
+    for (int n of list) {
+      string p = this.nPath[n];
+      lines.push(if (relative) { relativePath(this.nPath[this.root], p) } else { p });
+    }
+    navigator.clipboard.writeText(lines.join("\n"));
+  }
+
+  void revealInOS(int[] nodes) {
+    int[] list = if (nodes.length > 0) { nodes } else { [this.root] };
+    for (int n of list) {
+      invoke("shell.reveal", this.nPath[n] as JsValue);
+    }
+  }
+
+  async void compareWithSelected(int n) {
+    string left = this.compareSource;
+    string text = await readFile(left);
+    string name = basename(left) + " ↔ " + this.nName[n];
+    openDiff(new DiffInput("compare:" + left + "|" + this.nPath[n], name, text, this.nPath[n]), pinnedOptions());
+  }
+
+  // ---- drag and drop ---------------------------------------------------------------------
+
+  void onDragStart(DragEvent d, Event e) {
+    int r = this.rowFromEvent(e);
+    if (r < 0 || this.rows[r].node < 0) {
+      e.preventDefault();
+      return;
+    }
+    int n = this.rows[r].node;
+    int seg = this.segmentFromEvent(e, r);
+    if (seg >= 0 && this.rows[r].chain > 1) {
+      n = this.segmentNode(r, seg);
+    }
+    if (this.has(this.rows[r].node, NF.Selected)) {
+      this.dragNodes = this.distinct(this.selection());
+    } else {
+      this.dragNodes = [n];
+    }
+    if (d.dataTransfer != null) {
+      JsValue dt = d.dataTransfer as JsValue;
+      string[] uris = [];
+      for (int m of this.dragNodes) {
+        uris.push("file://" + this.nPath[m]);
+      }
+      dt.setData("text/plain", this.nPath[this.dragNodes[0]]);
+      dt.setData("ResourceURLs", JSON.stringify(uris));
+      dt.effectAllowed = "copyMove";
+      HTMLElement img = el("div", "monaco-drag-image " + LIST_ID);
+      img.textContent = if (this.dragNodes.length == 1) { this.nName[this.dragNodes[0]] } else { "" + this.dragNodes.length };
+      document.body.appendChild(img);
+      dt.setDragImage(img, -10, -10);
+      setTimeout(() => { img.remove(); }, 0);
+    }
+    this.list.classList.add("dragging");
+  }
+
+  // The folder a drop at this row lands in: the row's folder, a file's parent, the root on empty space.
+  int dropFolderFor(Event e) {
+    int r = this.rowFromEvent(e);
+    if (r < 0) {
+      return this.root;
+    }
+    int n = this.rows[r].node;
+    if (n == PLACEHOLDER) {
+      return -1;
+    }
+    int seg = this.segmentFromEvent(e, r);
+    if (seg >= 0 && this.rows[r].chain > 1) {
+      return this.segmentNode(r, seg);
+    }
+    if (this.isDir(n)) {
+      return n;
+    }
+    return this.nParent[n];
+  }
+
+  bool canDrop(int target, bool copy) {
+    if (target < 0) {
+      return false;
+    }
+    if (this.dragNodes.length == 0) {
+      return true; // external files
+    }
+    for (int n of this.dragNodes) {
+      if (this.isAncestorOf(n, target)) {
+        return false;
+      }
+      if (!copy && this.nParent[n] == target) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool inDropFeedback(int n) {
+    int t = this.dropTarget;
+    if (t < 0 || t == this.root) {
+      return false;
+    }
+    return this.isAncestorOf(t, n) || this.chainContains(n, t);
+  }
+  bool chainContains(int rowNode, int t) {
+    int r = this.nRow[rowNode];
+    if (r < 0) {
+      return false;
+    }
+    RowInfo ri = this.rows[r];
+    int c = ri.node;
+    for (int i = 0; i < ri.chain; i++) {
+      if (c == t) {
+        return true;
+      }
+      c = this.nParent[c];
+    }
+    return false;
+  }
+
+  void onDragOver(DragEvent d, Event e) {
+    bool copy = d.altKey;
+    int target = this.dropFolderFor(e);
+    int r = this.rowFromEvent(e);
+    HTMLElement? seg = null;
+    if (r >= 0 && this.rows[r].chain > 1) {
+      int si = this.segmentFromEvent(e, r);
+      if (si >= 0 && si < this.rows[r].chain - 1) {
+        HTMLElement? t = eventTarget(e);
+        if (t != null) {
+          seg = (t as JsValue as HTMLElement).closest("a.label-name");
+        }
+      }
+    }
+    if (!this.canDrop(target, copy)) {
+      if (d.dataTransfer != null) {
+        (d.dataTransfer as JsValue).dropEffect = "none";
+      }
+      this.setDropTarget(-1, null);
+      return;
+    }
+    e.preventDefault();
+    if (d.dataTransfer != null) {
+      (d.dataTransfer as JsValue).dropEffect = if (copy) { "copy" } else { "move" };
+    }
+    this.setDropTarget(target, seg);
+    // auto expand a collapsed folder after hovering it
+    if (target >= 0 && target != this.root && !this.has(target, NF.Expanded)) {
+      if (this.expandCandidate != target) {
+        if (this.expandTimer != 0) {
+          clearTimeout(this.expandTimer);
+        }
+        this.expandCandidate = target;
+        ExplorerView self = this;
+        this.expandTimer = setTimeout(() => {
+          self.expandTimer = 0;
+          if (self.dropTarget == target) {
+            self.expand(target);
+          }
+        }, 500);
+      }
+    } else {
+      this.expandCandidate = -1;
+    }
+  }
+
+  void setDropTarget(int target, HTMLElement? seg) {
+    if (this.dropTarget == target && this.dropSegment == seg) {
+      return;
+    }
+    this.dropTarget = target;
+    this.dropSegment = seg;
+    toggleClass(this.list, "drop-target", target >= 0 && target == this.root);
+    this.render();
+  }
+
+  void onDragLeave(DragEvent d) {
+    JsValue related = (d as JsValue).relatedTarget;
+    if (related.truthy() && this.list.contains(related as HTMLElement)) {
+      return;
+    }
+    this.setDropTarget(-1, null);
+  }
+
+  void endDrag() {
+    this.dragNodes = [];
+    this.list.classList.remove("dragging");
+    if (this.expandTimer != 0) {
+      clearTimeout(this.expandTimer);
+      this.expandTimer = 0;
+    }
+    this.expandCandidate = -1;
+    this.setDropTarget(-1, null);
+  }
+
+  async void onDrop(DragEvent d, Event e) {
+    e.preventDefault();
+    bool copy = d.altKey;
+    int target = this.dropFolderFor(e);
+    int[] nodes = this.dragNodes;
+    string[] external = [];
+    if (nodes.length == 0 && d.dataTransfer != null) {
+      JsValue files = (d.dataTransfer as JsValue).files;
+      int count = files.length as JsValue as int;
+      for (int i = 0; i < count; i++) {
+        JsValue p = files[i].path;
+        if (p.truthy()) {
+          external.push(p as string);
+        }
+      }
+    }
+    this.endDrag();
+    if (!this.canDrop(target, copy) || (nodes.length == 0 && external.length == 0)) {
+      return;
+    }
+    string dir = this.nPath[target];
+    if (nodes.length > 0 && !copy && configBool("explorer.confirmDragAndDrop", true)) {
+      string tname = this.nName[target];
+      string message = if (nodes.length > 1) { `Are you sure you want to move the following ${nodes.length} files into '${tname}'?` } else { `Are you sure you want to move '${this.nName[nodes[0]]}' into '${tname}'?` };
+      string detail = if (nodes.length > 1) { this.fileNamesMessage(nodes) } else { "" };
+      JsValue choice = await invoke("window.messageBox", object { type: "question", message: message, detail: detail, buttons: ["Move", "Cancel"] as JsValue, defaultId: 0, cancelId: 1 });
+      if ((choice as JsValue as int) != 0) {
+        return;
+      }
+    }
+    string[] moved = [];
+    int[] parents = [];
+    for (int n of nodes) {
+      string src = this.nPath[n];
+      string to = joinPath(dir, this.nName[n]);
+      if (copy) {
+        int k = 1;
+        while (this.childNamed(target, basename(to)) >= 0) {
+          to = joinPath(dir, incrementName(this.nName[n], this.isDir(n), k));
+          k = k + 1;
+        }
+        await copyPath(src, to);
+      } else {
+        await rename(src, to);
+        int p = this.nParent[n];
+        if (!parents.includes(p)) {
+          parents.push(p);
+        }
+      }
+      moved.push(to);
+    }
+    for (string src of external) {
+      string to = joinPath(dir, basename(src));
+      await copyPath(src, to);
+      moved.push(to);
+    }
+    for (int p of parents) {
+      await this.resolve(p);
+    }
+    await this.resolve(target);
+    if (target != this.root) {
+      this.setFlag(target, NF.Expanded, true);
+    }
+    this.refreshRows();
+    this.clearSelection();
+    for (string p of moved) {
+      int n = this.nodeOf(p);
+      if (n >= 0) {
+        this.select(n, true);
+        this.focus = n;
+      }
+    }
+    this.render();
+  }
+
+  // ---- find widget -----------------------------------------------------------------------
+
+  void openFind() {
+    if (this.root < 0) {
+      return;
+    }
+    if (this.findMode == FindMode.Closed) {
+      this.findMode = if (this.findFilter) { FindMode.Filter } else { FindMode.Highlight };
+    }
+    if (!this.findAttached) {
+      this.list.appendChild(this.findWidget);
+      this.findAttached = true;
+    }
+    this.findInput.focus();
+    this.findInput.select();
+    this.onFindChange();
+  }
+
+  void closeFind() {
+    if (this.findMode == FindMode.Closed) {
+      return;
+    }
+    this.findMode = FindMode.Closed;
+    this.findInput.value = "";
+    if (this.findAttached) {
+      this.findWidget.remove();
+      this.findAttached = false;
+    }
+    hideContextView();
+    this.refreshRows();
+  }
+
+  void onFindChange() {
+    this.refreshRows();
+    string q = this.findInput.value;
+    bool any = false;
+    if (q.length > 0) {
+      for (int r = 0; r < this.rows.length; r++) {
+        int n = this.rows[r].node;
+        if (n >= 0 && this.matches(this.nName[n]).length > 0) {
+          any = true;
+          break;
+        }
+      }
+    }
+    // upstream: a warning message under the input when nothing matches
+    if (q.length > 0 && !any) {
+      this.findBox.className = "monaco-inputbox warning";
+      this.findBox.style.setProperty("border", "1px solid var(--vscode-inputValidation-warningBorder)");
+      HTMLElement box = this.findBox;
+      showContextView(ContextViewDelegate{
+        getAnchor: () => anchorOfElement(box),
+        render: (HTMLElement container) => {
+          HTMLElement c = div(container, "monaco-inputbox-container");
+          HTMLElement m = div(c, "monaco-inputbox-message warning");
+          m.setAttribute("style", "border: 1px solid var(--vscode-inputValidation-warningBorder); background-color: var(--vscode-inputValidation-warningBackground); color: var(--vscode-inputValidation-warningForeground);");
+          m.textContent = "No results found.";
+          c.style.width = `${box.getBoundingClientRect().width as JsValue as int}px`;
+        },
+        anchorAlignment: 0,
+        anchorPosition: 0
+      });
+    } else {
+      this.findBox.className = "monaco-inputbox idle";
+      this.findBox.style.setProperty("border", "1px solid var(--vscode-input-border, transparent)");
+      hideContextView();
+    }
+    // focus the first match (upstream: findWidget focuses the next matching element)
+    if (q.length > 0) {
+      for (int r = 0; r < this.rows.length; r++) {
+        int n = this.rows[r].node;
+        if (n >= 0 && this.matches(this.nName[n]).length > 0) {
+          this.focus = n;
+          this.reveal(r);
+          break;
+        }
+      }
+      this.render();
+    }
+  }
+
+  void onFindKey(KeyboardEvent k, Event e) {
+    if (k.key == "Enter" || k.key == "ArrowDown") {
+      e.preventDefault();
+      if (this.focus >= 0) {
+        this.setFocusSelect(this.focus);
+        this.render();
+      }
+      this.list.focus();
+    } else if (k.key == "Escape") {
+      e.preventDefault();
+      this.closeFind();
+      this.list.focus();
+    }
+  }
+
+  // ---- file watcher ----------------------------------------------------------------------
+
+  void onFileChanged(string path) {
+    if (this.root < 0) {
+      return;
+    }
+    string dir = dirname(path);
+    if (!this.pendingDirs.includes(dir)) {
+      this.pendingDirs.push(dir);
+    }
+    if (this.watchTimer != 0) {
+      return;
+    }
+    ExplorerView self = this;
+    this.watchTimer = setTimeout(() => {
+      self.watchTimer = 0;
+      self.flushChanges();
+    }, 100);
+  }
+
+  async void flushChanges() {
+    string[] dirs = this.pendingDirs;
+    this.pendingDirs = [];
+    bool any = false;
+    for (string d of dirs) {
+      int n = this.nodeOf(d);
+      if (n >= 0 && this.has(n, NF.Resolved)) {
+        await this.resolve(n);
+        any = true;
+      }
+    }
+    if (any && this.editKind == EditKind.None) {
+      this.refreshRows();
+    }
+  }
+}
