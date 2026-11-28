@@ -8,8 +8,10 @@ import { join } from "node:path";
 const [port = "9341", outPng = ".tmp/shot.png", pre = ""] = process.argv.slice(2);
 const electron = new URL("../node_modules/electron/dist/Electron.app/Contents/MacOS/Electron", import.meta.url).pathname;
 const ud = mkdtempSync(join(tmpdir(), "vscodelil-ud-"));
-const appArg = process.env.VSCODELIL_OUT ? join(process.env.VSCODELIL_OUT, "main.js") : ".";
-const child = spawn(electron, [appArg, `--remote-debugging-port=${port}`, `--user-data-dir=${ud}`], {
+// VSCODELIL_APP: a packaged .app to run instead of the dev build.
+const packaged = process.env.VSCODELIL_APP ? join(process.env.VSCODELIL_APP, "Contents/MacOS/Electron") : null;
+const appArg = process.env.VSCODELIL_OUT ? [join(process.env.VSCODELIL_OUT, "main.js")] : packaged ? [] : ["."];
+const child = spawn(packaged ?? electron, [...appArg, `--remote-debugging-port=${port}`, `--user-data-dir=${ud}`], {
   cwd: new URL("..", import.meta.url).pathname,
   env: { ...process.env, VSCODELIL_FOLDER: process.env.VSCODELIL_FOLDER ?? join(process.env.HOME, "vscodelil/.tmp/ref/ws"), VSCODELIL_WINDOW_SIZE: "1440x900" },
   stdio: ["ignore", "pipe", "pipe"],
