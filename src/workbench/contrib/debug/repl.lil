@@ -1,0 +1,171 @@
+// Debug Console (vs/workbench/contrib/debug/browser/repl.ts): the filter, find and clear
+// actions, the output tree and the input editor below it. There is no debug adapter here,
+// so the tree stays empty and the input is read-only, as upstream without a session.
+
+import { HTMLElement, Event, div } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { registerView, ViewPane, actionViewItems } from "../../views";
+import { registerCommand, registerKeybinding, executeCommand } from "../../../platform/commands";
+import { getMonaco, monacoReady, CodeEditor } from "../../../lib/monaco";
+import { FilterWidget } from "../markers/viewFilter";
+import { PanelList } from "../markers/panelList";
+
+string CONTAINER_ID = "workbench.panel.repl";
+string VIEW_ID = "workbench.panel.repl.view";
+string FILTER_ID = "workbench.actions.treeView.repl.filter";
+int INPUT_HEIGHT = 17;   // 12px font at 1.4em, rounded like the editor's line height
+
+class Repl {
+  ViewPane pane;
+  FilterWidget filter;
+  HTMLElement filterContainer;
+  HTMLElement replTree;
+  PanelList list;
+  HTMLElement inputWrapper;
+  HTMLElement inputHost;
+  CodeEditor? input = null;
+  bool filterInHeader = true;
+  bool hasLayout = false;
+  int width = 0;
+  int height = 0;
+  init(ViewPane pane) {
+    this.pane = pane;
+    Repl self = this;
+    this.filter = new FilterWidget("", "Filter (e.g. text, !exclude, \\escape)");
+    this.filterContainer = div(pane.body, "viewpane-filter-container");
+    HTMLElement repl = div(pane.body, "repl");
+    repl.setAttribute("style", "--vscode-repl-font-family: var(--monaco-monospace-font); --vscode-repl-font-size: 12px; --vscode-repl-font-size-for-twistie: 0.3999999999999986px; --vscode-repl-line-height: 1.4em;");
+    this.replTree = div(repl, "repl-tree monaco-mouse-cursor-text word-wrap");
+    this.list = new PanelList(this.replTree, "tree", "Debug Console", true, "list");
+    this.list.element.setAttribute("aria-multiselectable", "true");
+    this.inputWrapper = div(repl, "repl-input-wrapper");
+    this.inputWrapper.setAttribute("data-mode-id", "plaintext");
+    this.inputWrapper.setAttribute("style", `--editor-font-size: 12px; height: ${INPUT_HEIGHT}px;`);
+    // repl.ts writes the chevron's line height from the input's in a style element.
+    div(this.inputWrapper, "repl-input-chevron codicon codicon-debug-console-evaluation-prompt").style.lineHeight = `${INPUT_HEIGHT}px`;
+    this.inputHost = div(this.inputWrapper, "");
+    FilterWidget f = this.filter;
+    actionViewItems.set(FILTER_ID, (HTMLElement li) => {
+      li.appendChild(f.element);
+      f.layout(f.width);
+    });
+    this.updateActions();
+    pane.onLayout((int w, int h) => { self.layout(w, h); });
+    this.createInput();
+  }
+
+  async void createInput() {
+    await monacoReady();
+    CodeEditor ce = getMonaco().editor.create(this.inputHost, object {
+      model: getMonaco().editor.createModel("", "plaintext", getMonaco().Uri.parse("debug:replinput")),
+      automaticLayout: false,
+      fontSize: 12,
+      lineHeight: INPUT_HEIGHT,
+      readOnly: true,
+      wordWrap: "on",
+      overviewRulerLanes: 0,
+      glyphMargin: false,
+      lineNumbers: "off",
+      folding: false,
+      selectOnLineNumbers: false,
+      hideCursorInOverviewRuler: true,
+      selectionHighlight: false,
+      scrollbar: object { horizontal: "hidden", alwaysConsumeMouseWheel: false },
+      lineDecorationsWidth: 0,
+      overviewRulerBorder: false,
+      scrollBeyondLastLine: false,
+      renderLineHighlight: "none",
+      fixedOverflowWidgets: true,
+      dragAndDrop: false,
+      revealHorizontalRightPadding: 5,
+      minimap: object { enabled: false },
+      guides: object { indentation: false },
+      ariaLabel: "Debug Console"
+    });
+    this.input = ce;
+    if (this.hasLayout) {
+      this.layoutContent();
+    }
+  }
+
+  void updateActions() {
+    Repl self = this;
+    Action[] actions = [];
+    if (this.filterInHeader) {
+      Action fa = new Action(FILTER_ID, "Filter", "", () => {});
+      fa.cls = "viewpane-filter-container grow";
+      actions.push(fa);
+    }
+    Action find = new Action("repl.action.find", "Debug Console: Focus Find", "search", () => { self.list.element.focus(); });
+    find.keybinding = "⌥⌘F";
+    find.cls = "menu-entry";
+    actions.push(find);
+    Action clear = new Action("workbench.debug.panel.action.clearReplAction", "Clear Console", "debug-console-clear-all", () => { self.clear(); });
+    clear.keybinding = "⌘K";
+    clear.cls = "menu-entry";
+    actions.push(clear);
+    this.pane.setActions(actions, []);
+  }
+
+  void clear() {
+    this.list.rows.innerHTML = "";
+    this.list.setContentHeight(0);
+  }
+
+  void focusFilter() {
+    this.filter.focus();
+  }
+
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    bool inHeader = !(width < 600 && height > 100);
+    if (inHeader != this.filterInHeader || !this.hasLayout) {
+      this.filterInHeader = inHeader;
+      this.hasLayout = true;
+      if (!inHeader) {
+        this.filterContainer.appendChild(this.filter.element);
+      }
+      this.updateActions();
+    }
+    this.filter.layout(width);
+    this.layoutContent();
+  }
+
+  void layoutContent() {
+    int h = if (this.filterInHeader) { this.height } else { this.height - 44 };
+    int inputHeight = if (INPUT_HEIGHT < h) { INPUT_HEIGHT } else { h };
+    int treeHeight = h - inputHeight;
+    this.list.element.style.height = `${treeHeight}px`;
+    this.list.layout(this.width, treeHeight);
+    this.inputWrapper.style.height = `${inputHeight}px`;
+    CodeEditor? e = this.input;
+    if (e != null) {
+      CodeEditor ce = e;
+      ce.layout(object { width: this.width - 30, height: inputHeight });
+    }
+  }
+}
+
+Repl? repl = null;
+
+export void registerRepl() {
+  registerView(VIEW_ID, "Debug Console", CONTAINER_ID, "debug-console-view-icon", 0, (ViewPane pane) => {
+    repl = new Repl(pane);
+  });
+  registerCommand("repl.action.filter", "Debug Console: Focus Filter", "", (JsValue a) => {
+    executeCommand(CONTAINER_ID, null as JsValue);
+    Repl? r = repl;
+    if (r != null) {
+      Repl rr = r;
+      rr.focusFilter();
+    }
+  });
+  registerCommand("workbench.debug.panel.action.clearReplAction", "Clear Console", "Debug", (JsValue a) => {
+    Repl? r = repl;
+    if (r != null) {
+      Repl rr = r;
+      rr.clear();
+    }
+  });
+}

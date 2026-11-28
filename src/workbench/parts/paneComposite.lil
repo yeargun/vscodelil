@@ -7,7 +7,7 @@ import { Action, Toolbar, ActionBar } from "vscode-base/src/browser/ui/actionbar
 import { MenuEntry, showContextMenu, menuItem } from "vscode-base/src/browser/ui/contextmenu";
 import { Emitter } from "vscode-base/src/common/event";
 import { Part } from "../layout";
-import { ViewContainer, ContainerView, containersAt, viewContainers } from "../views";
+import { ViewContainer, ContainerView, containersAt, viewContainers, renderActionViewItems } from "../views";
 import { setContext, keybindingFor, labelForKey } from "../../platform/commands";
 
 export class PaneCompositePart {
@@ -47,12 +47,23 @@ export class PaneCompositePart {
     this.h2 = append(this.titleLabel, el("h2", ""));
     HTMLElement ta = div(this.title, "title-actions");
     this.titleActions = new Toolbar(ta, false, "toolbar");
+    if (location == "auxiliarybar") {
+      // the secondary side bar's title toolbar is responsive (paneCompositePart.ts)
+      ta.setAttribute("style", "min-width: 0px;");
+      this.titleActions.element.classList.add("responsive");
+      this.titleActions.element.classList.add("responsive-all");
+      this.titleActions.element.setAttribute("style", "--vscode-toolbar-action-min-width: 22px; min-width: 0px;");
+    }
     this.globalActionsEl = div(this.title, "global-actions");
     this.globalActions = new Toolbar(this.globalActionsEl, false, "toolbar");
     this.globalActions.bar.container.classList.add("highlight-toggled");
     this.content = div(root, "content");
     HTMLElement progress = div(this.content, "monaco-progress-container done");
     progress.setAttribute("role", "progressbar");
+    progress.setAttribute("aria-valuemin", "0");
+    progress.setAttribute("aria-label", "Progress");
+    progress.setAttribute("aria-hidden", "true");
+    progress.style.display = "none";
     div(progress, "progress-bit");
     HTMLElement emptyArea = div(this.content, "empty-pane-message-area");
     this.emptyMessage = div(emptyArea, "empty-pane-message");
@@ -63,6 +74,18 @@ export class PaneCompositePart {
   void setGlobalActions(Action[] actions) {
     this.globalActions.setActions(actions, []);
     toggleClass(this.globalActionsEl, "has-no-actions", actions.length == 0);
+    int i = 0;
+    for (Action a of actions) {
+      HTMLElement? l = a.labelEl;
+      if (l != null) {
+        l.removeAttribute("title");
+        l.tabIndex = if (i == 0) { 0 } else { -1 };
+        if (a.id.indexOf("toggleMaximized") >= 0) {
+          l.setAttribute("aria-pressed", "false");
+        }
+      }
+      i = i + 1;
+    }
   }
 
   // Panel / secondary side bar tabs: one per container at this location.
@@ -73,17 +96,28 @@ export class PaneCompositePart {
     ActionBar bar = this.tabs as JsValue as ActionBar;
     bar.clear();
     this.tabItems = new Map();
+    int shown = 0;
     for (ViewContainer c of containersAt(this.location)) {
+      // A secondary side bar container without views has no tab (an empty Chat container).
+      if (this.location == "auxiliarybar" && c.views.length == 0 && c.renderBody == null) {
+        continue;
+      }
+      shown = shown + 1;
       HTMLElement li = append(bar.container, el("li", "action-item"));
       li.setAttribute("role", "tab");
       li.setAttribute("draggable", "true");
+      li.setAttribute("aria-label", "");
+      li.setAttribute("aria-expanded", "false");
       li.tabIndex = -1;
+      li.style.setProperty("--insert-border-color", "#bfbfbf");
       HTMLElement a = append(li, el("a", "action-label"));
       a.textContent = c.title;
       string kb = keybindingFor(c.id);
-      a.setAttribute("aria-label", if (kb.length > 0) { c.title + " (" + labelForKey(kb) + ")" } else { c.title });
+      string tabLabel = if (kb.length > 0) { c.title + " (" + labelForKey(kb) + ")" } else { c.title };
+      a.setAttribute("aria-label", tabLabel);
       HTMLElement badge = div(li, "badge");
       badge.setAttribute("aria-hidden", "true");
+      badge.setAttribute("aria-label", tabLabel);
       badge.style.display = "none";
       HTMLElement badgeContent = div(badge, "badge-content");
       div(li, "active-item-indicator");
@@ -96,11 +130,18 @@ export class PaneCompositePart {
         }
       });
       c.onDidChangeBadge.on(() => {
-        badge.style.display = if (c.badge > 0) { "" } else { "none" };
-        badgeContent.textContent = `${c.badge}`;
+        bool has = c.badge > 0;
+        badge.style.display = if (has) { "" } else { "none" };
+        toggleClass(badge, "compact", has);
+        badgeContent.textContent = if (has) { `${c.badge}` } else { "" };
+        string full = if (has && c.badgeTitle.length > 0) { tabLabel + " - " + c.badgeTitle } else { tabLabel };
+        a.setAttribute("aria-label", full);
+        badge.setAttribute("aria-label", full);
       });
       this.tabItems.set(c.id, li);
     }
+    bar.container.setAttribute("aria-label", "Active View Switcher");
+    bar.container.setAttribute("role", if (shown > 0) { "tablist" } else { "presentation" });
     this.updateTabs();
   }
 
@@ -110,6 +151,7 @@ export class PaneCompositePart {
         bool on = id == this.activeId;
         toggleClass(li, "checked", on);
         li.setAttribute("aria-selected", if (on) { "true" } else { "false" });
+        li.setAttribute("aria-expanded", if (on) { "true" } else { "false" });
         li.tabIndex = if (on) { 0 } else { -1 };
       }
     }
@@ -160,7 +202,31 @@ export class PaneCompositePart {
       }
     }
     this.titleActions.setActions(actions, menu);
-    toggleClass(this.title, "has-actions", actions.length > 0 || menu.length > 0);
+    renderActionViewItems(actions);
+    bool any = actions.length > 0 || menu.length > 0;
+    HTMLElement ul = this.titleActions.bar.container;
+    ul.setAttribute("aria-label", c.title + " actions");
+    if (this.location == "panel") {
+      ul.setAttribute("role", if (any) { "toolbar" } else { "presentation" });
+      if (menu.length > 0) {
+        HTMLElement? more = ul.querySelector(".codicon-toolbar-more");
+        if (more != null) {
+          more.setAttribute("aria-label", "Views and More Actions...");
+          more.title = "Views and More Actions...";
+        }
+      }
+      if (any) {
+        // the panel title toolbar ends with a separator (trailingSeparator: true)
+        HTMLElement li = append(ul, el("li", "action-item disabled"));
+        li.setAttribute("role", "presentation");
+        HTMLElement sep = append(li, el("a", "action-label separator disabled"));
+        sep.setAttribute("role", "presentation");
+        sep.setAttribute("aria-label", "");
+        sep.setAttribute("aria-disabled", "true");
+        sep.tabIndex = -1;
+      }
+    }
+    toggleClass(this.title, "has-actions", any);
   }
 
   void open(string id) {

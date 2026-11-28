@@ -1,5 +1,676 @@
-// Problems panel (vs/workbench/contrib/markers).
-// Placeholder until its owner implements it.
+// Problems panel (vs/workbench/contrib/markers/browser/markersView.ts, markersTreeViewer.ts):
+// markers from services/markers grouped by file, with the filter box, Collapse All and View
+// as Table in the title. Monaco's diagnostics are bridged into the marker service here.
+
+import { HTMLElement, Event, KeyboardEvent, el, append, div, span, toggleClass, asKey } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { tildify, sortBy, compareStrings } from "vscode-base/src/common/strings";
+import { registerView, viewContainers, ViewContainer, ViewPane, actionViewItems } from "../../views";
+import { registerHiddenCommand, registerCommand, executeCommand, registerKeybinding } from "../../../platform/commands";
+import { Marker, setMarkers, allMarkers, onDidChangeMarkers } from "../../services/markers";
+import { workspace } from "../../services/workspace";
+import { iconClassString, FILE } from "../../services/fileIcons";
+import { openFile, OpenOptions } from "../../services/editorService";
+import { getMonaco, monacoReady } from "../../../lib/monaco";
+import { FilterWidget } from "./viewFilter";
+import { PanelList, TreeRowFrame, rowIndexAt, countBadge, rowActionBar } from "./panelList";
+
+export string CONTAINER_ID = "workbench.panel.markers";
+string VIEW_ID = "workbench.panel.markers.view";
+string FILTER_ID = "workbench.actions.treeView.problems.filter";
+int ROW = 22;
+
+class ResourceGroup {
+  string resource;
+  Marker[] markers = [];
+  int maxSeverity = 0;
+  init(string resource) {
+    this.resource = resource;
+  }
+}
+
+// MarkerSeverity (8 error, 4 warning, 2 info) as a closed set; strings only at the DOM edge.
+enum Sev { Info, Warning, Error }
+
+Sev sevOf(int s) {
+  return match(s) {
+    8 => Sev.Error,
+    4 => Sev.Warning,
+    _ => Sev.Info
+  };
+}
+
+string severityName(Sev s) {
+  return match(s) {
+    Sev.Error => "Error",
+    Sev.Warning => "Warning",
+    Sev.Info => "Info"
+  };
+}
+
+string severityIcon(Sev s) {
+  return match(s) {
+    Sev.Error => "error",
+    Sev.Warning => "warning",
+    Sev.Info => "info"
+  };
+}
+
+string baseOf(string p) {
+  return p.slice(p.lastIndexOf("/") + 1);
+}
+
+// Folder of the file relative to the workspace ("." for its root, as the aria label says).
+string relDir(string p) {
+  string dir = p.slice(0, p.lastIndexOf("/"));
+  string root = workspace.folder;
+  if (root.length > 0 && (dir == root)) {
+    return "";
+  }
+  if (root.length > 0 && dir.startsWith(root + "/")) {
+    return dir.slice(root.length + 1);
+  }
+  return tildify(dir, workspace.home);
+}
+
+class FilterQuery {
+  string[] include = [];
+  string[] exclude = [];
+  init(string text) {
+    for (string raw of text.split(",")) {
+      string t = raw.trim().toLowerCase();
+      if (t.length == 0) {
+        continue;
+      }
+      if (t.startsWith("!")) {
+        if (t.length > 1) {
+          this.exclude.push(t.slice(1));
+        }
+      } else {
+        this.include.push(t);
+      }
+    }
+  }
+  bool empty() {
+    return this.include.length == 0 && this.exclude.length == 0;
+  }
+  bool accepts(Marker m) {
+    string hay = (m.message + "\n" + m.source + "\n" + m.code + "\n" + baseOf(m.resource)).toLowerCase();
+    for (string x of this.exclude) {
+      if (hay.includes(x) || m.resource.toLowerCase().includes(x)) {
+        return false;
+      }
+    }
+    if (this.include.length == 0) {
+      return true;
+    }
+    for (string x of this.include) {
+      if (x.startsWith("@source:")) {
+        if (m.source.toLowerCase() == x.slice(8)) {
+          return true;
+        }
+      } else if (hay.includes(x)) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+// Resource row template (ResourceMarkersRenderer): bound to whichever visible row needs it.
+class ResourceRow {
+  TreeRowFrame frame;
+  HTMLElement label;
+  HTMLElement labelContainer;
+  HTMLElement name;
+  HTMLElement? descContainer = null;
+  HTMLElement desc;
+  HTMLElement badge;
+  init(HTMLElement rows) {
+    this.frame = new TreeRowFrame(rows, 1, true);
+    this.frame.row.setAttribute("draggable", "true");
+    this.frame.row.setAttribute("aria-level", "1");
+    HTMLElement lc = div(this.frame.contents, "resource-label-container");
+    this.label = div(lc, "monaco-icon-label");
+    this.labelContainer = div(this.label, "monaco-icon-label-container");
+    HTMLElement nc = append(this.labelContainer, el("span", "monaco-icon-name-container"));
+    HTMLElement a = append(nc, el("a", "label-name"));
+    this.name = span(a, "monaco-highlighted-label", "");
+    this.desc = el("span", "label-description");
+    HTMLElement bw = div(this.frame.contents, "count-badge-wrapper");
+    this.badge = countBadge(bw, 0);
+  }
+  void bind(ResourceGroup g, string dir) {
+    this.label.className = "monaco-icon-label " + iconClassString(g.resource, FILE);
+    this.label.setAttribute("aria-label", tildify(g.resource, workspace.home));
+    this.name.textContent = baseOf(g.resource);
+    HTMLElement? dc = this.descContainer;
+    if (dir.length > 0) {
+      if (dc == null) {
+        HTMLElement c = append(this.labelContainer, el("span", "monaco-icon-description-container"));
+        c.appendChild(this.desc);
+        this.descContainer = c;
+      }
+      this.desc.textContent = dir;
+    } else if (dc != null) {
+      dc.remove();
+      this.descContainer = null;
+    }
+    this.badge.textContent = "" + g.markers.length;
+  }
+}
+
+// Marker row template (MarkerRenderer). The details line is rebuilt on bind, as upstream does.
+class MarkerRow {
+  TreeRowFrame frame;
+  HTMLElement icon;
+  HTMLElement iconInner;
+  HTMLElement details;
+  HTMLElement line;
+  HTMLElement multi;
+  init(HTMLElement rows) {
+    this.frame = new TreeRowFrame(rows, 2, false);
+    this.frame.row.setAttribute("draggable", "true");
+    this.frame.row.setAttribute("aria-level", "2");
+    HTMLElement actions = div(this.frame.contents, "actions");
+    Action fix = new Action("problems.action.showQuickFixes", "Show fixes", "markers-panel-action-quickfix codicon-light-bulb", () => {});
+    fix.enabled = false;
+    rowActionBar(actions, [fix]);
+    this.icon = div(this.frame.contents, "marker-icon");
+    this.iconInner = div(this.icon, "codicon");
+    this.details = div(this.frame.contents, "marker-message-details-container");
+    this.line = div(this.details, "marker-message-line details-container");
+    this.multi = el("div", "multiline-actions");
+    Action m = new Action("problems.action.toggleMultiline", "Show message in single line", "codicon-markers-view-multi-line-expanded", () => {});
+    m.enabled = false;
+    HTMLElement bar = rowActionBar(this.multi, [m]);
+    HTMLElement? li = bar.querySelector("li");
+    if (li != null) {
+      li.setAttribute("aria-expanded", "true");
+    }
+  }
+  void bind(Marker m) {
+    string sev = severityIcon(sevOf(m.severity));
+    this.icon.className = "marker-icon " + sev;
+    this.iconInner.className = "codicon codicon codicon-" + sev;
+    this.details.title = m.message;
+    HTMLElement l = this.line;
+    l.textContent = "";
+    span(div(l, "marker-message"), "monaco-highlighted-label", m.message);
+    if (m.source.length > 0) {
+      span(div(l, "marker-source"), "monaco-highlighted-label", m.source);
+    }
+    if (m.code.length > 0) {
+      span(div(l, "marker-code"), "monaco-highlighted-label", m.code);
+    }
+    span(l, "marker-line", "[Ln " + m.line + ", Col " + m.column + "]");
+    l.appendChild(this.multi);
+  }
+}
+
+class ProblemsView {
+  ViewPane pane;
+  FilterWidget filter;
+  HTMLElement filterContainer;
+  HTMLElement ariaLabelEl;
+  HTMLElement messageBox;
+  HTMLElement treeContainer;
+  PanelList list;
+  Map<string, bool> collapsed = new Map();
+  // Flat row model: group index per row, marker index (-1 for the resource row).
+  ResourceGroup[] gs = [];
+  string[] dirs = [];
+  int[] rowGroup = [];
+  int[] rowMarker = [];
+  int focusRow = -1;
+  // Row templates, reused across renders and scrolls.
+  ResourceRow[] resRows = [];
+  MarkerRow[] mkRows = [];
+  bool filterInHeader = true;
+  bool hasLayout = false;
+  int total = 0;
+  int shown = 0;
+  init(ViewPane pane) {
+    this.pane = pane;
+    pane.body.classList.add("markers-panel");
+    this.filter = new FilterWidget("Filter Problems", "Filter (e.g. text, **/*.ts, !**/node_modules/**, @source:ts)");
+    this.filter.addDropdown("filter", "More Filters...", (HTMLElement anchor) => {});
+    this.filterContainer = div(pane.body, "viewpane-filter-container");
+    HTMLElement container = div(pane.body, "markers-panel-container");
+    this.ariaLabelEl = div(container, "");
+    this.ariaLabelEl.id = "markers-panel-arialabel";
+    this.messageBox = div(container, "message-box-container");
+    this.messageBox.setAttribute("aria-labelledby", "markers-panel-arialabel");
+    HTMLElement widget = div(container, "widget-container");
+    this.treeContainer = div(widget, "tree-container show-file-icons");
+    this.list = new PanelList(this.treeContainer, "tree", "", true, "list");
+    ProblemsView self = this;
+    FilterWidget f = this.filter;
+    actionViewItems.set(FILTER_ID, (HTMLElement li) => {
+      li.appendChild(f.element);
+      f.layout(f.width);
+    });
+    this.filter.onDidChange((string v) => { self.render(); });
+    this.updateActions();
+    pane.onLayout((int w, int h) => { self.layout(w, h); });
+    onDidChangeMarkers.on(() => { self.render(); });
+    this.list.scrolled = () => { self.renderRows(); };
+    HTMLElement le = this.list.element;
+    le.addEventListener("keydown", (Event e) => { self.onKey(asKey(e)); });
+    le.addEventListener("blur", (Event e) => { self.list.element.classList.remove("element-focused"); });
+    HTMLElement rows = this.list.rows;
+    rows.addEventListener("mousedown", (Event e) => { self.list.element.focus(); });
+    rows.addEventListener("click", (Event e) => { self.onClick(rowIndexAt(e)); });
+    rows.addEventListener("dblclick", (Event e) => {
+      int i = rowIndexAt(e);
+      if (i >= 0 && i < self.rowMarker.length && self.rowMarker[i] >= 0) {
+        self.open(self.markerAt(i), false);
+      }
+    });
+    this.render();
+  }
+
+  void updateActions() {
+    ProblemsView self = this;
+    Action[] actions = [];
+    if (this.filterInHeader) {
+      Action fa = new Action(FILTER_ID, "Filter", "", () => {});
+      fa.cls = "viewpane-filter-container grow";
+      actions.push(fa);
+    }
+    actions.push(new Action("workbench.actions.treeView.problems.collapseAll", "Collapse All", "collapse-all", () => { self.collapseAll(); }));
+    actions.push(new Action("workbench.actions.table.problems.viewAsTable", "View as Table", "list-flat", () => {}));
+    this.pane.setActions(actions, []);
+  }
+
+  void layout(int width, int height) {
+    bool inHeader = !(width < 600 && height > 100);
+    int h = height;
+    if (inHeader != this.filterInHeader || !this.hasLayout) {
+      this.filterInHeader = inHeader;
+      this.hasLayout = true;
+      if (!inHeader) {
+        this.filterContainer.appendChild(this.filter.element);
+      }
+      this.updateActions();
+    }
+    if (!inHeader) {
+      h = h - 44;
+    }
+    this.filter.layout(width);
+    this.messageBox.style.height = `${h}px`;
+    this.treeContainer.style.height = `${h}px`;
+    this.list.layout(width, h);
+  }
+
+  void group() {
+    FilterQuery q = new FilterQuery(this.filter.value);
+    Map<string, int> by = new Map();
+    ResourceGroup[] out = [];
+    int all = 0;
+    int shown = 0;
+    for (Marker m of allMarkers()) {
+      if (m.severity == 1) {
+        continue;
+      }
+      all = all + 1;
+      if (!q.accepts(m)) {
+        continue;
+      }
+      shown = shown + 1;
+      int gi = -1;
+      if (by.has(m.resource)) {
+        gi = by.get(m.resource) as JsValue as int;
+      } else {
+        gi = out.length;
+        by.set(m.resource, gi);
+        out.push(new ResourceGroup(m.resource));
+      }
+      ResourceGroup g = out[gi];
+      g.markers.push(m);
+      if (m.severity > g.maxSeverity) {
+        g.maxSeverity = m.severity;
+      }
+    }
+    this.total = all;
+    this.shown = shown;
+    for (ResourceGroup g of out) {
+      g.markers = sortBy(g.markers, (Marker a, Marker b) => {
+        if (a.severity != b.severity) {
+          return b.severity - a.severity;
+        }
+        if (a.line != b.line) {
+          return a.line - b.line;
+        }
+        return a.column - b.column;
+      });
+    }
+    this.gs = sortBy(out, (ResourceGroup a, ResourceGroup b) => {
+      if (a.maxSeverity != b.maxSeverity) {
+        return b.maxSeverity - a.maxSeverity;
+      }
+      return compareStrings(a.resource, b.resource);
+    });
+    this.dirs = [];
+    for (ResourceGroup g of this.gs) {
+      this.dirs.push(relDir(g.resource));
+    }
+  }
+
+  // Rebuilds the model (markers, filter or expansion changed), keeping focus on the same item.
+  void render() {
+    string focusRes = "";
+    int focusMk = -1;
+    if (this.focusRow >= 0 && this.focusRow < this.rowGroup.length) {
+      focusRes = this.gs[this.rowGroup[this.focusRow]].resource;
+      focusMk = this.rowMarker[this.focusRow];
+    }
+    this.group();
+    bool filtered = !(new FilterQuery(this.filter.value)).empty();
+    this.filter.setBadge(if (filtered) { "Showing " + this.shown + " of " + this.total } else { "" });
+    string label = "";
+    if (this.shown == 0) {
+      label = if (filtered && this.total > 0) { "No results found with provided filter criteria." } else { "No problems have been detected in the workspace." };
+    } else {
+      label = "Showing " + this.shown + " problems";
+    }
+    this.ariaLabelEl.setAttribute("aria-label", label);
+    this.list.element.setAttribute("aria-label", label);
+    this.messageBox.textContent = "";
+    if (this.shown == 0) {
+      this.messageBox.style.display = "block";
+      this.messageBox.tabIndex = 0;
+      span(this.messageBox, "", label);
+      this.treeContainer.classList.add("hidden");
+    } else {
+      this.messageBox.style.display = "none";
+      this.messageBox.removeAttribute("tabindex");
+      this.treeContainer.classList.remove("hidden");
+    }
+    this.rowGroup = [];
+    this.rowMarker = [];
+    this.focusRow = -1;
+    for (int gi = 0; gi < this.gs.length; gi++) {
+      ResourceGroup g = this.gs[gi];
+      if (g.resource == focusRes && focusMk < 0) {
+        this.focusRow = this.rowGroup.length;
+      }
+      this.rowGroup.push(gi);
+      this.rowMarker.push(-1);
+      if (this.collapsed.has(g.resource)) {
+        if (g.resource == focusRes && focusMk >= 0) {
+          this.focusRow = this.rowGroup.length - 1;
+        }
+        continue;
+      }
+      for (int mi = 0; mi < g.markers.length; mi++) {
+        if (g.resource == focusRes && mi == focusMk) {
+          this.focusRow = this.rowGroup.length;
+        }
+        this.rowGroup.push(gi);
+        this.rowMarker.push(mi);
+      }
+    }
+    this.list.setContentHeight(this.rowGroup.length * ROW);
+    this.updateBadge();
+  }
+
+  // Binds templates to the visible rows only; templates no row needs leave the DOM.
+  void renderRows() {
+    int count = this.rowGroup.length;
+    int first = this.list.firstVisible(ROW);
+    int end = this.list.endVisible(ROW, count);
+    if (this.list.height == 0) {
+      end = count;
+    }
+    int focusGroup = -1;
+    if (this.focusRow >= 0 && this.focusRow < count && this.rowMarker[this.focusRow] >= 0) {
+      focusGroup = this.rowGroup[this.focusRow];
+    }
+    int ri = 0;
+    int mi = 0;
+    for (int i = first; i < end; i++) {
+      int gi = this.rowGroup[i];
+      ResourceGroup g = this.gs[gi];
+      int mk = this.rowMarker[i];
+      if (mk < 0) {
+        if (ri == this.resRows.length) {
+          this.resRows.push(new ResourceRow(this.list.rows));
+        }
+        ResourceRow r = this.resRows[ri];
+        ri = ri + 1;
+        string dir = this.dirs[gi];
+        string folder = if (dir.length == 0) { "." } else { dir };
+        bool isCollapsed = this.collapsed.has(g.resource);
+        r.frame.place(this.list, i, count, ROW, g.markers.length + " problems in file " + baseOf(g.resource) + " of folder " + folder, i == this.focusRow, false);
+        r.frame.setCollapsed(isCollapsed);
+        r.frame.row.setAttribute("aria-setsize", "" + this.gs.length);
+        r.frame.row.setAttribute("aria-posinset", "" + (gi + 1));
+        r.frame.row.setAttribute("aria-expanded", if (isCollapsed) { "false" } else { "true" });
+        r.bind(g, dir);
+      } else {
+        if (mi == this.mkRows.length) {
+          this.mkRows.push(new MarkerRow(this.list.rows));
+        }
+        MarkerRow r = this.mkRows[mi];
+        mi = mi + 1;
+        Marker m = g.markers[mk];
+        string by = if (m.source.length > 0) { " generated by " + m.source } else { "" };
+        r.frame.place(this.list, i, count, ROW, severityName(sevOf(m.severity)) + ": " + m.message + " at line " + m.line + " and character " + m.column + "." + by, i == this.focusRow, focusGroup == gi);
+        r.frame.row.setAttribute("aria-setsize", "" + g.markers.length);
+        r.frame.row.setAttribute("aria-posinset", "" + (mk + 1));
+        r.bind(m);
+      }
+    }
+    for (int k = ri; k < this.resRows.length; k++) {
+      this.resRows[k].frame.detach();
+    }
+    for (int k = mi; k < this.mkRows.length; k++) {
+      this.mkRows[k].frame.detach();
+    }
+  }
+
+  Marker markerAt(int row) {
+    return this.gs[this.rowGroup[row]].markers[this.rowMarker[row]];
+  }
+
+  void onClick(int i) {
+    if (i < 0 || i >= this.rowGroup.length) {
+      return;
+    }
+    this.focusRow = i;
+    if (this.rowMarker[i] < 0) {
+      this.toggle(this.rowGroup[i]);
+      return;
+    }
+    this.renderRows();
+    this.list.element.focus();
+    this.list.element.classList.add("element-focused");
+    this.open(this.markerAt(i), true);
+  }
+
+  void open(Marker m, bool preview) {
+    OpenOptions o = new OpenOptions();
+    o.preview = preview;
+    o.pinned = !preview;
+    o.preserveFocus = preview;
+    o.line = m.line;
+    o.column = m.column;
+    o.endLine = m.endLine;
+    o.endColumn = m.endColumn;
+    openFile(m.resource, o);
+  }
+
+  void setCollapsed(int gi, bool on) {
+    string res = this.gs[gi].resource;
+    if (on) {
+      this.collapsed.set(res, true);
+    } else {
+      this.collapsed.delete(res);
+    }
+    this.render();
+  }
+
+  void toggle(int gi) {
+    this.setCollapsed(gi, !this.collapsed.has(this.gs[gi].resource));
+  }
+
+  void collapseAll() {
+    if (this.focusRow >= 0 && this.focusRow < this.rowGroup.length) {
+      int gi = this.rowGroup[this.focusRow];
+      this.focusRow = 0;
+      for (int i = 0; i < this.rowGroup.length; i++) {
+        if (this.rowGroup[i] == gi && this.rowMarker[i] < 0) {
+          this.focusRow = i;
+        }
+      }
+    }
+    for (ResourceGroup g of this.gs) {
+      this.collapsed.set(g.resource, true);
+    }
+    this.render();
+  }
+
+  void onKey(KeyboardEvent k) {
+    int i = this.focusRow;
+    int count = this.rowGroup.length;
+    string key = k.key;
+    if (key == "ArrowDown" || key == "ArrowUp") {
+      k.preventDefault();
+      int n = if (key == "ArrowDown") { i + 1 } else { i - 1 };
+      if (n >= 0 && n < count) {
+        this.focusRow = n;
+        this.list.element.classList.add("element-focused");
+        this.reveal(n);
+        this.renderRows();
+      }
+      return;
+    }
+    if (i < 0 || i >= count) {
+      return;
+    }
+    bool isResource = this.rowMarker[i] < 0;
+    if (key == "Enter" || key == " ") {
+      k.preventDefault();
+      if (isResource) {
+        this.toggle(this.rowGroup[i]);
+      } else {
+        this.open(this.markerAt(i), key == " ");
+      }
+    } else if (key == "ArrowLeft" && isResource) {
+      this.setCollapsed(this.rowGroup[i], true);
+    } else if (key == "ArrowRight" && isResource) {
+      this.setCollapsed(this.rowGroup[i], false);
+    }
+  }
+
+  void reveal(int row) {
+    int top = row * ROW;
+    if (top < this.list.scrollTop) {
+      this.list.scrollTo(top);
+    } else if (top + ROW > this.list.scrollTop + this.list.height) {
+      this.list.scrollTo(top + ROW - this.list.height);
+    }
+  }
+
+  void updateBadge() {
+    ViewContainer? c = viewContainers.get(CONTAINER_ID);
+    if (c != null) {
+      int n = 0;
+      for (Marker m of allMarkers()) {
+        if (m.severity != 1) {
+          n = n + 1;
+        }
+      }
+      if (c.badge != n) {
+        c.setBadge(n, "Total " + n + " Problems");
+      }
+    }
+  }
+}
+
+// ---- Monaco diagnostics -> marker service -------------------------------------------------
+
+Map<string, string[]> ownersByResource = new Map();
+
+void syncResource(JsValue uri) {
+  string path = (uri as JsValue).path as string;
+  JsValue list = getMonaco().editor.getModelMarkers(object { resource: uri });
+  Map<string, Marker[]> by = new Map();
+  int n = list.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue mm = list[i];
+    string owner = mm.owner as string;
+    JsValue code = mm.code;
+    string codeText = "";
+    if (code != null && code != undefined) {
+      codeText = if (typeof code == "object") { "" + code.value } else { "" + code };
+    }
+    Marker m = new Marker(path, owner, mm.severity as JsValue as int, mm.message as JsValue as string, mm.startLineNumber as JsValue as int, mm.startColumn as JsValue as int, mm.endLineNumber as JsValue as int, mm.endColumn as JsValue as int);
+    if (mm.source != null && mm.source != undefined) {
+      m.source = mm.source as string;
+    }
+    m.code = codeText;
+    if (!by.has(owner)) {
+      by.set(owner, []);
+    }
+    Marker[] arr = by.get(owner) as JsValue as Marker[];
+    arr.push(m);
+  }
+  string[] previous = if (ownersByResource.has(path)) { ownersByResource.get(path) as JsValue as string[] } else { [] };
+  string[] now = [];
+  for (string owner, Marker[] ms of by) {
+    now.push(owner);
+    setMarkers(owner, path, ms);
+  }
+  for (string owner of previous) {
+    if (!now.includes(owner)) {
+      setMarkers(owner, path, []);
+    }
+  }
+  ownersByResource.set(path, now);
+}
+
+async void bridgeMonaco() {
+  await monacoReady();
+  getMonaco().editor.onDidChangeMarkers((JsValue uris) => {
+    int n = uris.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      syncResource(uris[i]);
+    }
+  });
+}
+
+// _markers.test.set {owner, resource, markers: [{severity, message, source, code, line, column, endLine?, endColumn?}]}
+void setTestMarkers(JsValue arg) {
+  string owner = arg.owner as string;
+  string resource = arg.resource as string;
+  Marker[] out = [];
+  JsValue list = arg.markers;
+  int n = list.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue x = list[i];
+    int line = x.line as JsValue as int;
+    int col = x.column as JsValue as int;
+    Marker m = new Marker(resource, owner, x.severity as JsValue as int, x.message as JsValue as string, line, col, line, col + 1);
+    if (x.source != undefined) {
+      m.source = x.source as string;
+    }
+    if (x.code != undefined) {
+      m.code = "" + x.code;
+    }
+    out.push(m);
+  }
+  setMarkers(owner, resource, out);
+}
 
 export void registerProblems() {
+  registerView(VIEW_ID, "Problems", CONTAINER_ID, "markers-view-icon", 0, (ViewPane pane) => {
+    new ProblemsView(pane);
+  });
+  registerCommand("workbench.actions.view.problems", "Toggle Problems (Errors, Warnings, Infos)", "View", (JsValue a) => {
+    executeCommand(CONTAINER_ID, null as JsValue);
+  });
+  registerHiddenCommand("_markers.test.set", (JsValue a) => { setTestMarkers(a); });
+  bridgeMonaco();
 }

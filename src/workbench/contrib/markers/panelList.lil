@@ -1,0 +1,344 @@
+// The list/tree shell vs/base/browser/ui/list/listWidget.ts and abstractTree.ts build, with
+// the per-list <style> rules they write (panel colours), for the panel views.
+
+import { HTMLElement, Event, el, append, div, toggleClass } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { ScrollbarDecor } from "../../views";
+
+int listCounter = 2000;
+
+export string panelListStyle(string id) {
+  return `.monaco-list.${id} .monaco-list-rows { background: var(--vscode-panel-background); }
+.monaco-list.${id}:focus .monaco-list-row.focused { background-color: var(--vscode-list-focusBackground); }
+.monaco-list.${id}:focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-list-focusBackground); }
+.monaco-list.${id}:focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }
+.monaco-list.${id}:focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); }
+.monaco-list.${id}:focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-list-activeSelectionBackground); }
+.monaco-list.${id}:focus .monaco-list-row.selected { color: var(--vscode-list-activeSelectionForeground); }
+.monaco-list.${id}:focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }
+
+				.monaco-drag-image.${id},
+				.monaco-list.${id}:focus .monaco-list-row.selected.focused { background-color: var(--vscode-list-activeSelectionBackground); }
+			
+
+				.monaco-drag-image.${id},
+				.monaco-list.${id}:focus .monaco-list-row.selected.focused { color: var(--vscode-list-activeSelectionForeground); }
+			
+.monaco-list.${id} .monaco-list-row.focused .codicon { color:  var(--vscode-list-inactiveSelectionIconForeground); }
+.monaco-list.${id} .monaco-list-row.focused { background-color:  var(--vscode-list-inactiveFocusBackground); }
+.monaco-list.${id} .monaco-list-row.focused:is(:hover, .hovered) { background-color:  var(--vscode-list-inactiveFocusBackground); }
+.monaco-list.${id} .monaco-list-row.selected { background-color:  var(--vscode-list-inactiveSelectionBackground); }
+.monaco-list.${id} .monaco-list-row.selected:is(:hover, .hovered) { background-color:  var(--vscode-list-inactiveSelectionBackground); }
+.monaco-list.${id} .monaco-list-row.selected { color: var(--vscode-list-inactiveSelectionForeground); }
+.monaco-list.${id}:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); }
+.monaco-list.${id}:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { color:  var(--vscode-list-hoverForeground); }
+.monaco-list.${id}:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px;}
+
+				.monaco-drag-image.${id},
+				.monaco-list.${id}:focus .monaco-list-row.focused,
+				.context-menu-visible .monaco-list.${id}.last-focused .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }
+			
+.monaco-list.${id} .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-list-inactiveFocusOutline)); outline-offset: -1px; }
+.monaco-list.${id} .monaco-list-row.selected { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+.monaco-list.${id} .monaco-list-row.focused { outline: 1px dotted var(--vscode-list-inactiveFocusOutline); outline-offset: -1px; }
+.monaco-list.${id} .monaco-list-row:is(:hover, .hovered) { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+
+				.monaco-list.${id}.drop-target,
+				.monaco-list.${id} .monaco-list-rows.drop-target,
+				.monaco-list.${id} .monaco-list-row.drop-target { background-color: var(--vscode-list-dropBackground) !important; color: inherit !important; }
+			
+
+			.monaco-list.${id} .monaco-list-rows.drop-target-before .monaco-list-row:first-child::before,
+			.monaco-list.${id} .monaco-list-row.drop-target-before::before {
+				content: ""; position: absolute; top: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+			.monaco-list.${id} .monaco-list-rows.drop-target-after .monaco-list-row:last-child::after,
+			.monaco-list.${id} .monaco-list-row.drop-target-after::after {
+				content: ""; position: absolute; bottom: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+				.monaco-table > .monaco-split-view2,
+				.monaco-table > .monaco-split-view2 .monaco-sash.vertical::before,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: var(--vscode-tree-tableColumnsBorder);
+				}
+
+				.monaco-enable-motion .monaco-table > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: transparent;
+				}
+			
+
+				.monaco-table .monaco-list-row[data-parity=odd]:not(.focused):not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(:focus) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(.focused) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr {
+					background-color: var(--vscode-tree-tableOddRowsBackground);
+				}
+			`;
+}
+
+export string panelTreeStyle(string id) {
+  return `.monaco-list.${id}:hover .monaco-tl-indent > .indent-guide, .monaco-list.${id}.always .monaco-tl-indent > .indent-guide  { opacity: 1; border-color: var(--vscode-tree-inactiveIndentGuidesStroke); }
+.monaco-list.${id} .monaco-tl-indent > .indent-guide.active { opacity: 1; border-color: var(--vscode-tree-indentGuidesStroke); }
+.monaco-list.${id} .monaco-scrollable-element .monaco-tree-sticky-container { background-color: var(--vscode-panelStickyScroll-background); }
+.monaco-list.${id} .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-row { background-color: var(--vscode-panelStickyScroll-background); }
+.monaco-list.${id} .monaco-scrollable-element .monaco-tree-sticky-container { border-bottom: 1px solid var(--vscode-panelStickyScroll-border); }
+.monaco-list.${id} .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-container-shadow { box-shadow: var(--vscode-panelStickyScroll-shadow) 0 6px 6px -6px inset; height: 3px; }
+.monaco-list.${id}.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }
+.monaco-list.${id}:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { color: inherit; }
+.monaco-list.${id}.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px;}
+.monaco-list.${id}:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused.selected { outline: inherit;}
+.monaco-list.${id}.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }
+.monaco-list.${id}:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { outline: inherit; }
+.context-menu-visible .monaco-list.${id}.last-focused.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.passive-focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }
+.context-menu-visible .monaco-list.${id}.last-focused.sticky-scroll-focused .monaco-list-rows .monaco-list-row.focused { outline: inherit; }
+.context-menu-visible .monaco-list.${id}.last-focused:not(.sticky-scroll-focused) .monaco-tree-sticky-container .monaco-list-rows .monaco-list-row.focused { outline: inherit; }`;
+}
+
+export class PanelList {
+  string id;
+  HTMLElement element;     // .monaco-list
+  HTMLElement scroll;      // .monaco-scrollable-element
+  HTMLElement rows;        // .monaco-list-rows
+  ScrollbarDecor decor;
+  HTMLElement? sticky = null;
+  int scrollTop = 0;
+  int contentHeight = 0;
+  int width = 0;
+  int height = 0;
+  func()->void scrolled = () => {};
+  init(HTMLElement parent, string role, string ariaLabel, bool tree, string prefix) {
+    listCounter = listCounter + 1;
+    this.id = prefix + "_id_" + listCounter;
+    this.element = div(parent, "monaco-list " + this.id + " mouse-support");
+    this.element.tabIndex = 0;
+    this.element.setAttribute("role", role);
+    this.element.setAttribute("aria-label", ariaLabel);
+    this.element.setAttribute("aria-multiselectable", "true");
+    this.scroll = div(this.element, "monaco-scrollable-element  mac");
+    this.scroll.setAttribute("role", "presentation");
+    this.scroll.setAttribute("style", "position: relative; overflow: hidden;");
+    this.rows = div(this.scroll, "monaco-list-rows");
+    this.rows.setAttribute("style", "transform: translate3d(0px, 0px, 0px); overflow: hidden; contain: strict; left: 0px; top: 0px;");
+    this.decor = new ScrollbarDecor(this.scroll);
+    if (tree) {
+      HTMLElement st = div(this.scroll, "monaco-tree-sticky-container empty");
+      div(st, "monaco-tree-sticky-container-shadow");
+      this.sticky = st;
+    }
+    HTMLElement style = append(this.element, el("style", ""));
+    style.setAttribute("type", "text/css");
+    style.setAttribute("media", "screen");
+    style.textContent = panelListStyle(this.id);
+    if (tree) {
+      HTMLElement style2 = append(this.element, el("style", ""));
+      style2.setAttribute("type", "text/css");
+      style2.setAttribute("media", "screen");
+      style2.textContent = panelTreeStyle(this.id);
+    }
+    PanelList self = this;
+    this.element.addEventListener("focus", (Event e) => {
+      self.element.classList.add("last-focused");
+    });
+    this.element.addEventListener("wheel", (Event e) => {
+      JsValue dy = (e as JsValue).deltaY;
+      self.scrollTo(self.scrollTop + (dy as JsValue as int));
+    });
+  }
+  void setContentHeight(int h) {
+    this.contentHeight = h;
+    this.rows.style.height = `${h}px`;
+    this.scrollTo(this.scrollTop);
+  }
+  void scrollTo(int top) {
+    int max = this.contentHeight - this.height;
+    int t = top;
+    if (t > max) {
+      t = max;
+    }
+    if (t < 0) {
+      t = 0;
+    }
+    this.scrollTop = t;
+    this.rows.style.top = `${-t}px`;
+    this.layoutDecor();
+    this.scrolled();
+  }
+  // Visible row range [first, end) for fixed-height rows.
+  int firstVisible(int rowHeight) {
+    return this.scrollTop / rowHeight;
+  }
+  int endVisible(int rowHeight, int count) {
+    int end = (this.scrollTop + this.height + rowHeight - 1) / rowHeight;
+    if (end > count) {
+      return count;
+    }
+    return end;
+  }
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    this.scroll.style.height = `${height}px`;
+    this.scrollTo(this.scrollTop);
+  }
+  void layoutDecor() {
+    this.decor.layout(0, 8, 8, this.height);
+    int sh = this.height;
+    int stop = 0;
+    if (this.contentHeight > this.height && this.contentHeight > 0) {
+      sh = this.height * this.height / this.contentHeight;
+      stop = this.scrollTop * this.height / this.contentHeight;
+    }
+    this.decor.vSlider.setAttribute("style", `position: absolute; top: ${stop}px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; height: ${sh}px;`);
+  }
+  void clear() {
+    this.rows.innerHTML = "";
+  }
+}
+
+// data-index of the row an event happened in, -1 outside rows (one delegated listener per list).
+export int rowIndexAt(Event e) {
+  JsValue t = (e as JsValue).target;
+  if (t == null || t == undefined || t.closest == undefined) {
+    return -1;
+  }
+  JsValue r = t.closest(".monaco-list-row");
+  if (r == null) {
+    return -1;
+  }
+  string s = r.getAttribute("data-index") as JsValue as string;
+  int n = 0;
+  for (int i = 0; i < s.length; i++) {
+    n = n * 10 + (s.charCodeAt(i) - 48);
+  }
+  return n;
+}
+
+// A reusable tree row (virtualized lists rebind these instead of rebuilding):
+// .monaco-list-row > .monaco-tl-row > .monaco-tl-indent + .monaco-tl-twistie + .monaco-tl-contents.
+export class TreeRowFrame {
+  HTMLElement row;
+  HTMLElement twistie;
+  HTMLElement contents;
+  HTMLElement? guide = null;
+  bool collapsible;
+  int index = -1;
+  init(HTMLElement rows, int level, bool collapsible) {
+    this.collapsible = collapsible;
+    this.row = div(rows, "monaco-list-row");
+    this.row.setAttribute("role", "treeitem");
+    HTMLElement tl = div(this.row, "monaco-tl-row");
+    HTMLElement indent = div(tl, "monaco-tl-indent");
+    int indentWidth = (level - 1) * 8;
+    indent.style.width = `${indentWidth}px`;
+    if (level > 1) {
+      HTMLElement g = div(indent, "indent-guide");
+      g.setAttribute("style", "width: 8px");
+      this.guide = g;
+    }
+    this.twistie = div(tl, if (collapsible) { "monaco-tl-twistie codicon codicon-tree-item-expanded collapsible" } else { "monaco-tl-twistie" });
+    this.twistie.setAttribute("style", `padding-left: ${8 + indentWidth}px;`);
+    this.contents = div(tl, "monaco-tl-contents");
+  }
+  void place(PanelList list, int index, int count, int rowHeight, string ariaLabel, bool focused, bool activeGuide) {
+    HTMLElement r = this.row;
+    if (this.index != index) {
+      this.index = index;
+      r.setAttribute("data-index", "" + index);
+      r.setAttribute("data-parity", if (index % 2 == 0) { "even" } else { "odd" });
+      r.id = list.id + "_" + index;
+      r.setAttribute("style", `top: ${index * rowHeight}px; height: ${rowHeight}px; line-height: ${rowHeight}px;`);
+    }
+    r.setAttribute("data-last-element", if (index == count - 1) { "true" } else { "false" });
+    r.setAttribute("aria-selected", if (focused) { "true" } else { "false" });
+    r.setAttribute("aria-label", ariaLabel);
+    toggleClass(r, "selected", focused);
+    toggleClass(r, "focused", focused);
+    HTMLElement? g = this.guide;
+    if (g != null) {
+      toggleClass(g, "active", activeGuide);
+    }
+    if (r.parentElement == null) {
+      list.rows.appendChild(r);
+    }
+  }
+  void setCollapsed(bool collapsed) {
+    toggleClass(this.twistie, "collapsed", collapsed);
+  }
+  void detach() {
+    this.index = -1;
+    this.row.remove();
+  }
+}
+
+export HTMLElement listRow(PanelList list, int index, int top, int height, string role, string ariaLabel, bool last) {
+  HTMLElement row = div(list.rows, "monaco-list-row");
+  row.setAttribute("role", role);
+  row.setAttribute("data-index", "" + index);
+  row.setAttribute("data-last-element", if (last) { "true" } else { "false" });
+  row.setAttribute("data-parity", if (index % 2 == 0) { "even" } else { "odd" });
+  row.id = list.id + "_" + index;
+  row.setAttribute("aria-selected", "false");
+  row.setAttribute("aria-label", ariaLabel);
+  row.setAttribute("style", `top: ${top}px; height: ${height}px; line-height: ${height}px;`);
+  return row;
+}
+
+// .monaco-tl-row with indent guides and a twistie; returns .monaco-tl-contents.
+export HTMLElement treeRow(HTMLElement row, int level, bool collapsible, bool collapsed, bool activeGuide) {
+  HTMLElement tl = div(row, "monaco-tl-row");
+  HTMLElement indent = div(tl, "monaco-tl-indent");
+  int indentWidth = (level - 1) * 8;
+  indent.style.width = `${indentWidth}px`;
+  for (int i = 1; i < level; i++) {
+    HTMLElement g = div(indent, if (activeGuide) { "indent-guide active" } else { "indent-guide" });
+    g.setAttribute("style", "width: 8px");
+  }
+  string tc = "monaco-tl-twistie";
+  if (collapsible) {
+    tc = tc + " codicon " + if (collapsed) { "codicon-tree-item-expanded collapsible collapsed" } else { "codicon-tree-item-expanded collapsible" };
+  }
+  HTMLElement tw = div(tl, tc);
+  tw.setAttribute("style", `padding-left: ${8 + indentWidth}px;`);
+  return div(tl, "monaco-tl-contents");
+}
+
+export HTMLElement countBadge(HTMLElement parent, int count) {
+  HTMLElement c = div(parent, "monaco-count-badge");
+  c.setAttribute("style", "background-color: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border: 1px solid var(--vscode-contrastBorder);");
+  c.textContent = "" + count;
+  return c;
+}
+
+// An inline .monaco-action-bar (no toolbar wrapper), as the markers rows render it.
+export HTMLElement rowActionBar(HTMLElement parent, Action[] actions) {
+  HTMLElement bar = div(parent, "monaco-action-bar");
+  HTMLElement ul = append(bar, el("ul", "actions-container"));
+  ul.setAttribute("role", "toolbar");
+  for (Action a of actions) {
+    HTMLElement li = append(ul, el("li", if (a.enabled) { "action-item" } else { "action-item disabled" }));
+    li.setAttribute("role", "presentation");
+    HTMLElement lab = append(li, el("a", "action-label codicon " + a.icon + if (a.enabled) { "" } else { " disabled" }));
+    lab.setAttribute("role", "button");
+    if (!a.enabled) {
+      lab.setAttribute("aria-disabled", "true");
+    }
+    lab.setAttribute("aria-label", a.tooltip);
+    lab.tabIndex = 0;
+    a.item = li;
+    a.labelEl = lab;
+    li.addEventListener("mousedown", (Event e) => { e.stopPropagation(); });
+    li.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (a.enabled) {
+        a.run();
+      }
+    });
+  }
+  return bar;
+}

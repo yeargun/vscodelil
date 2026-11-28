@@ -1,0 +1,78 @@
+// The main process log (the "Main" output channel). Upstream writes it to main.log through
+// ILoggerService; here the main process's console is captured into memory and streamed to
+// windows that subscribed through "log.main.subscribe".
+
+import { ipcMain } from "./node";
+
+extern JsValue globalThis;
+
+string[] entries = [];
+JsValue[] subscribers = [];
+
+string pad(int n, int width) {
+  string s = "" + n;
+  while (s.length < width) {
+    s = "0" + s;
+  }
+  return s;
+}
+
+// "2026-11-28 16:20:01.123", local time, like upstream's log formatter.
+string timestamp() {
+  JsValue d = globalThis.Reflect.construct(globalThis.Date, [] as JsValue);
+  int y = d.getFullYear() as JsValue as int;
+  int mo = (d.getMonth() as JsValue as int) + 1;
+  int day = d.getDate() as JsValue as int;
+  int h = d.getHours() as JsValue as int;
+  int mi = d.getMinutes() as JsValue as int;
+  int s = d.getSeconds() as JsValue as int;
+  int ms = d.getMilliseconds() as JsValue as int;
+  return `${y}-${pad(mo, 2)}-${pad(day, 2)} ${pad(h, 2)}:${pad(mi, 2)}:${pad(s, 2)}.${pad(ms, 3)}`;
+}
+
+export void mainLog(string level, string message) {
+  string line = timestamp() + " [" + level + "] " + message;
+  entries.push(line);
+  JsValue[] alive = [];
+  for (JsValue s of subscribers) {
+    if (!(s.isDestroyed() as JsValue as bool)) {
+      s.send("log.main.append", line as JsValue);
+      alive.push(s);
+    }
+  }
+  subscribers = alive;
+}
+
+JsValue utilFormat = null as JsValue;
+
+void wrap(JsValue console, string method, string level) {
+  JsValue original = console[method];
+  console[method] = ((JsValue a, JsValue b, JsValue c, JsValue d) => {
+    JsValue[] args = [];
+    for (JsValue x of [a, b, c, d]) {
+      if (x != undefined) {
+        args.push(x);
+      }
+    }
+    // util.format is what console itself prints.
+    mainLog(level, globalThis.Reflect.apply(utilFormat, null as JsValue, args as JsValue) as JsValue as string);
+    globalThis.Reflect.apply(original, console, args as JsValue);
+  }) as JsValue;
+}
+
+export void registerLog() {
+  utilFormat = globalThis.process.getBuiltinModule("node:util").format;
+  JsValue console = globalThis.console;
+  wrap(console, "log", "info");
+  wrap(console, "info", "info");
+  wrap(console, "warn", "warning");
+  wrap(console, "error", "error");
+  wrap(console, "debug", "debug");
+  JsValue proc = globalThis.process;
+  mainLog("info", `Main process started: Electron ${proc.versions.electron as JsValue as string}, Node ${proc.versions.node as JsValue as string}, pid ${proc.pid as JsValue as int}`);
+  // Returns the lines so far and streams the rest as "log.main.append".
+  ipcMain.handle("log.main.subscribe", (JsValue event, JsValue arg) => {
+    subscribers.push(event.sender);
+    return entries as JsValue;
+  });
+}

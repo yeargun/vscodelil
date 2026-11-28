@@ -1,5 +1,637 @@
-// Output panel (vs/workbench/contrib/output).
-// Placeholder until its owner implements it.
+// Output panel (vs/workbench/contrib/output/browser/outputView.ts, output.contribution.ts).
+// Two channels hold this app's own logs: "Main" (the Electron main process, src/main/log.lil)
+// and "Window" (this renderer's console and uncaught errors). Each channel keeps its lines
+// and their levels; the view shows the active channel in a read-only editor and hides
+// lines through the filter (text, !exclude, a,b) and the level toggles, like upstream.
+
+import { HTMLElement, HTMLSelectElement, Event, el, append, div, toggleClass } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { registerView, ViewPane, actionViewItems } from "../../views";
+import { registerCommand, executeCommand } from "../../../platform/commands";
+import { invoke, onHost } from "../../../base/host";
+import { getMonaco, monacoReady, CodeEditor, TextModel } from "../../../lib/monaco";
+import { QuickPickItem, QuickPickOptions, showQuickPick } from "../../services/quickInput";
+import { FilterWidget } from "../markers/viewFilter";
+import { registerRepl } from "../debug/repl";
+
+extern JsValue globalThis;
+
+string CONTAINER_ID = "workbench.panel.output";
+string VIEW_ID = "workbench.panel.output";
+string FILTER_ID = "workbench.actions.outputView.filter";
+string SWITCH_ID = "workbench.output.action.switchBetweenOutputs";
+
+export enum ChannelId { Main, Window }
+export enum Level { Trace, Debug, Info, Warning, Error }
+flags enum Levels: int { Trace = 1, Debug = 2, Info = 4, Warning = 8, Error = 16 }
+
+Levels levelBit(Level l) {
+  return match (l) {
+    Level.Trace => Levels.Trace,
+    Level.Debug => Levels.Debug,
+    Level.Info => Levels.Info,
+    Level.Warning => Levels.Warning,
+    Level.Error => Levels.Error,
+  };
+}
+
+string levelName(Level l) {
+  return match (l) {
+    Level.Trace => "trace",
+    Level.Debug => "debug",
+    Level.Info => "info",
+    Level.Warning => "warning",
+    Level.Error => "error",
+  };
+}
+
+string levelLabel(Level l) {
+  return match (l) {
+    Level.Trace => "Trace",
+    Level.Debug => "Debug",
+    Level.Info => "Info",
+    Level.Warning => "Warning",
+    Level.Error => "Error",
+  };
+}
+
+// "2026-11-28 16:20:01.123 [info] ..." -> Info.
+Level parseLevel(string line) {
+  int open = line.indexOf(" [");
+  if (open < 0) {
+    return Level.Info;
+  }
+  int close = line.indexOf("]", open);
+  string name = if (close > open) { line.slice(open + 2, close) } else { "" };
+  if (name == "error") {
+    return Level.Error;
+  }
+  if (name == "warning") {
+    return Level.Warning;
+  }
+  if (name == "debug") {
+    return Level.Debug;
+  }
+  if (name == "trace") {
+    return Level.Trace;
+  }
+  return Level.Info;
+}
+
+export class OutputChannel {
+  ChannelId id;
+  string label;
+  string uri;
+  string[] lines = [];     // model lines
+  Level[] levels = [];     // the level of each model line
+  TextModel? model = null;
+  init(ChannelId id, string label, string uri) {
+    this.id = id;
+    this.label = label;
+    this.uri = uri;
+  }
+  // One log entry; a multi-line message keeps its level on every line.
+  void append(string entry, Level level) {
+    string[] parts = entry.split("\n");
+    int first = this.lines.length;
+    for (string p of parts) {
+      this.lines.push(p);
+      this.levels.push(level);
+    }
+    TextModel? m = this.model;
+    if (m != null) {
+      TextModel tm = m;
+      JsValue mv = tm as JsValue;
+      int last = tm.getLineCount();
+      int col = mv.getLineMaxColumn(last) as JsValue as int;
+      string text = if (first == 0) { entry } else { "\n" + entry };
+      JsValue[] edits = [object { range: object { startLineNumber: last, startColumn: col, endLineNumber: last, endColumn: col }, text: text }];
+      mv.applyEdits(edits as JsValue);
+    }
+    onDidAppend(this);
+  }
+  void clear() {
+    this.lines = [];
+    this.levels = [];
+    TextModel? m = this.model;
+    if (m != null) {
+      TextModel tm = m;
+      tm.setValue("");
+    }
+  }
+  TextModel ensureModel() {
+    TextModel? m = this.model;
+    if (m != null) {
+      return m;
+    }
+    TextModel created = getMonaco().editor.createModel(this.lines.join("\n"), "log", getMonaco().Uri.parse(this.uri));
+    this.model = created;
+    return created;
+  }
+}
+
+export constructor OutputChannel;
+
+// Upstream orders the select: extension channels, a separator, then the core channels by name.
+OutputChannel[] channels = [
+  new OutputChannel(ChannelId.Main, "Main", "output:main"),
+  new OutputChannel(ChannelId.Window, "Window", "output:window")
+];
+
+OutputChannel channel(ChannelId id) {
+  return match (id) {
+    ChannelId.Main => channels[0],
+    ChannelId.Window => channels[1],
+  };
+}
+
+OutputView? view = null;
+
+void onDidAppend(OutputChannel c) {
+  OutputView? v = view;
+  if (v != null) {
+    OutputView ov = v;
+    ov.channelAppended(c);
+  }
+}
+
+// ---- log sources ---------------------------------------------------------------------
+
+string pad(int n, int width) {
+  string s = "" + n;
+  while (s.length < width) {
+    s = "0" + s;
+  }
+  return s;
+}
+
+string timestamp() {
+  JsValue d = new (globalThis.Date)();
+  int y = d.getFullYear() as JsValue as int;
+  int mo = (d.getMonth() as JsValue as int) + 1;
+  int day = d.getDate() as JsValue as int;
+  int h = d.getHours() as JsValue as int;
+  int mi = d.getMinutes() as JsValue as int;
+  int s = d.getSeconds() as JsValue as int;
+  int ms = d.getMilliseconds() as JsValue as int;
+  return `${y}-${pad(mo, 2)}-${pad(day, 2)} ${pad(h, 2)}:${pad(mi, 2)}:${pad(s, 2)}.${pad(ms, 3)}`;
+}
+
+string argText(JsValue a) {
+  if (a == undefined) {
+    return "undefined";
+  }
+  string kind = globalThis.Object.prototype.toString.call(a) as JsValue as string;
+  if (kind == "[object Error]") {
+    return a.stack as JsValue as string;
+  }
+  if (kind == "[object Object]" || kind == "[object Array]") {
+    try {
+      return globalThis.JSON.stringify(a) as JsValue as string;
+    } catch (auto e) {
+      return kind;
+    }
+  }
+  return globalThis.String(a) as JsValue as string;
+}
+
+export void windowLog(Level level, string message) {
+  channel(ChannelId.Window).append(timestamp() + " [" + levelName(level) + "] " + message, level);
+}
+
+bool capturing = false;
+
+void wrapConsole(string method, Level level) {
+  JsValue console = globalThis.console;
+  JsValue original = console[method];
+  console[method] = ((JsValue a, JsValue b, JsValue c, JsValue d) => {
+    JsValue[] args = [];
+    for (JsValue x of [a, b, c, d]) {
+      if (x != undefined) {
+        args.push(x);
+      }
+    }
+    globalThis.Reflect.apply(original, console, args as JsValue);
+    if (capturing) {
+      return;
+    }
+    capturing = true;
+    string text = "";
+    for (JsValue x of args) {
+      text = if (text.length == 0) { argText(x) } else { text + " " + argText(x) };
+    }
+    windowLog(level, text);
+    capturing = false;
+  }) as JsValue;
+}
+
+void captureWindow() {
+  wrapConsole("log", Level.Info);
+  wrapConsole("info", Level.Info);
+  wrapConsole("warn", Level.Warning);
+  wrapConsole("error", Level.Error);
+  wrapConsole("debug", Level.Debug);
+  globalThis.addEventListener("error", (JsValue e) => {
+    string where = if (e.filename != undefined && (e.filename as JsValue as string).length > 0) { ` (${e.filename as JsValue as string}:${e.lineno as JsValue as int})` } else { "" };
+    windowLog(Level.Error, (e.message as JsValue as string) + where);
+  });
+  globalThis.addEventListener("unhandledrejection", (JsValue e) => {
+    windowLog(Level.Error, "Unhandled rejection: " + argText(e.reason));
+  });
+}
+
+async void subscribeMain() {
+  JsValue lines = await invoke("log.main.subscribe", null as JsValue);
+  int n = lines.length as JsValue as int;
+  OutputChannel c = channel(ChannelId.Main);
+  for (int i = 0; i < n; i++) {
+    string l = lines[i] as JsValue as string;
+    c.append(l, parseLevel(l));
+  }
+  onHost("log.main.append", (JsValue line) => {
+    string l = line as JsValue as string;
+    c.append(l, parseLevel(l));
+  });
+}
+
+// ---- the view ------------------------------------------------------------------------
+
+class OutputView {
+  ViewPane pane;
+  FilterWidget filter;
+  HTMLElement filterContainer;
+  HTMLElement editorHost;
+  HTMLSelectElement select;
+  CodeEditor? editor = null;
+  ChannelId active = ChannelId.Main;
+  bool scrollLock = false;
+  Action lockAction;
+  Levels shown = Levels.Trace | Levels.Debug | Levels.Info | Levels.Warning | Levels.Error;
+  string[] includes = [];
+  string[] excludes = [];
+  bool filtering = false;   // any text or level filter applies
+  bool filterInHeader = true;
+  bool hasLayout = false;
+  bool visible = true;
+  int width = 0;
+  int height = 0;
+  init(ViewPane pane) {
+    this.pane = pane;
+    OutputView self = this;
+    HTMLElement body = pane.body;
+    body.classList.add("output-view");
+    body.setAttribute("role", "document");
+    body.setAttribute("data-mode-id", "Log");
+    body.setAttribute("style", "--editor-font-size: 12px;");
+    this.filter = new FilterWidget("", "Filter (e.g. text, !excludeText, text1,text2)");
+    this.filter.addDropdown("filter", "More Filters...", (HTMLElement anchor) => { self.showLevels(anchor); });
+    this.filter.onDidChange((string v) => { self.setFilterText(v); });
+    this.filterContainer = div(body, "viewpane-filter-container");
+    this.editorHost = div(body, "");
+    this.select = el("select", "monaco-select-box") as JsValue as HTMLSelectElement;
+    this.select.setAttribute("aria-label", "Switch Output");
+    this.select.tabIndex = -1;
+    this.select.setAttribute("style", "background-color: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border-color: var(--vscode-dropdown-border);");
+    for (OutputChannel c of channels) {
+      HTMLElement o = append(this.select, el("option", ""));
+      o.setAttribute("value", c.label);
+      o.textContent = c.label;
+    }
+    this.select.addEventListener("change", (Event e) => {
+      self.show(channels[self.select.selectedIndex].id);
+    });
+    FilterWidget f = this.filter;
+    actionViewItems.set(FILTER_ID, (HTMLElement li) => {
+      li.appendChild(f.element);
+      f.layout(f.width);
+    });
+    HTMLSelectElement sel = this.select;
+    actionViewItems.set(SWITCH_ID, (HTMLElement li) => {
+      li.setAttribute("style", "border-color: var(--vscode-dropdown-border);");
+      li.appendChild(sel);
+    });
+    this.lockAction = new Action("workbench.output.action.toggleAutoScroll", "Toggle Auto Scrolling", "lock", () => { self.toggleScrollLock(); });
+    this.lockAction.tooltip = "Turn Auto Scrolling Off";
+    this.lockAction.cls = "menu-entry";
+    this.updateActions();
+    pane.onLayout((int w, int h) => { self.layout(w, h); });
+    pane.onVisibility((bool v) => {
+      self.visible = v;
+      if (v) {
+        self.revealEnd();
+      }
+    });
+    this.createEditor();
+    this.show(this.active);
+  }
+
+  async void createEditor() {
+    await monacoReady();
+    CodeEditor ce = getMonaco().editor.create(this.editorHost, object {
+      model: null as JsValue,
+      automaticLayout: false,
+      fontSize: 12,
+      lineHeight: 18,
+      readOnly: true,
+      domReadOnly: true,
+      wordWrap: "on",
+      lineNumbers: "off",
+      glyphMargin: false,
+      lineDecorationsWidth: 20,
+      rulers: [] as JsValue,
+      folding: false,
+      scrollBeyondLastLine: false,
+      renderLineHighlight: "none",
+      minimap: object { enabled: false },
+      renderValidationDecorations: "editable",
+      colorDecorators: false,
+      roundedSelection: false,
+      unicodeHighlight: object { ambiguousCharacters: false, invisibleCharacters: false, nonBasicASCII: false },
+      ariaLabel: this.ariaLabel()
+    });
+    this.editor = ce;
+    OutputView self = this;
+    ce.onDidChangeCursorPosition((JsValue e) => {
+      // Smart scroll: a click away from the last line locks scrolling, on it unlocks.
+      if ((e.reason as JsValue as int) != 3) {
+        return;
+      }
+      TextModel? m = ce.getModel();
+      if (m != null) {
+        TextModel tm = m;
+        self.setScrollLock((e.position.lineNumber as JsValue as int) != tm.getLineCount());
+      }
+    });
+    this.show(this.active);
+    if (this.hasLayout) {
+      this.layoutEditor();
+    }
+  }
+
+  string ariaLabel() {
+    return channel(this.active).label + " - Output";
+  }
+
+  void updateActions() {
+    OutputView self = this;
+    Action[] actions = [];
+    if (this.filterInHeader) {
+      Action fa = new Action(FILTER_ID, "Filter", "", () => {});
+      fa.cls = "viewpane-filter-container grow";
+      actions.push(fa);
+    }
+    Action sw = new Action(SWITCH_ID, "Switch Output", "", () => {});
+    sw.cls = "select-container";
+    actions.push(sw);
+    Action clear = new Action("workbench.output.action.clearOutput", "Clear Output", "clear-all", () => { self.clear(); });
+    clear.cls = "menu-entry";
+    actions.push(clear);
+    actions.push(this.lockAction);
+    MenuEntry[] menu = [
+      new MenuEntry("workbench.action.showOutputChannels", "Show Output Channels...", () => { showChannelPicker(); })
+    ];
+    this.pane.setActions(actions, menu);
+    this.refreshLock();
+  }
+
+  void refreshLock() {
+    Action a = this.lockAction;
+    a.icon = if (this.scrollLock) { "unlock" } else { "lock" };
+    a.tooltip = if (this.scrollLock) { "Turn Auto Scrolling On" } else { "Turn Auto Scrolling Off" };
+    HTMLElement? l = a.labelEl;
+    if (l != null) {
+      HTMLElement label = l;
+      toggleClass(label, "codicon-lock", !this.scrollLock);
+      toggleClass(label, "codicon-unlock", this.scrollLock);
+      label.setAttribute("aria-label", a.tooltip);
+      label.setAttribute("aria-pressed", if (this.scrollLock) { "true" } else { "false" });
+      label.title = a.tooltip;
+    }
+  }
+
+  void setScrollLock(bool on) {
+    if (this.scrollLock == on) {
+      return;
+    }
+    this.scrollLock = on;
+    this.refreshLock();
+  }
+
+  void toggleScrollLock() {
+    this.setScrollLock(!this.scrollLock);
+    this.revealEnd();
+  }
+
+  void show(ChannelId id) {
+    this.active = id;
+    OutputChannel c = channel(id);
+    this.select.selectedIndex = if (id == ChannelId.Main) { 0 } else { 1 };
+    this.select.title = c.label;
+    this.pane.body.setAttribute("aria-label", this.ariaLabel());
+    CodeEditor? e = this.editor;
+    if (e == null) {
+      return;
+    }
+    CodeEditor ce = e;
+    ce.setModel(c.ensureModel());
+    ce.updateOptions(object { ariaLabel: this.ariaLabel() });
+    this.applyFilter();
+    this.revealEnd();
+  }
+
+  void clear() {
+    channel(this.active).clear();
+    this.applyFilter();
+  }
+
+  void revealEnd() {
+    CodeEditor? e = this.editor;
+    if (e == null || this.scrollLock || !this.visible) {
+      return;
+    }
+    CodeEditor ce = e;
+    TextModel? m = ce.getModel();
+    if (m != null) {
+      TextModel tm = m;
+      (ce as JsValue).revealLine(tm.getLineCount(), 1);
+    }
+  }
+
+  void channelAppended(OutputChannel c) {
+    if (c.id != this.active) {
+      return;
+    }
+    if (this.filtering) {
+      this.applyFilter();
+    }
+    this.revealEnd();
+  }
+
+  // ---- filter ------------------------------------------------------------------------
+
+  void setFilterText(string v) {
+    this.includes = [];
+    this.excludes = [];
+    for (string part of v.split(",")) {
+      string t = part.trim().toLowerCase();
+      if (t.startsWith("!")) {
+        if (t.length > 1) {
+          this.excludes.push(t.slice(1));
+        }
+      } else if (t.length > 0) {
+        this.includes.push(t);
+      }
+    }
+    this.applyFilter();
+  }
+
+  bool lineShown(OutputChannel c, int i) {
+    if (!this.shown.has(levelBit(c.levels[i]))) {
+      return false;
+    }
+    if (this.includes.length == 0 && this.excludes.length == 0) {
+      return true;
+    }
+    string l = c.lines[i].toLowerCase();
+    for (string x of this.excludes) {
+      if (l.includes(x)) {
+        return false;
+      }
+    }
+    if (this.includes.length == 0) {
+      return true;
+    }
+    for (string x of this.includes) {
+      if (l.includes(x)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void applyFilter() {
+    Levels all = Levels.Trace | Levels.Debug | Levels.Info | Levels.Warning | Levels.Error;
+    bool levelFilter = this.shown != all;
+    this.filtering = levelFilter || this.includes.length > 0 || this.excludes.length > 0;
+    CodeEditor? e = this.editor;
+    if (e == null) {
+      return;
+    }
+    CodeEditor ce = e;
+    OutputChannel c = channel(this.active);
+    JsValue[] ranges = [];
+    int start = -1;
+    int n = c.lines.length;
+    if (this.filtering) {
+      for (int i = 0; i < n; i++) {
+        bool hide = !this.lineShown(c, i);
+        if (hide && start < 0) {
+          start = i;
+        } else if (!hide && start >= 0) {
+          ranges.push(object { startLineNumber: start + 1, startColumn: 1, endLineNumber: i, endColumn: 1 });
+          start = -1;
+        }
+      }
+      if (start >= 0) {
+        ranges.push(object { startLineNumber: start + 1, startColumn: 1, endLineNumber: n, endColumn: 1 });
+      }
+    }
+    (ce as JsValue).setHiddenAreas(ranges as JsValue);
+    int count = if (this.includes.length > 0 || this.excludes.length > 0) { n - this.hiddenCount(ranges) } else { -1 };
+    this.filter.setBadge(if (count >= 0) { `Showing ${count} of ${n}` } else { "" });
+  }
+
+  int hiddenCount(JsValue[] ranges) {
+    int h = 0;
+    for (JsValue r of ranges) {
+      h = h + (r.endLineNumber as JsValue as int) - (r.startLineNumber as JsValue as int) + 1;
+    }
+    return h;
+  }
+
+  void showLevels(HTMLElement anchor) {
+    OutputView self = this;
+    MenuEntry[] items = [];
+    for (Level l of [Level.Trace, Level.Debug, Level.Info, Level.Warning, Level.Error]) {
+      Levels bit = levelBit(l);
+      MenuEntry m = new MenuEntry("workbench.actions.output.toggle." + levelLabel(l), levelLabel(l), () => {
+        self.shown = if (self.shown.has(bit)) { self.shown ^ bit } else { self.shown | bit };
+        self.applyFilter();
+      });
+      m.checkbox = true;
+      m.checked = this.shown.has(bit);
+      items.push(m);
+    }
+    int x = anchor.getBoundingClientRect().left as JsValue as int;
+    int y = anchor.getBoundingClientRect().bottom as JsValue as int;
+    showContextMenu(items, x, y);
+  }
+
+  // ---- layout ------------------------------------------------------------------------
+
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    bool inHeader = !(width < 600 && height > 100);
+    if (inHeader != this.filterInHeader || !this.hasLayout) {
+      this.filterInHeader = inHeader;
+      this.hasLayout = true;
+      if (!inHeader) {
+        this.filterContainer.appendChild(this.filter.element);
+      }
+      this.updateActions();
+    }
+    this.filter.layout(width);
+    toggleClass(this.pane.body, "wide", width >= 600);
+    this.layoutEditor();
+  }
+
+  void layoutEditor() {
+    CodeEditor? e = this.editor;
+    if (e == null) {
+      return;
+    }
+    CodeEditor ce = e;
+    int h = if (this.filterInHeader) { this.height } else { this.height - 44 };
+    ce.layout(object { width: this.width, height: h });
+  }
+}
+
+void showChannelPicker() {
+  QuickPickItem[] items = [];
+  for (OutputChannel c of channels) {
+    items.push(new QuickPickItem(c.label, c.label as JsValue));
+  }
+  QuickPickOptions o = new QuickPickOptions();
+  o.placeholder = "Select an output channel";
+  showQuickPick(items, o, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    string label = picked[0].label;
+    executeCommand(CONTAINER_ID, null as JsValue);
+    OutputView? v = view;
+    if (v != null) {
+      OutputView ov = v;
+      ov.show(if (label == "Main") { ChannelId.Main } else { ChannelId.Window });
+    }
+  });
+}
 
 export void registerOutput() {
+  captureWindow();
+  subscribeMain();
+  registerView(VIEW_ID, "Output", CONTAINER_ID, "output-view-icon", 0, (ViewPane pane) => {
+    view = new OutputView(pane);
+  });
+  registerCommand("workbench.action.showOutputChannels", "Show Output Channels...", "Output", (JsValue a) => { showChannelPicker(); });
+  registerCommand("workbench.output.action.clearOutput", "Clear Output", "View", (JsValue a) => {
+    OutputView? v = view;
+    if (v != null) {
+      OutputView ov = v;
+      ov.clear();
+    }
+  });
+  registerRepl();
 }

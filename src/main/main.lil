@@ -8,6 +8,7 @@ import { buildMenu, registerContextMenu } from "./menu";
 import { jsonStringify, jsonParse, newObject, setProp, newUrl } from "vscode-base/src/common/js";
 import { registerSearch } from "./search";
 import { registerGit } from "./git";
+import { registerLog } from "./log";
 import { registerTerminal } from "./pty";
 import { registerExtensionsHost } from "./extensions";
 import { registerQuickOpen } from "./quickOpen";
@@ -264,6 +265,7 @@ void registerWindowService() {
 }
 
 app.whenReady().then((JsValue r) => {
+  registerLog();
   protocol.handle("vscode-file", (JsValue request) => {
     JsValue url = newUrl(request.url as string);
     string path = decodeURIComponent(url.pathname as string);

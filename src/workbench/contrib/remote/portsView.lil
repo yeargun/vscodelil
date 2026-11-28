@@ -1,5 +1,71 @@
-// Ports panel (vs/workbench/contrib/remote).
-// Placeholder until its owner implements it.
+// Ports panel (vs/workbench/contrib/remote/browser/tunnelView.ts, remoteExplorer.ts).
+// No remote here, so the view shows its welcome content: the text and "Forward a Port".
+
+import { HTMLElement } from "vscode-base/src/browser/dom";
+import { registerView, ViewPane, ScrollbarDecor } from "../../views";
+import { registerCommand } from "../../../platform/commands";
+import { renderWelcome } from "../../welcomeView";
+import { showInputBox, InputBoxOptions } from "../../services/quickInput";
+
+string CONTAINER_ID = "~remote.forwardedPortsContainer";
+string VIEW_ID = "~remote.forwardedPorts";
+string FORWARD_INLINE = "remote.tunnel.forwardInline";
+
+string validatePort(string v) {
+  string t = v.trim();
+  int colon = t.lastIndexOf(":");
+  string port = if (colon >= 0) { t.slice(colon + 1) } else { t };
+  if (port.length == 0 || port.length > 5) {
+    return "Port number or address (eg. 3000 or 10.10.10.10:2000).";
+  }
+  for (int i = 0; i < port.length; i++) {
+    int c = port.charCodeAt(i);
+    if (c < 48 || c > 57) {
+      return "Port number or address (eg. 3000 or 10.10.10.10:2000).";
+    }
+  }
+  return "";
+}
+
+void forwardPort() {
+  InputBoxOptions o = new InputBoxOptions();
+  o.prompt = "Port number or address (eg. 3000 or 10.10.10.10:2000).";
+  o.placeholder = "Port number or address (eg. 3000 or 10.10.10.10:2000).";
+  o.validate = (string v) => { return validatePort(v); };
+  showInputBox(o, (string v) => {});
+}
+
+void renderPorts(ViewPane pane) {
+  HTMLElement view = renderWelcome(pane.body, "No forwarded ports. Forward a port to access your locally running services over the internet.\n[Forward a Port](command:" + FORWARD_INLINE + ")");
+  HTMLElement? content = view.querySelector(".welcome-view-content");
+  HTMLElement? scroll = view.querySelector(".monaco-scrollable-element");
+  // Upstream's paragraphs hold plain text nodes (renderLabelWithIcons returns strings).
+  for (JsValue p of (view as JsValue).querySelectorAll("p")) {
+    p.textContent = p.textContent;
+  }
+  ScrollbarDecor? decor = null;
+  if (scroll != null) {
+    decor = new ScrollbarDecor(scroll);
+  }
+  pane.onLayout((int w, int h) => {
+    if (decor != null) {
+      ScrollbarDecor d = decor;
+      d.layout(w - 8, 0, 8, h);
+    }
+    if (content != null) {
+      HTMLElement c = content;
+      c.style.width = `${w}px`;
+      c.style.height = `${h}px`;
+      if (w >= 600) {
+        c.classList.add("wide");
+      } else {
+        c.classList.remove("wide");
+      }
+    }
+  });
+}
 
 export void registerPorts() {
+  registerView(VIEW_ID, "Ports", CONTAINER_ID, "ports-view-icon", 0, (ViewPane pane) => { renderPorts(pane); });
+  registerCommand(FORWARD_INLINE, "Forward a Port", "Ports", (JsValue a) => { forwardPort(); });
 }

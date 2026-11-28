@@ -1,0 +1,126 @@
+// The filter box of filter view panes (vs/workbench/browser/parts/views/viewFilter.ts):
+//   .viewpane-filter > .monaco-inputbox > .ibwrapper > input.input
+//                    + .viewpane-filter-controls > .viewpane-filter-badge + .monaco-toolbar
+// Problems, Output and the Debug Console show it in their title (or the body when narrow).
+
+import { HTMLElement, HTMLInputElement, Event, KeyboardEvent, el, append, div, toggleClass, asKey, setTimeout, clearTimeout } from "vscode-base/src/browser/dom";
+
+export class FilterWidget {
+  HTMLElement element;
+  HTMLElement inputBox;
+  HTMLInputElement input;
+  HTMLElement controls;
+  HTMLElement badge;
+  HTMLElement toolbarUl;
+  string value = "";
+  int timer = 0;
+  int width = 0;
+  (func(string)->void)[] listeners = [];
+  init(string ariaLabel, string placeholder) {
+    this.element = el("div", "viewpane-filter");
+    this.inputBox = div(this.element, "monaco-inputbox idle");
+    this.inputBox.setAttribute("style", "background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent);");
+    HTMLElement wrap = div(this.inputBox, "ibwrapper");
+    HTMLInputElement input = append(wrap, el("input", "input empty")) as JsValue as HTMLInputElement;
+    this.input = input;
+    input.setAttribute("autocorrect", "off");
+    input.setAttribute("autocapitalize", "off");
+    input.setAttribute("spellcheck", "false");
+    input.setAttribute("type", "text");
+    input.setAttribute("wrap", "off");
+    if (ariaLabel.length > 0) {
+      input.setAttribute("aria-label", ariaLabel);
+    }
+    input.setAttribute("placeholder", placeholder);
+    input.setAttribute("style", "background-color: inherit; color: var(--vscode-input-foreground); padding-right: 25px;");
+    this.controls = div(this.element, "viewpane-filter-controls has-no-actions");
+    this.badge = div(this.controls, "viewpane-filter-badge hidden");
+    this.badge.setAttribute("style", "background-color: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border: 1px solid var(--vscode-contrastBorder);");
+    HTMLElement tb = div(this.controls, "monaco-toolbar");
+    HTMLElement bar = div(tb, "monaco-action-bar");
+    this.toolbarUl = append(bar, el("ul", "actions-container"));
+    this.toolbarUl.setAttribute("role", "toolbar");
+    FilterWidget self = this;
+    input.addEventListener("input", (Event e) => {
+      toggleClass(self.input, "empty", self.input.value.length == 0);
+      clearTimeout(self.timer);
+      self.timer = setTimeout(() => { self.fire(); }, 300);
+    });
+    input.addEventListener("focus", (Event e) => {
+      self.inputBox.classList.remove("idle");
+      self.inputBox.classList.add("synthetic-focus");
+    });
+    input.addEventListener("blur", (Event e) => {
+      self.inputBox.classList.add("idle");
+      self.inputBox.classList.remove("synthetic-focus");
+    });
+    input.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Escape" && self.input.value.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        self.setValue("");
+      }
+    });
+  }
+  void fire() {
+    this.value = this.input.value;
+    for (func(string)->void fn of this.listeners) {
+      fn(this.value);
+    }
+  }
+  void onDidChange(func(string)->void fn) {
+    this.listeners.push(fn);
+  }
+  void setValue(string v) {
+    this.input.value = v;
+    toggleClass(this.input, "empty", v.length == 0);
+    clearTimeout(this.timer);
+    this.fire();
+  }
+  void focus() {
+    this.input.focus();
+  }
+  // "More Filters..." style dropdown entry in the controls toolbar.
+  HTMLElement addDropdown(string icon, string label, func(HTMLElement)->void open) {
+    this.controls.classList.remove("has-no-actions");
+    HTMLElement li = append(this.toolbarUl, el("li", "action-item menu-entry"));
+    li.setAttribute("role", "presentation");
+    HTMLElement dd = div(li, "monaco-dropdown");
+    HTMLElement lab = div(dd, "dropdown-label");
+    HTMLElement a = append(lab, el("a", "action-label codicon codicon-" + icon));
+    a.setAttribute("role", "button");
+    a.setAttribute("aria-haspopup", "true");
+    a.setAttribute("aria-expanded", "false");
+    a.setAttribute("aria-label", label);
+    a.setAttribute("aria-disabled", "false");
+    a.title = label;
+    a.tabIndex = 0;
+    li.addEventListener("mousedown", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      open(a);
+    });
+    return a;
+  }
+  void setBadge(string text) {
+    this.badge.textContent = text;
+    toggleClass(this.badge, "hidden", text.length == 0);
+    this.adjustInputBox();
+  }
+  void layout(int width) {
+    this.width = width;
+    HTMLElement? parent = this.element.parentElement;
+    if (parent != null) {
+      toggleClass(parent, "grow", width > 700);
+    }
+    toggleClass(this.element, "small", width < 400);
+    this.adjustInputBox();
+  }
+  void adjustInputBox() {
+    bool narrow = this.element.classList.contains("small") || this.badge.classList.contains("hidden");
+    this.input.style.paddingRight = if (narrow) { "25px" } else { "150px" };
+  }
+}
+
+export constructor FilterWidget;

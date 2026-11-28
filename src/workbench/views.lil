@@ -15,6 +15,51 @@ import { contextMatches, onDidChangeContext } from "../platform/commands";
 
 export int PANE_HEADER_SIZE = 28;
 
+// Custom action view items (a filter box, a select): the renderer fills the action's li in
+// whichever toolbar rendered it last, so a widget moves between the pane header and the
+// container title like upstream's action view item providers.
+export Map<string, func(HTMLElement)->void> actionViewItems = new Map();
+
+export void renderActionViewItems(Action[] actions) {
+  for (Action a of actions) {
+    HTMLElement? li = a.item;
+    if (actionViewItems.has(a.id) && li != null) {
+      func(HTMLElement)->void r = actionViewItems.get(a.id) as JsValue as func(HTMLElement)->void;
+      li.innerHTML = "";
+      li.className = "action-item" + if (a.cls.length > 0) { " " + a.cls } else { "" };
+      r(li);
+    }
+  }
+}
+
+// The invisible scrollbars and shadows of a .monaco-scrollable-element (scrollableElement.ts).
+export class ScrollbarDecor {
+  HTMLElement h;
+  HTMLElement hSlider;
+  HTMLElement v;
+  HTMLElement vSlider;
+  init(HTMLElement scrollable) {
+    this.h = div(scrollable, "invisible scrollbar horizontal");
+    this.h.setAttribute("role", "presentation");
+    this.h.setAttribute("aria-hidden", "true");
+    this.hSlider = div(this.h, "slider");
+    this.v = div(scrollable, "invisible scrollbar vertical");
+    this.v.setAttribute("role", "presentation");
+    this.v.setAttribute("aria-hidden", "true");
+    this.vSlider = div(this.v, "slider");
+    div(scrollable, "shadow");
+    div(scrollable, "shadow");
+    div(scrollable, "shadow");
+    this.layout(0, 0, 0, 0);
+  }
+  void layout(int hWidth, int hHeight, int vWidth, int vHeight) {
+    this.h.setAttribute("style", `position: absolute; width: ${hWidth}px; height: ${hHeight}px; left: 0px; bottom: 0px;`);
+    this.hSlider.setAttribute("style", `position: absolute; top: 0px; left: 0px; height: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; width: ${hWidth}px;`);
+    this.v.setAttribute("style", `position: absolute; width: ${vWidth}px; height: ${vHeight}px; right: 0px; top: 0px;`);
+    this.vSlider.setAttribute("style", `position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict; height: ${vHeight}px;`);
+  }
+}
+
 export class ViewDescriptor {
   string id;
   string name;
@@ -29,6 +74,7 @@ export class ViewDescriptor {
   int minimumBodySize = 120;
   float weight = 1.0;
   func(ViewPane)->void render;
+  (func(ViewPane)->void)? onCreate = null;  // runs when the pane is built, even if collapsed
   init(string id, string name, string containerId, string icon, int order, func(ViewPane)->void render) {
     this.id = id;
     this.name = name;
@@ -119,10 +165,12 @@ export class ViewPane {
   HTMLElement body;         // .pane-body
   HTMLElement titleEl;      // h3.title
   HTMLElement twisty;
+  HTMLElement iconEl;
   HTMLElement? descriptionEl = null;
   Toolbar toolbar;
   bool expanded;
   bool headerVisible = true;
+  bool horizontalPane = false;
   bool rendered = false;
   int width = 0;
   int height = 0;           // body height
@@ -150,12 +198,13 @@ export class ViewPane {
       this.header.classList.add(descriptor.headerClass);
     }
     this.twisty = div(this.header, "twisty-container codicon");
-    HTMLElement icon = div(this.header, "icon codicon codicon-" + descriptor.icon);
+    this.iconEl = div(this.header, "icon codicon codicon-" + descriptor.icon);
     this.titleEl = append(this.header, el("h3", "title"));
     this.titleEl.textContent = descriptor.name;
     this.titleEl.title = descriptor.name;
     HTMLElement actionsEl = div(this.header, "actions");
     this.toolbar = new Toolbar(actionsEl, false, "toolbar");
+    this.toolbar.bar.container.setAttribute("aria-label", descriptor.name + " actions");
     this.body = div(this.element, "pane-body");
     ViewPane self = this;
     this.header.addEventListener("click", (Event e) => {
@@ -173,6 +222,10 @@ export class ViewPane {
       }
     });
     this.updateHeader();
+    if (descriptor.onCreate != null) {
+      func(ViewPane)->void created = descriptor.onCreate as JsValue as func(ViewPane)->void;
+      created(this);
+    }
   }
   void updateHeader() {
     toggleClass(this.element, "expanded", this.expanded);
@@ -200,6 +253,7 @@ export class ViewPane {
     this.actions = actions;
     this.menu = menu;
     this.toolbar.setActions(actions, menu);
+    renderActionViewItems(actions);
     this.onDidChangeActions.fire();
   }
   void setExpanded(bool expanded) {
@@ -216,7 +270,7 @@ export class ViewPane {
   }
   void setHeaderVisible(bool visible) {
     this.headerVisible = visible;
-    this.header.style.display = if (visible) { "" } else { "none" };
+    toggleClass(this.header, "hidden", !visible);
     toggleClass(this.element, "merged-header", !visible);
   }
   void renderIfNeeded() {
@@ -241,12 +295,25 @@ export class ViewPane {
     }
     this.width = width;
     this.height = bodyHeight;
-    this.body.style.height = `${bodyHeight}px`;
+    if (!this.horizontalPane) {
+      this.body.style.height = `${bodyHeight}px`;
+    }
     if (this.expanded) {
+      toggleClass(this.body, "wide", width >= 600);
       for (func(int, int)->void fn of this.layoutListeners) {
         fn(width, bodyHeight);
       }
     }
+  }
+  // Panel panes (viewPane.ts, panel location): laid out side by side, panel section colours.
+  void usePanelStyle() {
+    this.horizontalPane = true;
+    this.element.classList.remove("vertical");
+    this.element.classList.add("horizontal");
+    this.element.setAttribute("style", "border-left: 1px solid var(--vscode-panelSection-border);");
+    this.header.setAttribute("style", "color: var(--vscode-panelSectionHeader-foreground); background-color: var(--vscode-panelSectionHeader-background);");
+    this.iconEl.setAttribute("style", "color: var(--vscode-panelSectionHeader-foreground, var(--vscode-foreground));");
+    this.iconEl.setAttribute("aria-label", this.descriptor.name);
   }
   void fireVisibility(bool visible) {
     for (func(bool)->void fn of this.visibilityListeners) {
@@ -263,18 +330,34 @@ export class PaneView {
   ViewPane[] panes = [];
   int width = 0;
   int height = 0;
+  bool horizontal = false;
+  ScrollbarDecor? decor = null;
   init(HTMLElement parent) {
     this.element = div(parent, "monaco-pane-view");
     this.split = new SplitView(true, "");
     this.element.appendChild(this.split.element);
+  }
+  // Panel and secondary side bar pane views: panes side by side in the panel, plus the
+  // split view's scrollbars. Call before adding panes.
+  void setOrientation(bool horizontal) {
+    this.horizontal = horizontal;
+    this.split.element.remove();
+    this.split = new SplitView(!horizontal, "");
+    this.element.appendChild(this.split.element);
+    this.decor = new ScrollbarDecor(this.split.scrollable);
   }
   void addPane(ViewPane pane) {
     SplitItem item = this.split.addItem(PANE_HEADER_SIZE, PANE_HEADER_SIZE, 100000, pane.expanded);
     item.view.classList.add("visible");
     item.view.appendChild(pane.element);
     pane.item = item;
+    PaneView pv = this;
     item.onLayout = (int size, int ortho) => {
-      pane.layout(ortho, size);
+      if (pv.horizontal) {
+        pane.layout(size, ortho);
+      } else {
+        pane.layout(ortho, size);
+      }
     };
     this.panes.push(pane);
     PaneView self = this;
@@ -309,7 +392,19 @@ export class PaneView {
   void layout(int width, int height) {
     this.width = width;
     this.height = height;
-    this.split.layout(height, width);
+    if (this.horizontal) {
+      this.split.layout(width, height);
+    } else {
+      this.split.layout(height, width);
+    }
+    ScrollbarDecor? d = this.decor;
+    if (d != null) {
+      if (this.horizontal) {
+        d.layout(width, 8, 0, 0);
+      } else {
+        d.layout(0, 0, 8, height);
+      }
+    }
   }
 }
 
@@ -336,8 +431,15 @@ export class ContainerView {
     }
     PaneView pv = new PaneView(this.element);
     this.paneView = pv;
+    bool isPanel = kindClass == "panel";
+    if (kindClass != "viewlet") {
+      pv.setOrientation(isPanel);
+    }
     for (ViewDescriptor d of container.views) {
       ViewPane p = new ViewPane(d);
+      if (isPanel) {
+        p.usePanelStyle();
+      }
       p.onDidChangeActions.on(() => { container.onDidChangeTitleActions.fire(); });
       this.panes.push(p);
       pv.addPane(p);
@@ -378,7 +480,10 @@ export class ContainerView {
     this.element.style.height = `${height}px`;
     if (this.paneView != null) {
       PaneView pv = this.paneView as JsValue as PaneView;
-      pv.layout(width, height);
+      // Panel and secondary side bar views are laid out 5px shorter than their content
+      // area (measured on VS Code master: 258px content, 253px views).
+      int h = if (pv.horizontal || pv.decor != null) { height - 5 } else { height };
+      pv.layout(width, if (h < 0) { 0 } else { h });
     } else if (this.container.layoutBody != null) {
       func(int, int)->void f = this.container.layoutBody as JsValue as func(int, int)->void;
       f(width, height);

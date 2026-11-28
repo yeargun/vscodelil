@@ -109,7 +109,7 @@ export void registerCoreActions() {
   registerKeybinding("cmd+o", "workbench.action.files.openFileFolder", "");
 
   panel.setGlobalActions([
-    new Action("workbench.action.toggleMaximizedPanel", "Maximize Panel Size", "panel-maximize", () => { togglePanelMaximized(); }),
+    new Action("workbench.action.toggleMaximizedPanel", "Maximize Panel", "panel-maximize", () => { togglePanelMaximized(); }),
     new Action("workbench.action.closePanel", "Hide Panel (⌘J)", "panel-close", () => { setPanelVisible(false); })
   ]);
   auxiliarybar.setGlobalActions([
