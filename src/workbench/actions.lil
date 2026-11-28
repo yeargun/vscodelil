@@ -1,0 +1,127 @@
+// Core workbench commands (vs/workbench/browser/actions/layoutActions.ts, windowActions.ts,
+// viewlet/panel commands): toggling parts, opening view containers, window commands.
+
+import { registerCommand, registerHiddenCommand, registerKeybinding, executeCommand } from "../platform/commands";
+import { setSideBarVisible, setPanelVisible, setAuxiliaryBarVisible, setStatusBarVisible, setActivityBarVisible, togglePanelMaximized, isVisible, sidebarPart, panelPart, auxiliarybarPart, statusbarPart, activitybarPart, onDidChangePartVisibility } from "./layout";
+import { sidebar, panel, auxiliarybar } from "./parts/parts";
+import { ViewContainer, containersAt } from "./views";
+import { updateChecked } from "./parts/activitybar/activitybar";
+import { sendHost, invoke } from "../base/host";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+
+export void openContainer(string id) {
+  for (ViewContainer c of containersAt("sidebar")) {
+    if (c.id == id) {
+      setSideBarVisible(true);
+      sidebar.open(id);
+      updateChecked();
+      return;
+    }
+  }
+  for (ViewContainer c of containersAt("panel")) {
+    if (c.id == id) {
+      setPanelVisible(true);
+      panel.open(id);
+      return;
+    }
+  }
+  for (ViewContainer c of containersAt("auxiliarybar")) {
+    if (c.id == id) {
+      setAuxiliaryBarVisible(true);
+      auxiliarybar.open(id);
+      return;
+    }
+  }
+}
+
+// Like the view shortcuts: opens the container, or hides it if it is open and focused.
+void toggleContainer(string id) {
+  for (ViewContainer c of containersAt("panel")) {
+    if (c.id == id && isVisible(panelPart) && panel.activeId == id) {
+      setPanelVisible(false);
+      return;
+    }
+  }
+  openContainer(id);
+}
+
+void windowCommand(string cmd) {
+  sendHost("window.command", cmd as JsValue);
+}
+
+export void registerCoreActions() {
+  for (ViewContainer c of containersAt("sidebar")) {
+    string id = c.id;
+    registerCommand(id, "Show " + c.title, "View", (JsValue a) => { openContainer(id); });
+  }
+  for (ViewContainer c of containersAt("panel")) {
+    string id = c.id;
+    registerCommand(id, "Focus on " + c.title + " View", "View", (JsValue a) => { toggleContainer(id); });
+  }
+  registerCommand("workbench.action.toggleSidebarVisibility", "Toggle Primary Side Bar Visibility", "View", (JsValue a) => {
+    setSideBarVisible(!isVisible(sidebarPart));
+    updateChecked();
+  });
+  registerCommand("workbench.action.togglePanel", "Toggle Panel Visibility", "View", (JsValue a) => {
+    bool show = !isVisible(panelPart);
+    setPanelVisible(show);
+    if (show && panel.activeId.length == 0) {
+      panel.open("terminal");
+    }
+  });
+  registerCommand("workbench.action.toggleAuxiliaryBar", "Toggle Secondary Side Bar Visibility", "View", (JsValue a) => {
+    setAuxiliaryBarVisible(!isVisible(auxiliarybarPart));
+  });
+  registerCommand("workbench.action.toggleStatusbarVisibility", "Toggle Status Bar Visibility", "View", (JsValue a) => {
+    setStatusBarVisible(!isVisible(statusbarPart));
+  });
+  registerCommand("workbench.action.toggleActivityBarVisibility", "Toggle Activity Bar Visibility", "View", (JsValue a) => {
+    setActivityBarVisible(!isVisible(activitybarPart));
+  });
+  registerCommand("workbench.action.toggleMaximizedPanel", "Toggle Maximized Panel", "View", (JsValue a) => { togglePanelMaximized(); });
+  registerCommand("workbench.action.closePanel", "Hide Panel", "View", (JsValue a) => { setPanelVisible(false); });
+  registerCommand("workbench.action.closeSidebar", "Close Primary Side Bar", "View", (JsValue a) => { setSideBarVisible(false); updateChecked(); });
+  registerCommand("workbench.action.closeAuxiliaryBar", "Hide Secondary Side Bar", "View", (JsValue a) => { setAuxiliaryBarVisible(false); });
+  registerCommand("workbench.action.toggleFullScreen", "Toggle Full Screen", "View", (JsValue a) => { windowCommand("toggleFullScreen"); });
+  registerCommand("workbench.action.toggleDevTools", "Toggle Developer Tools", "Developer", (JsValue a) => { windowCommand("toggleDevTools"); });
+  registerCommand("workbench.action.reloadWindow", "Reload Window", "Developer", (JsValue a) => { windowCommand("reload"); });
+  registerCommand("workbench.action.zoomIn", "Zoom In", "View", (JsValue a) => { windowCommand("zoomIn"); });
+  registerCommand("workbench.action.zoomOut", "Zoom Out", "View", (JsValue a) => { windowCommand("zoomOut"); });
+  registerCommand("workbench.action.zoomReset", "Reset Zoom", "View", (JsValue a) => { windowCommand("zoomReset"); });
+  registerCommand("workbench.action.closeWindow", "Close Window", "", (JsValue a) => { windowCommand("close"); });
+  registerCommand("workbench.action.quit", "Quit", "", (JsValue a) => { windowCommand("quit"); });
+  registerCommand("workbench.action.minimizeWindow", "Minimize Window", "", (JsValue a) => { windowCommand("minimize"); });
+  registerCommand("workbench.action.newWindow", "New Window", "", (JsValue a) => { invoke("window.newWindow", null as JsValue); });
+  registerCommand("workbench.action.files.openFolder", "Open Folder...", "File", (JsValue a) => { openFolderDialog(); });
+  registerCommand("workbench.action.files.openFileFolder", "Open...", "File", (JsValue a) => { openFolderDialog(); });
+  registerKeybinding("cmd+b", "workbench.action.toggleSidebarVisibility", "");
+  registerKeybinding("cmd+j", "workbench.action.togglePanel", "");
+  registerKeybinding("alt+cmd+b", "workbench.action.toggleAuxiliaryBar", "");
+  registerKeybinding("ctrl+cmd+f", "workbench.action.toggleFullScreen", "");
+  registerKeybinding("alt+cmd+i", "workbench.action.toggleDevTools", "");
+  registerKeybinding("cmd+r", "workbench.action.reloadWindow", "isDevelopment");
+  registerKeybinding("cmd+=", "workbench.action.zoomIn", "");
+  registerKeybinding("cmd+-", "workbench.action.zoomOut", "");
+  registerKeybinding("cmd+numpad0", "workbench.action.zoomReset", "");
+  registerKeybinding("shift+cmd+w", "workbench.action.closeWindow", "");
+  registerKeybinding("cmd+q", "workbench.action.quit", "");
+  registerKeybinding("shift+cmd+n", "workbench.action.newWindow", "");
+  registerKeybinding("cmd+o", "workbench.action.files.openFileFolder", "");
+
+  panel.setGlobalActions([
+    new Action("workbench.action.toggleMaximizedPanel", "Maximize Panel Size", "panel-maximize", () => { togglePanelMaximized(); }),
+    new Action("workbench.action.closePanel", "Hide Panel (⌘J)", "panel-close", () => { setPanelVisible(false); })
+  ]);
+  auxiliarybar.setGlobalActions([
+    new Action("workbench.action.toggleMaximizedAuxiliaryBar", "Maximize Secondary Side Bar", "auxiliarybar-maximize", () => {}),
+    new Action("workbench.action.closeAuxiliaryBar", "Hide Secondary Side Bar (⌥⌘B)", "auxiliarybar-close", () => { setAuxiliaryBarVisible(false); })
+  ]);
+  sidebar.setGlobalActions([]);
+}
+
+async void openFolderDialog() {
+  JsValue folder = await invoke("window.openFolderDialog", null as JsValue);
+  if (folder is string) {
+    invoke("window.openFolder", folder);
+  }
+}

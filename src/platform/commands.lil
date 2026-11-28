@@ -1,0 +1,515 @@
+// Commands, context keys, keybindings and menus (vs/platform/commands, contextkey,
+// keybinding, actions). One registry each, shared by every part.
+
+import { Emitter, Signal, Disposable } from "vscode-base/src/common/event";
+import { Event, KeyboardEvent, asKey, document, console } from "vscode-base/src/browser/dom";
+
+// ---- commands ------------------------------------------------------------------------
+
+export class Command {
+  string id;
+  string title;
+  string category;
+  string icon;
+  string precondition;
+  bool palette;
+  func(JsValue)->void run;
+  init(string id, string title, string category, func(JsValue)->void run) {
+    this.id = id;
+    this.title = title;
+    this.category = category;
+    this.icon = "";
+    this.precondition = "";
+    this.palette = title.length > 0;
+    this.run = run;
+  }
+  string label() {
+    if (this.category.length > 0) {
+      return this.category + ": " + this.title;
+    }
+    return this.title;
+  }
+}
+
+export Map<string, Command> commands = new Map();
+export Command[] commandList = [];
+export Emitter<string> onDidExecuteCommand = new Emitter();
+
+export Command registerCommand(string id, string title, string category, func(JsValue)->void run) {
+  Command c = new Command(id, title, category, run);
+  Command? existing = commands.get(id);
+  if (existing != null) {
+    int i = commandList.indexOf(existing);
+    if (i >= 0) {
+      commandList.splice(i, 1);
+    }
+  }
+  commands.set(id, c);
+  commandList.push(c);
+  return c;
+}
+
+// A command not shown in the command palette.
+export Command registerHiddenCommand(string id, func(JsValue)->void run) {
+  Command c = registerCommand(id, "", "", run);
+  c.palette = false;
+  return c;
+}
+
+export bool executeCommand(string id, JsValue arg) {
+  Command? c = commands.get(id);
+  if (c == null) {
+    console.warn("command not found: " + id);
+    return false;
+  }
+  if (c.precondition.length > 0 && !contextMatches(c.precondition)) {
+    return false;
+  }
+  c.run(arg);
+  onDidExecuteCommand.fire(id);
+  return true;
+}
+
+export bool runCommand(string id) {
+  return executeCommand(id, null as JsValue);
+}
+
+// ---- context keys --------------------------------------------------------------------
+
+export Map<string, string> contextKeys = new Map();
+export Signal onDidChangeContext = new Signal();
+
+export void setContext(string key, string value) {
+  string? old = contextKeys.get(key);
+  if (old == null || old != value) {
+    contextKeys.set(key, value);
+    onDidChangeContext.fire();
+  }
+}
+
+export void setContextBool(string key, bool value) {
+  setContext(key, if (value) { "true" } else { "false" });
+}
+
+export string getContext(string key) {
+  return contextKeys.get(key) ?? "";
+}
+
+bool truthyContext(string key) {
+  string v = getContext(key);
+  return v.length > 0 && v != "false" && v != "0";
+}
+
+// Evaluates a `when` clause: `a && !b || c == 'x' && d != y`, `a =~ /re/` unsupported.
+export bool contextMatches(string when) {
+  string w = when.trim();
+  if (w.length == 0) {
+    return true;
+  }
+  string[] ors = w.split("||");
+  for (string alt of ors) {
+    bool all = true;
+    string[] ands = alt.split("&&");
+    for (string raw of ands) {
+      if (!termMatches(raw.trim())) {
+        all = false;
+        break;
+      }
+    }
+    if (all) {
+      return true;
+    }
+  }
+  return false;
+}
+
+string unquote(string s) {
+  string t = s.trim();
+  if (t.length >= 2 && (t.startsWith("'") || t.startsWith("\""))) {
+    return t.slice(1, t.length - 1);
+  }
+  return t;
+}
+
+bool termMatches(string term) {
+  if (term == "true") {
+    return true;
+  }
+  if (term == "false") {
+    return false;
+  }
+  int ne = term.indexOf("!=");
+  if (ne > 0) {
+    return getContext(term.slice(0, ne).trim()) != unquote(term.slice(ne + 2));
+  }
+  int eq = term.indexOf("==");
+  if (eq > 0) {
+    return getContext(term.slice(0, eq).trim()) == unquote(term.slice(eq + 2));
+  }
+  if (term.startsWith("!")) {
+    return !truthyContext(term.slice(1).trim());
+  }
+  return truthyContext(term);
+}
+
+// ---- keybindings ---------------------------------------------------------------------
+
+export class Keybinding {
+  string key;        // normalized chord(s): "cmd+shift+p" or "cmd+k cmd+s"
+  string command;
+  string when;
+  JsValue arg;
+  init(string key, string command, string when, JsValue arg) {
+    this.key = key;
+    this.command = command;
+    this.when = when;
+    this.arg = arg;
+  }
+}
+
+export Keybinding[] keybindings = [];
+string pendingChord = "";
+export Emitter<string> onChordStatus = new Emitter();
+
+export void registerKeybinding(string key, string command, string when) {
+  keybindings.push(new Keybinding(normalizeKey(key), command, when, null as JsValue));
+}
+
+export void registerKeybindingWithArg(string key, string command, string when, JsValue arg) {
+  keybindings.push(new Keybinding(normalizeKey(key), command, when, arg));
+}
+
+// "Cmd+Shift+P" -> "cmd+shift+p" with modifiers in canonical order ctrl, shift, alt, cmd.
+export string normalizeKey(string key) {
+  string[] chords = key.trim().toLowerCase().split(" ");
+  string[] out = [];
+  for (string chord of chords) {
+    if (chord.length == 0) {
+      continue;
+    }
+    string[] parts = chord.split("+");
+    bool ctrl = false;
+    bool shift = false;
+    bool alt = false;
+    bool meta = false;
+    string base = "";
+    for (string p of parts) {
+      if (p == "ctrl") {
+        ctrl = true;
+      } else if (p == "shift") {
+        shift = true;
+      } else if (p == "alt" || p == "option") {
+        alt = true;
+      } else if (p == "cmd" || p == "meta" || p == "win") {
+        meta = true;
+      } else if (p.length == 0) {
+        base = "+";
+      } else {
+        base = p;
+      }
+    }
+    out.push(chordString(ctrl, shift, alt, meta, base));
+  }
+  return out.join(" ");
+}
+
+string chordString(bool ctrl, bool shift, bool alt, bool meta, string base) {
+  string s = "";
+  if (ctrl) {
+    s = s + "ctrl+";
+  }
+  if (shift) {
+    s = s + "shift+";
+  }
+  if (alt) {
+    s = s + "alt+";
+  }
+  if (meta) {
+    s = s + "cmd+";
+  }
+  return s + base;
+}
+
+// Key name from a KeyboardEvent, based on `code` so that alt/shift layouts still match.
+export string eventKeyName(KeyboardEvent e) {
+  string code = e.code;
+  if (code.startsWith("Key")) {
+    return code.slice(3).toLowerCase();
+  }
+  if (code.startsWith("Digit")) {
+    return code.slice(5);
+  }
+  if (code.startsWith("Numpad")) {
+    return "numpad_" + code.slice(6).toLowerCase();
+  }
+  if (code == "Backquote") { return "`"; }
+  if (code == "Minus") { return "-"; }
+  if (code == "Equal") { return "="; }
+  if (code == "BracketLeft") { return "["; }
+  if (code == "BracketRight") { return "]"; }
+  if (code == "Backslash") { return "\\"; }
+  if (code == "Semicolon") { return ";"; }
+  if (code == "Quote") { return "'"; }
+  if (code == "Comma") { return ","; }
+  if (code == "Period") { return "."; }
+  if (code == "Slash") { return "/"; }
+  if (code == "Space") { return "space"; }
+  if (code == "Enter" || code == "NumpadEnter") { return "enter"; }
+  if (code == "Escape") { return "escape"; }
+  if (code == "Backspace") { return "backspace"; }
+  if (code == "Delete") { return "delete"; }
+  if (code == "Tab") { return "tab"; }
+  if (code == "ArrowUp") { return "up"; }
+  if (code == "ArrowDown") { return "down"; }
+  if (code == "ArrowLeft") { return "left"; }
+  if (code == "ArrowRight") { return "right"; }
+  if (code == "PageUp") { return "pageup"; }
+  if (code == "PageDown") { return "pagedown"; }
+  if (code == "Home") { return "home"; }
+  if (code == "End") { return "end"; }
+  if (code.length == 0) {
+    return e.key.toLowerCase();
+  }
+  return code.toLowerCase();
+}
+
+export string eventChord(KeyboardEvent e) {
+  return chordString(e.ctrlKey, e.shiftKey, e.altKey, e.metaKey, eventKeyName(e));
+}
+
+bool isModifierOnly(string name) {
+  return name == "shiftleft" || name == "shiftright" || name == "controlleft" || name == "controlright" || name == "altleft" || name == "altright" || name == "metaleft" || name == "metaright" || name == "capslock";
+}
+
+// Resolves a keydown. Later registrations win, like VS Code's user > default ordering.
+export bool dispatchKey(KeyboardEvent e) {
+  string name = eventKeyName(e);
+  if (isModifierOnly(name)) {
+    return false;
+  }
+  string chord = eventChord(e);
+  string full = if (pendingChord.length > 0) { pendingChord + " " + chord } else { chord };
+  bool isPrefix = false;
+  int i = keybindings.length - 1;
+  while (i >= 0) {
+    Keybinding kb = keybindings[i];
+    if (kb.key == full && contextMatches(kb.when)) {
+      pendingChord = "";
+      onChordStatus.fire("");
+      e.preventDefault();
+      e.stopPropagation();
+      if (kb.command.startsWith("-")) {
+        return true;
+      }
+      executeCommand(kb.command, kb.arg);
+      return true;
+    }
+    if (kb.key.startsWith(full + " ") && contextMatches(kb.when)) {
+      isPrefix = true;
+    }
+    i = i - 1;
+  }
+  if (isPrefix) {
+    pendingChord = full;
+    onChordStatus.fire(`(${labelForKey(full)}) was pressed. Waiting for second key of chord...`);
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
+  }
+  if (pendingChord.length > 0) {
+    string was = pendingChord;
+    pendingChord = "";
+    onChordStatus.fire(`The key combination (${labelForKey(was)}, ${labelForKey(chord)}) is not a command.`);
+    e.preventDefault();
+    return true;
+  }
+  return false;
+}
+
+// The keybinding shown for a command, or "" if none.
+export string keybindingFor(string command) {
+  int i = keybindings.length - 1;
+  while (i >= 0) {
+    if (keybindings[i].command == command) {
+      return keybindings[i].key;
+    }
+    i = i - 1;
+  }
+  return "";
+}
+
+// macOS key label: "cmd+shift+p" -> "⇧⌘P".
+export string labelForKey(string key) {
+  string[] chords = key.split(" ");
+  string[] out = [];
+  for (string chord of chords) {
+    string[] parts = chord.split("+");
+    string mods = "";
+    string base = "";
+    for (string p of parts) {
+      if (p == "ctrl") {
+        mods = mods + "⌃";
+      } else if (p == "shift") {
+        mods = mods + "⇧";
+      } else if (p == "alt") {
+        mods = mods + "⌥";
+      } else if (p == "cmd") {
+        mods = mods + "⌘";
+      } else {
+        base = keyLabel(p);
+      }
+    }
+    out.push(mods + base);
+  }
+  return out.join(" ");
+}
+
+// Parts of a key label, as VS Code renders them in .monaco-keybinding-key elements.
+export string[] keyLabelParts(string key) {
+  string[] out = [];
+  string[] chords = key.split(" ");
+  for (string chord of chords) {
+    string[] parts = chord.split("+");
+    for (string p of parts) {
+      if (p == "ctrl") {
+        out.push("⌃");
+      } else if (p == "shift") {
+        out.push("⇧");
+      } else if (p == "alt") {
+        out.push("⌥");
+      } else if (p == "cmd") {
+        out.push("⌘");
+      } else {
+        out.push(keyLabel(p));
+      }
+    }
+    out.push(" ");
+  }
+  out.pop();
+  return out;
+}
+
+string keyLabel(string p) {
+  if (p == "enter") { return "Enter"; }
+  if (p == "escape") { return "Escape"; }
+  if (p == "backspace") { return "⌫"; }
+  if (p == "delete") { return "Delete"; }
+  if (p == "tab") { return "Tab"; }
+  if (p == "space") { return "Space"; }
+  if (p == "up") { return "UpArrow"; }
+  if (p == "down") { return "DownArrow"; }
+  if (p == "left") { return "LeftArrow"; }
+  if (p == "right") { return "RightArrow"; }
+  if (p == "pageup") { return "PageUp"; }
+  if (p == "pagedown") { return "PageDown"; }
+  if (p == "home") { return "Home"; }
+  if (p == "end") { return "End"; }
+  if (p == "`") { return "`"; }
+  if (p.length == 1) {
+    return p.toUpperCase();
+  }
+  return p.charAt(0).toUpperCase() + p.slice(1);
+}
+
+export void installKeyboardDispatcher() {
+  document.addEventListener("keydown", (Event ev) => {
+    KeyboardEvent e = asKey(ev);
+    if (e.isComposing) {
+      return;
+    }
+    dispatchKey(e);
+  }, true);
+}
+
+// ---- menus ---------------------------------------------------------------------------
+
+export class MenuItem {
+  string menu;       // "view/title", "editor/title", "explorer/context", "MenubarFileMenu", ...
+  string command;
+  string title;      // overrides the command title when set
+  string icon;       // codicon name; shown inline when group is "navigation"
+  string group;      // "navigation" = inline action; otherwise "1_x" groups in the context menu
+  int order;
+  string when;
+  string toggled;    // context expression rendering the item checked
+  string submenu;    // id of a submenu instead of a command
+  init(string menu, string command, string title, string icon, string group, int order, string when) {
+    this.menu = menu;
+    this.command = command;
+    this.title = title;
+    this.icon = icon;
+    this.group = group;
+    this.order = order;
+    this.when = when;
+    this.toggled = "";
+    this.submenu = "";
+  }
+  string label() {
+    if (this.title.length > 0) {
+      return this.title;
+    }
+    Command? c = commands.get(this.command);
+    if (c != null) {
+      return c.title;
+    }
+    return this.command;
+  }
+}
+
+export Map<string, MenuItem[]> menus = new Map();
+export Signal onDidChangeMenus = new Signal();
+
+export MenuItem appendMenuItem(string menu, string command, string title, string icon, string group, int order, string when) {
+  MenuItem item = new MenuItem(menu, command, title, icon, group, order, when);
+  MenuItem[]? list = menus.get(menu);
+  if (list == null) {
+    MenuItem[] fresh = [item];
+    menus.set(menu, fresh);
+  } else {
+    list.push(item);
+  }
+  onDidChangeMenus.fire();
+  return item;
+}
+
+// Visible items of a menu sorted by group then order.
+export MenuItem[] menuItems(string menu) {
+  MenuItem[] result = [];
+  MenuItem[]? list = menus.get(menu);
+  if (list == null) {
+    return result;
+  }
+  for (MenuItem m of list) {
+    if (contextMatches(m.when)) {
+      result.push(m);
+    }
+  }
+  return sortItems(result);
+}
+
+MenuItem[] sortItems(MenuItem[] items) {
+  // insertion sort: menus are short
+  MenuItem[] a = items.slice(0);
+  for (int i = 1; i < a.length; i++) {
+    MenuItem cur = a[i];
+    int j = i - 1;
+    while (j >= 0 && compareMenu(a[j], cur) > 0) {
+      a[j + 1] = a[j];
+      j = j - 1;
+    }
+    a[j + 1] = cur;
+  }
+  return a;
+}
+
+int compareMenu(MenuItem a, MenuItem b) {
+  string ga = if (a.group == "navigation") { "" } else { a.group };
+  string gb = if (b.group == "navigation") { "" } else { b.group };
+  if (ga < gb) {
+    return -1;
+  }
+  if (ga > gb) {
+    return 1;
+  }
+  return a.order - b.order;
+}

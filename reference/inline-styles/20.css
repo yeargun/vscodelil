@@ -1,0 +1,10 @@
+.quick-input-list .quick-input-list-entry { border-top-color:  var(--vscode-pickerGroup-border); }
+.quick-input-list .quick-input-list-separator { color:  var(--vscode-pickerGroup-foreground); }
+.quick-input-list .quick-input-list-separator-as-item { color: var(--vscode-descriptionForeground); }
+.quick-input-list .monaco-keybinding > .monaco-keybinding-key {
+background-color: var(--vscode-keybindingLabel-background);
+border-color: var(--vscode-keybindingLabel-border);
+border-bottom-color: var(--vscode-keybindingLabel-bottomBorder);
+box-shadow: inset 0 -1px 0 var(--vscode-widget-shadow);
+color: var(--vscode-keybindingLabel-foreground);
+}

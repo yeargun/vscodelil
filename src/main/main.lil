@@ -1,0 +1,294 @@
+// Electron main process (vs/code/electron-main): app lifecycle, the vscode-file protocol,
+// windows, the native menu and the IPC services the workbench calls.
+
+import { app, BrowserWindow, Window, ipcMain, protocol, net, pathToFileURL, join, dirname, resolve, existsSync, readFileSync, writeFileSync, mkdirSync, process, console, homedir, shell, dialog } from "./node";
+import { registerFileService } from "./files";
+import { registerSettings } from "./settings";
+import { buildMenu, registerContextMenu } from "./menu";
+import { jsonStringify, jsonParse, newObject, setProp, newUrl } from "vscode-base/src/common/js";
+import { registerSearch } from "./search";
+import { registerGit } from "./git";
+import { registerTerminal } from "./pty";
+
+export extern string __dirname;
+
+string root = dirname(__dirname);          // app root: out/.. (package.json lives there)
+string outDir = __dirname;                 // out/
+Window[] windows = [];
+
+app.setName("Code - LilScript");
+
+protocol.registerSchemesAsPrivileged([object {
+  scheme: "vscode-file",
+  privileges: object { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, codeCache: true, stream: true }
+}]);
+
+string statePath() {
+  return join(app.getPath("userData"), "state.json");
+}
+
+JsValue readState() {
+  try {
+    return jsonParse(readFileSync(statePath(), "utf8"));
+  } catch (auto e) {
+    return newObject();
+  }
+}
+
+void writeState(JsValue state) {
+  try {
+    mkdirSync(app.getPath("userData"), object { recursive: true });
+    writeFileSync(statePath(), jsonStringify(state), "utf8");
+  } catch (auto e) {
+  }
+}
+
+
+// The folder to open: the first non-flag argument, else the last folder, else none.
+string initialFolder() {
+  JsValue argv = process.argv;
+  int n = argv.length as JsValue as int;
+  int start = if (app.isPackaged) { 1 } else { 2 };
+  for (int i = start; i < n; i++) {
+    string a = argv[i] as string;
+    if (!a.startsWith("-") && a.length > 0) {
+      string p = resolve(a);
+      if (existsSync(p)) {
+        return p;
+      }
+    }
+  }
+  string? env = envString("VSCODELIL_FOLDER");
+  if (env != null) {
+    return env;
+  }
+  JsValue state = readState();
+  JsValue last = state.lastFolder;
+  if (last is string) {
+    if (existsSync(last)) {
+      return last;
+    }
+  }
+  return "";
+}
+
+string? envString(string key) {
+  JsValue v = process.env[key];
+  if (v is string) {
+    return v;
+  }
+  return null;
+}
+
+string currentFolder = "";
+
+Window createWindow(string folder) {
+  currentFolder = folder;
+  string? size = envString("VSCODELIL_WINDOW_SIZE");
+  int width = 1200;
+  int height = 800;
+  if (size != null) {
+    string[] parts = size.split("x");
+    width = toInt(parts[0]);
+    height = toInt(parts[1]);
+  }
+  JsValue opts = object {
+    width: width,
+    height: height,
+    minWidth: 400,
+    minHeight: 270,
+    show: false,
+    title: "Code - LilScript",
+    titleBarStyle: "hidden",
+    trafficLightPosition: object { x: 10, y: 10 },
+    backgroundColor: "#121314",
+    webPreferences: object {
+      preload: join(outDir, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: false,
+      additionalArguments: ["--vscodelil-folder=" + folder]
+    }
+  };
+  Window win = new BrowserWindow(opts) as Window;
+  windows.push(win);
+  win.once("ready-to-show", () => { win.show(); });
+  win.on("enter-full-screen", () => { win.webContents.send("window.fullscreen", true); });
+  win.on("leave-full-screen", () => { win.webContents.send("window.fullscreen", false); });
+  win.on("focus", () => { win.webContents.send("window.focus", true); });
+  win.on("blur", () => { win.webContents.send("window.focus", false); });
+  win.on("closed", () => {
+    int i = windows.indexOf(win);
+    if (i >= 0) {
+      windows.splice(i, 1);
+    }
+  });
+  win.loadURL("vscode-file://vscode-app" + join(outDir, "renderer/workbench.html"));
+  if (folder.length > 0) {
+    app.addRecentDocument(folder);
+    JsValue state = readState();
+    setProp(state, "lastFolder", folder);
+    writeState(state);
+  }
+  return win;
+}
+
+int toInt(string s) {
+  int n = 0;
+  for (int i = 0; i < s.length; i++) {
+    int c = s.charCodeAt(i);
+    if (c >= 48 && c <= 57) {
+      n = n * 10 + (c - 48);
+    }
+  }
+  return n;
+}
+
+Window? focusedWindow() {
+  JsValue w = BrowserWindow.getFocusedWindow();
+  if (w.truthy()) {
+    return w as Window;
+  }
+  if (windows.length > 0) {
+    return windows[0];
+  }
+  return null;
+}
+
+Window senderWindow(JsValue event) {
+  JsValue w = BrowserWindow.fromWebContents(event.sender);
+  return w as Window;
+}
+
+void registerWindowService() {
+  ipcMain.handle("workspace.get", (JsValue event, JsValue arg) => {
+    return object { folder: currentFolder, home: homedir(), appRoot: root, userData: app.getPath("userData"), version: "1.149.0" };
+  });
+  ipcMain.handle("window.openFolderDialog", (JsValue event, JsValue arg) => {
+    Window win = senderWindow(event);
+    return dialog.showOpenDialog(win, object { properties: ["openDirectory", "createDirectory"] }).then((JsValue r) => {
+      if (r.canceled.truthy()) {
+        return null as JsValue;
+      }
+      return r.filePaths[0];
+    }) as JsValue;
+  });
+  ipcMain.handle("window.openFileDialog", (JsValue event, JsValue arg) => {
+    Window win = senderWindow(event);
+    return dialog.showOpenDialog(win, object { properties: ["openFile", "multiSelections"] }).then((JsValue r) => {
+      if (r.canceled.truthy()) {
+        return null as JsValue;
+      }
+      return r.filePaths;
+    }) as JsValue;
+  });
+  ipcMain.handle("window.saveDialog", (JsValue event, JsValue arg) => {
+    Window win = senderWindow(event);
+    return dialog.showSaveDialog(win, object { defaultPath: arg }).then((JsValue r) => {
+      if (r.canceled.truthy()) {
+        return null as JsValue;
+      }
+      return r.filePath;
+    }) as JsValue;
+  });
+  ipcMain.handle("window.messageBox", (JsValue event, JsValue arg) => {
+    Window win = senderWindow(event);
+    return dialog.showMessageBox(win, arg).then((JsValue r) => r.response) as JsValue;
+  });
+  ipcMain.handle("window.openFolder", (JsValue event, JsValue arg) => {
+    string folder = arg as string;
+    Window win = senderWindow(event);
+    if (arg.truthy() && currentFolder.length == 0) {
+      currentFolder = folder;
+      JsValue state = readState();
+      setProp(state, "lastFolder", folder);
+      writeState(state);
+      win.webContents.reload();
+    } else {
+      createWindow(folder);
+    }
+    return true;
+  });
+  ipcMain.handle("window.newWindow", (JsValue event, JsValue arg) => {
+    createWindow("");
+    return true;
+  });
+  ipcMain.on("window.command", (JsValue event, JsValue arg) => {
+    Window win = senderWindow(event);
+    string cmd = arg as string;
+    if (cmd == "minimize") {
+      win.minimize();
+    } else if (cmd == "maximize") {
+      if (win.isMaximized()) {
+        win.unmaximize();
+      } else {
+        win.maximize();
+      }
+    } else if (cmd == "close") {
+      win.close();
+    } else if (cmd == "toggleFullScreen") {
+      win.setFullScreen(!win.isFullScreen());
+    } else if (cmd == "toggleDevTools") {
+      win.webContents.toggleDevTools();
+    } else if (cmd == "reload") {
+      win.webContents.reload();
+    } else if (cmd == "zoomIn") {
+      win.webContents.setZoomLevel(win.webContents.getZoomLevel() + 1.0);
+    } else if (cmd == "zoomOut") {
+      win.webContents.setZoomLevel(win.webContents.getZoomLevel() - 1.0);
+    } else if (cmd == "zoomReset") {
+      win.webContents.setZoomLevel(0.0);
+    } else if (cmd == "quit") {
+      app.quit();
+    }
+  });
+  ipcMain.on("window.setTitle", (JsValue event, JsValue arg) => {
+    senderWindow(event).setTitle(arg as string);
+  });
+  ipcMain.on("window.setDocumentEdited", (JsValue event, JsValue arg) => {
+    senderWindow(event).setDocumentEdited(arg.truthy());
+  });
+  ipcMain.on("window.setRepresentedFilename", (JsValue event, JsValue arg) => {
+    senderWindow(event).setRepresentedFilename(arg as string);
+  });
+  ipcMain.handle("shell.reveal", (JsValue event, JsValue arg) => {
+    shell.showItemInFolder(arg as string);
+    return true;
+  });
+  ipcMain.handle("shell.openExternal", (JsValue event, JsValue arg) => {
+    return shell.openExternal(arg as string) as JsValue;
+  });
+}
+
+app.whenReady().then((JsValue r) => {
+  protocol.handle("vscode-file", (JsValue request) => {
+    JsValue url = newUrl(request.url as string);
+    string path = decodeURIComponent(url.pathname as string);
+    return net.fetch(pathToFileURL(path).href as string);
+  });
+  registerFileService();
+  registerSettings();
+  registerWindowService();
+  registerContextMenu();
+  registerSearch();
+  registerGit();
+  registerTerminal();
+  buildMenu((string command) => {
+    Window? w = focusedWindow();
+    if (w != null) {
+      w.webContents.send("menu.command", command);
+    }
+  });
+  createWindow(initialFolder());
+  return null as JsValue;
+});
+
+extern string decodeURIComponent(string s);
+
+app.on("window-all-closed", () => { app.quit(); });
+app.on("activate", () => {
+  if (windows.length == 0) {
+    createWindow(initialFolder());
+  }
+});

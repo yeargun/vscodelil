@@ -1,0 +1,15 @@
+.monaco-list.list_id_1:hover .monaco-tl-indent > .indent-guide, .monaco-list.list_id_1.always .monaco-tl-indent > .indent-guide  { opacity: 1; border-color: var(--vscode-tree-inactiveIndentGuidesStroke); }
+.monaco-list.list_id_1 .monaco-tl-indent > .indent-guide.active { opacity: 1; border-color: var(--vscode-tree-indentGuidesStroke); }
+.monaco-list.list_id_1 .monaco-scrollable-element .monaco-tree-sticky-container { background-color: var(--vscode-sideBarStickyScroll-background); }
+.monaco-list.list_id_1 .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-row { background-color: var(--vscode-sideBarStickyScroll-background); }
+.monaco-list.list_id_1 .monaco-scrollable-element .monaco-tree-sticky-container { border-bottom: 1px solid var(--vscode-sideBarStickyScroll-border); }
+.monaco-list.list_id_1 .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-container-shadow { box-shadow: var(--vscode-sideBarStickyScroll-shadow) 0 6px 6px -6px inset; height: 3px; }
+.monaco-list.list_id_1.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { color: var(--vscode-list-focusForeground); }
+.monaco-list.list_id_1:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { color: inherit; }
+.monaco-list.list_id_1.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px;}
+.monaco-list.list_id_1:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused.selected { outline: inherit;}
+.monaco-list.list_id_1.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }
+.monaco-list.list_id_1:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { outline: inherit; }
+.context-menu-visible .monaco-list.list_id_1.last-focused.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.passive-focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }
+.context-menu-visible .monaco-list.list_id_1.last-focused.sticky-scroll-focused .monaco-list-rows .monaco-list-row.focused { outline: inherit; }
+.context-menu-visible .monaco-list.list_id_1.last-focused:not(.sticky-scroll-focused) .monaco-tree-sticky-container .monaco-list-rows .monaco-list-row.focused { outline: inherit; }

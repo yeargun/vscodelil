@@ -1,0 +1,172 @@
+// Typed view of the editor runtime (monacolil: monaco-editor reimplemented in LilScript),
+// delivered as lib/monaco/monaco.esm.js next to the workbench bundle.
+
+import extern { monaco, ready } from "./monaco/monaco.esm.js";
+import extern { themes } from "./themes.js";
+import { HTMLElement } from "vscode-base/src/browser/dom";
+
+export extern class Position {
+  int lineNumber;
+  int column;
+}
+
+export extern class Selection {
+  int startLineNumber;
+  int startColumn;
+  int endLineNumber;
+  int endColumn;
+  int positionLineNumber;
+  int positionColumn;
+}
+
+export extern class Disposer {
+  void dispose();
+}
+
+export extern class TextModel {
+  string getValue();
+  void setValue(string value);
+  int getLineCount();
+  string getLineContent(int lineNumber);
+  string getLanguageId();
+  int getVersionId();
+  int getAlternativeVersionId();
+  JsValue uri;
+  string getEOL();
+  JsValue getOptions();
+  void dispose();
+  bool isDisposed();
+  Disposer onDidChangeContent(func(JsValue)->void cb);
+}
+
+export extern class CodeEditor {
+  string getValue();
+  void setValue(string value);
+  TextModel? getModel();
+  void setModel(TextModel? model);
+  Position? getPosition();
+  void setPosition(JsValue position);
+  Selection? getSelection();
+  JsValue getSelections();
+  void setSelection(JsValue range);
+  void revealLineInCenter(int line);
+  void revealLineInCenterIfOutsideViewport(int line);
+  void focus();
+  bool hasTextFocus();
+  bool hasWidgetFocus();
+  void layout(JsValue dimension);
+  void trigger(string source, string handlerId, JsValue payload);
+  void updateOptions(JsValue options);
+  JsValue saveViewState();
+  void restoreViewState(JsValue state);
+  JsValue getAction(string id);
+  JsValue getDomNode();
+  void dispose();
+  Disposer onDidChangeModelContent(func(JsValue)->void cb);
+  Disposer onDidChangeCursorPosition(func(JsValue)->void cb);
+  Disposer onDidChangeCursorSelection(func(JsValue)->void cb);
+  Disposer onDidFocusEditorText(func(JsValue)->void cb);
+  Disposer onDidBlurEditorText(func(JsValue)->void cb);
+  Disposer onDidFocusEditorWidget(func(JsValue)->void cb);
+}
+
+export extern class EditorApi {
+  CodeEditor create(HTMLElement el, JsValue options);
+  JsValue createDiffEditor(HTMLElement el, JsValue options);
+  TextModel createModel(string value, string language, JsValue uri);
+  TextModel? getModel(JsValue uri);
+  JsValue getModels();
+  void setTheme(string name);
+  void defineTheme(string name, JsValue data);
+  void setModelLanguage(TextModel model, string language);
+  void setModelMarkers(TextModel model, string owner, JsValue markers);
+  JsValue getModelMarkers(JsValue filter);
+  Disposer onDidChangeMarkers(func(JsValue)->void cb);
+}
+
+export extern class LanguagesApi {
+  JsValue getLanguages();
+  void register(JsValue language);
+}
+
+export extern class UriApi {
+  JsValue file(string path);
+  JsValue parse(string value);
+}
+
+export extern class Monaco {
+  EditorApi editor;
+  LanguagesApi languages;
+  UriApi Uri;
+  JsValue MarkerSeverity;
+}
+
+extern Monaco monaco;
+extern JsValue themes;
+export JsValue themeTable() {
+  return themes;
+}
+extern Task<JsValue> ready;
+
+export Monaco getMonaco() {
+  return monaco;
+}
+
+export Task<JsValue> monacoReady() {
+  return ready;
+}
+
+// Language id for a file name, from the editor's language registry (extensions/filenames).
+export string languageForPath(string path) {
+  string lower = path.toLowerCase();
+  int slash = lower.lastIndexOf("/");
+  string name = lower.slice(slash + 1);
+  JsValue langs = monaco.languages.getLanguages();
+  int n = langs.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue l = langs[i];
+    JsValue names = l.filenames;
+    if (names.truthy()) {
+      int m = names.length as JsValue as int;
+      for (int k = 0; k < m; k++) {
+        string fname = names[k] as string;
+        if (fname.toLowerCase() == name) {
+          return l.id as string;
+        }
+      }
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    JsValue l = langs[i];
+    JsValue exts = l.extensions;
+    if (exts.truthy()) {
+      int m = exts.length as JsValue as int;
+      for (int k = 0; k < m; k++) {
+        string ext = (exts[k] as string).toLowerCase();
+        if (name.endsWith(ext)) {
+          return l.id as string;
+        }
+      }
+    }
+  }
+  return "plaintext";
+}
+
+// Display name of a language id ("typescript" -> "TypeScript").
+export string languageName(string id) {
+  JsValue langs = monaco.languages.getLanguages();
+  int n = langs.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue l = langs[i];
+    if ((l.id as string) == id) {
+      JsValue aliases = l.aliases;
+      if (aliases.truthy() && (aliases.length as JsValue as int) > 0) {
+        return aliases[0] as string;
+      }
+    }
+  }
+  if (id == "plaintext") {
+    return "Plain Text";
+  }
+  return id;
+}

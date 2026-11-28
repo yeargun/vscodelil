@@ -1,0 +1,119 @@
+// Settings (vs/platform/configuration): defaults registered by each part, user values from
+// ~/Library/Application Support/<app>/User/settings.json via the main process.
+
+import { Emitter } from "vscode-base/src/common/event";
+import { invoke } from "../base/host";
+
+export class SettingSchema {
+  string key;
+  string type;        // "boolean" | "string" | "number" | "enum" | "object"
+  JsValue defaultValue;
+  string description;
+  string[] enumValues;
+  string[] enumDescriptions;
+  string section;     // settings editor TOC section, e.g. "Text Editor", "Workbench > Appearance"
+  int order;
+  init(string key, string type, JsValue defaultValue, string description, string section) {
+    this.key = key;
+    this.type = type;
+    this.defaultValue = defaultValue;
+    this.description = description;
+    this.enumValues = [];
+    this.enumDescriptions = [];
+    this.section = section;
+    this.order = 0;
+  }
+}
+
+export SettingSchema[] settingsSchema = [];
+export Map<string, SettingSchema> schemaByKey = new Map();
+JsValue userValues = JSON.parse("{}");
+export Emitter<string> onDidChangeConfiguration = new Emitter();
+
+export SettingSchema registerSetting(string key, string type, JsValue defaultValue, string description, string section) {
+  SettingSchema s = new SettingSchema(key, type, defaultValue, description, section);
+  s.order = settingsSchema.length;
+  settingsSchema.push(s);
+  schemaByKey.set(key, s);
+  return s;
+}
+
+export SettingSchema registerEnumSetting(string key, string defaultValue, string[] values, string[] descriptions, string description, string section) {
+  SettingSchema s = registerSetting(key, "enum", defaultValue, description, section);
+  s.enumValues = values;
+  s.enumDescriptions = descriptions;
+  return s;
+}
+
+export async bool loadUserSettings() {
+  JsValue v = await invoke("settings.read", null as JsValue);
+  if (v.truthy()) {
+    userValues = v;
+  }
+  return true;
+}
+
+export JsValue getUserValue(string key) {
+  return userValues[key];
+}
+
+export bool hasUserValue(string key) {
+  return isDefined(userValues[key]);
+}
+
+
+bool isDefined(JsValue v) {
+  return v.truthy() || v is bool || v is float || v is string;
+}
+
+export JsValue getValue(string key) {
+  JsValue u = userValues[key];
+  if (isDefined(u)) {
+    return u;
+  }
+  SettingSchema? s = schemaByKey.get(key);
+  if (s != null) {
+    return s.defaultValue;
+  }
+  return null as JsValue;
+}
+
+export string getString(string key) {
+  JsValue v = getValue(key);
+  if (v is string) {
+    return v;
+  }
+  return "";
+}
+
+export bool getBool(string key) {
+  JsValue v = getValue(key);
+  if (v is bool) {
+    return v;
+  }
+  return false;
+}
+
+export float getNumber(string key) {
+  JsValue v = getValue(key);
+  if (v is float) {
+    return v;
+  }
+  return 0.0;
+}
+
+// Writes the user value (null removes it) and persists settings.json.
+export void updateValue(string key, JsValue value) {
+  invoke("settings.update", object { key: key, value: value }).then((JsValue next) => {
+    if (next.truthy()) {
+      userValues = next;
+    }
+    onDidChangeConfiguration.fire(key);
+  });
+}
+
+// Called when settings.json changed on disk (main process watches it).
+export void replaceUserValues(JsValue values) {
+  userValues = values;
+  onDidChangeConfiguration.fire("*");
+}

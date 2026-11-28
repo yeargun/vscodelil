@@ -1,0 +1,81 @@
+// Renderer entry (vs/workbench/electron-browser/desktop.main.ts + workbench.ts): loads the
+// workspace and settings, builds the layout and starts every part and contribution.
+
+import { monacoReady } from "./lib/monaco";
+import { document, console } from "vscode-base/src/browser/dom";
+import { onHost } from "./base/host";
+import { installNativeContextMenu } from "./base/contextmenu";
+import { installKeyboardDispatcher, executeCommand } from "./platform/commands";
+import { loadUserSettings, getString, onDidChangeConfiguration } from "./platform/configuration";
+import { defineEditorThemes, applyTheme, findTheme, ColorTheme } from "./platform/theme";
+import { createLayout, layoutWorkbench, setTitlebarActive, setFullscreen } from "./workbench/layout";
+import { loadWorkspace } from "./workbench/services/workspace";
+import { sidebar, panel, auxiliarybar } from "./workbench/parts/parts";
+import { createActivityBar } from "./workbench/parts/activitybar/activitybar";
+import { registerContainers } from "./workbench/contrib/containers";
+import { registerCoreActions } from "./workbench/actions";
+import { createTitlebar } from "./workbench/parts/titlebar/titlebar";
+import { createEditorPart } from "./workbench/parts/editor/editor";
+import { createQuickInput } from "./workbench/parts/quickinput/quickinput";
+import { createNotifications } from "./workbench/parts/notifications/notifications";
+import { registerExplorer } from "./workbench/contrib/files/explorer";
+import { registerSearchView } from "./workbench/contrib/search/searchView";
+import { registerScm } from "./workbench/contrib/scm/scmView";
+import { registerDebug } from "./workbench/contrib/debug/debugView";
+import { registerExtensions } from "./workbench/contrib/extensions/extensionsView";
+import { registerTerminal } from "./workbench/contrib/terminal/terminalView";
+import { registerProblems } from "./workbench/contrib/markers/problemsView";
+import { registerOutput } from "./workbench/contrib/output/outputView";
+import { registerPorts } from "./workbench/contrib/remote/portsView";
+import { registerChat } from "./workbench/contrib/chat/chatView";
+import { registerPreferences } from "./workbench/contrib/preferences/preferences";
+import { registerThemes } from "./workbench/contrib/themes/themes";
+import { registerWelcome } from "./workbench/contrib/welcome/welcome";
+
+async void main() {
+  installNativeContextMenu();
+  installKeyboardDispatcher();
+  await loadWorkspace();
+  await loadUserSettings();
+  await monacoReady();
+  defineEditorThemes();
+  ColorTheme? theme = findTheme(getString("workbench.colorTheme"));
+  if (theme != null) {
+    applyTheme(theme);
+  }
+  createLayout(document.body);
+
+  registerContainers();
+  registerExplorer();
+  registerSearchView();
+  registerScm();
+  registerDebug();
+  registerExtensions();
+  registerProblems();
+  registerOutput();
+  registerTerminal();
+  registerPorts();
+  registerChat();
+  registerCoreActions();
+  registerPreferences();
+  registerThemes();
+
+  createTitlebar();
+  createEditorPart();
+  createQuickInput();
+  createNotifications();
+  createActivityBar(sidebar);
+  panel.renderTabs();
+  auxiliarybar.renderTabs();
+  sidebar.open("workbench.view.explorer");
+  auxiliarybar.open("workbench.panel.chat");
+  registerWelcome();
+
+  onHost("menu.command", (JsValue id) => { executeCommand(id as string, null as JsValue); });
+  onHost("window.focus", (JsValue focused) => { setTitlebarActive(focused.truthy()); });
+  onHost("window.fullscreen", (JsValue on) => { setFullscreen(on.truthy()); });
+  layoutWorkbench();
+  document.body.setAttribute("data-ready", "true");
+}
+
+main();

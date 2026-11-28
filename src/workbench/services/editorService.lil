@@ -1,0 +1,139 @@
+// Editor service (vs/workbench/services/editor): how features open things in the editor
+// area. The editor part installs the handlers at startup; callers only use these functions.
+
+import { Signal } from "vscode-base/src/common/event";
+import { HTMLElement } from "vscode-base/src/browser/dom";
+import { CodeEditor } from "../../lib/monaco";
+
+export class OpenOptions {
+  bool preview = true;        // a preview (italic) tab that the next preview open replaces
+  bool pinned = false;
+  bool preserveFocus = false;
+  bool sideBySide = false;    // open to the side (new group on the right)
+  int line = 0;               // 1-based; 0 = keep the editor's position
+  int column = 0;
+  int endLine = 0;
+  int endColumn = 0;
+}
+
+export OpenOptions defaultOpenOptions() {
+  return new OpenOptions();
+}
+
+export OpenOptions pinnedOptions() {
+  OpenOptions o = new OpenOptions();
+  o.preview = false;
+  o.pinned = true;
+  return o;
+}
+
+// A non-file editor (Settings, Keyboard Shortcuts, Welcome, Extension details, Release notes).
+export class CustomEditorInput {
+  string typeId;              // e.g. "workbench.editor.settings2"; one tab per typeId+key
+  string key;
+  string name;                // tab label
+  string description = "";
+  string icon = "";           // codicon id for the tab icon
+  string iconClass = "";      // or a full class list (file icon classes)
+  func(HTMLElement)->void render;
+  (func(int, int)->void)? layout = null;
+  (func()->void)? onFocus = null;
+  (func()->void)? onDispose = null;
+  init(string typeId, string key, string name, func(HTMLElement)->void render) {
+    this.typeId = typeId;
+    this.key = key;
+    this.name = name;
+    this.render = render;
+  }
+}
+
+// Diff editor input: left and right text, shown with monaco's diff editor.
+export class DiffInput {
+  string key;
+  string name;                // e.g. "README.md (Working Tree)"
+  string leftText;
+  string rightPath;           // the editable working copy on the right
+  string language = "";
+  init(string key, string name, string leftText, string rightPath) {
+    this.key = key;
+    this.name = name;
+    this.leftText = leftText;
+    this.rightPath = rightPath;
+  }
+}
+
+(func(string, OpenOptions)->void)? openFileHandler = null;
+(func(CustomEditorInput, OpenOptions)->void)? openCustomHandler = null;
+(func(DiffInput, OpenOptions)->void)? openDiffHandler = null;
+(func()->string)? activeFileHandler = null;
+(func()->CodeEditor?)? activeCodeEditorHandler = null;
+(func()->string[])? openFilesHandler = null;
+(func(string)->void)? fileChangedHandler = null;
+
+export Signal onDidActiveEditorChange = new Signal();
+export Signal onDidChangeDirty = new Signal();
+
+export void installEditorService(func(string, OpenOptions)->void openFile, func(CustomEditorInput, OpenOptions)->void openCustom, func(DiffInput, OpenOptions)->void openDiff, func()->string activeFile, func()->CodeEditor? activeCodeEditor, func()->string[] openFiles, func(string)->void fileChanged) {
+  openFileHandler = openFile;
+  openCustomHandler = openCustom;
+  openDiffHandler = openDiff;
+  activeFileHandler = activeFile;
+  activeCodeEditorHandler = activeCodeEditor;
+  openFilesHandler = openFiles;
+  fileChangedHandler = fileChanged;
+}
+
+export void openFile(string path, OpenOptions options) {
+  if (openFileHandler != null) {
+    func(string, OpenOptions)->void f = openFileHandler as JsValue as func(string, OpenOptions)->void;
+    f(path, options);
+  }
+}
+
+export void openCustomEditor(CustomEditorInput input, OpenOptions options) {
+  if (openCustomHandler != null) {
+    func(CustomEditorInput, OpenOptions)->void f = openCustomHandler as JsValue as func(CustomEditorInput, OpenOptions)->void;
+    f(input, options);
+  }
+}
+
+export void openDiff(DiffInput input, OpenOptions options) {
+  if (openDiffHandler != null) {
+    func(DiffInput, OpenOptions)->void f = openDiffHandler as JsValue as func(DiffInput, OpenOptions)->void;
+    f(input, options);
+  }
+}
+
+// The path of the active file editor, or "".
+export string activeFile() {
+  if (activeFileHandler != null) {
+    func()->string f = activeFileHandler as JsValue as func()->string;
+    return f();
+  }
+  return "";
+}
+
+export CodeEditor? activeCodeEditor() {
+  if (activeCodeEditorHandler != null) {
+    func()->CodeEditor? f = activeCodeEditorHandler as func()->CodeEditor?;
+    return f();
+  }
+  return null;
+}
+
+// Paths of every open file editor (all groups).
+export string[] openFiles() {
+  if (openFilesHandler != null) {
+    func()->string[] f = openFilesHandler as func()->string[];
+    return f();
+  }
+  return [];
+}
+
+// Tells open editors a file changed on disk (reload if not dirty).
+export void notifyFileChanged(string path) {
+  if (fileChangedHandler != null) {
+    func(string)->void f = fileChangedHandler as JsValue as func(string)->void;
+    f(path);
+  }
+}

@@ -1,0 +1,62 @@
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion {
+		animation: none;
+		box-shadow: none;
+		overflow: visible;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion > .monaco-scrollable-element {
+		animation: context-view-menu-motion-open 250ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+		box-shadow: var(--vscode-context-view-menu-motion-shadow);
+		transform-origin: top left;
+		will-change: opacity;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.right > .monaco-scrollable-element {
+		transform-origin: top right;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.top > .monaco-scrollable-element {
+		transform-origin: bottom left;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.top.right > .monaco-scrollable-element {
+		transform-origin: bottom right;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.context-view-menu-motion-closing > .monaco-scrollable-element {
+		animation: context-view-menu-motion-close var(--vscode-context-view-close-animation-duration) cubic-bezier(0.22, 1, 0.36, 1) both;
+		pointer-events: none;
+	}
+
+	@keyframes context-view-menu-motion-open {
+		from, to {
+			--vscode-context-view-menu-motion-backdrop-opacity: 100%;
+		}
+
+		0% {
+			opacity: 0;
+			transform: scale(0.97);
+		}
+
+		100% {
+			opacity: 1;
+			transform: scale(1);
+		}
+	}
+
+	@keyframes context-view-menu-motion-close {
+		from, to {
+			--vscode-context-view-menu-motion-backdrop-opacity: 100%;
+		}
+
+		0% {
+			opacity: var(--vscode-context-view-menu-motion-close-start-opacity, 1);
+			transform: var(--vscode-context-view-menu-motion-close-start-transform, scale(1));
+		}
+
+		100% {
+			opacity: 0;
+			transform: scale(0.99);
+		}
+	}

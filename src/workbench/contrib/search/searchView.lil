@@ -1,0 +1,5 @@
+// Search view (vs/workbench/contrib/search).
+// Placeholder until its owner implements it.
+
+export void registerSearchView() {
+}

@@ -1,0 +1,211 @@
+// Pane composite parts (vs/workbench/browser/parts/paneCompositePart.ts): the primary side
+// bar, the panel and the secondary side bar. Each shows one view container at a time with a
+// title area (label or tabs, container actions, global actions) above its content.
+
+import { HTMLElement, Event, el, append, div, toggleClass, asMouse, MouseEvent } from "vscode-base/src/browser/dom";
+import { Action, Toolbar, ActionBar } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, showContextMenu, menuItem } from "vscode-base/src/browser/ui/contextmenu";
+import { Emitter } from "vscode-base/src/common/event";
+import { Part } from "../layout";
+import { ViewContainer, ContainerView, containersAt, viewContainers } from "../views";
+import { setContext, keybindingFor, labelForKey } from "../../platform/commands";
+
+export class PaneCompositePart {
+  Part part;
+  string location;
+  HTMLElement title;
+  HTMLElement titleLabel;
+  HTMLElement h2;
+  HTMLElement? compositeBar = null;
+  ActionBar? tabs = null;
+  Toolbar titleActions;
+  Toolbar globalActions;
+  HTMLElement globalActionsEl;
+  HTMLElement content;
+  HTMLElement emptyMessage;
+  Map<string, ContainerView> views = new Map();
+  Map<string, HTMLElement> tabItems = new Map();
+  string activeId = "";
+  Emitter<string> onDidChangeActive = new Emitter();
+  int insetWidth = 3;      // floating card margins + borders (measured from VS Code 1.149)
+  int insetHeight = 38;    // the same plus the 35px title
+  init(Part part, string location, int insetWidth, int insetHeight) {
+    this.insetWidth = insetWidth;
+    this.insetHeight = insetHeight;
+    this.part = part;
+    this.location = location;
+    HTMLElement root = part.element;
+    bool hasTabs = location != "sidebar";
+    this.title = div(root, if (hasTabs) { "composite title has-composite-bar" } else { "composite title" });
+    if (hasTabs) {
+      HTMLElement barContainer = div(this.title, "composite-bar-container");
+      HTMLElement bar = div(barContainer, "composite-bar");
+      this.compositeBar = bar;
+      this.tabs = new ActionBar(bar, false, "tablist");
+    }
+    this.titleLabel = div(this.title, "title-label");
+    this.h2 = append(this.titleLabel, el("h2", ""));
+    HTMLElement ta = div(this.title, "title-actions");
+    this.titleActions = new Toolbar(ta, false, "toolbar");
+    this.globalActionsEl = div(this.title, "global-actions");
+    this.globalActions = new Toolbar(this.globalActionsEl, false, "toolbar");
+    this.globalActions.bar.container.classList.add("highlight-toggled");
+    this.content = div(root, "content");
+    HTMLElement progress = div(this.content, "monaco-progress-container done");
+    progress.setAttribute("role", "progressbar");
+    div(progress, "progress-bit");
+    HTMLElement emptyArea = div(this.content, "empty-pane-message-area");
+    this.emptyMessage = div(emptyArea, "empty-pane-message");
+    PaneCompositePart self = this;
+    part.onLayout((int w, int h) => { self.layout(w, h); });
+  }
+
+  void setGlobalActions(Action[] actions) {
+    this.globalActions.setActions(actions, []);
+    toggleClass(this.globalActionsEl, "has-no-actions", actions.length == 0);
+  }
+
+  // Panel / secondary side bar tabs: one per container at this location.
+  void renderTabs() {
+    if (this.tabs == null) {
+      return;
+    }
+    ActionBar bar = this.tabs as JsValue as ActionBar;
+    bar.clear();
+    this.tabItems = new Map();
+    for (ViewContainer c of containersAt(this.location)) {
+      HTMLElement li = append(bar.container, el("li", "action-item"));
+      li.setAttribute("role", "tab");
+      li.setAttribute("draggable", "true");
+      li.tabIndex = -1;
+      HTMLElement a = append(li, el("a", "action-label"));
+      a.textContent = c.title;
+      string kb = keybindingFor(c.id);
+      a.setAttribute("aria-label", if (kb.length > 0) { c.title + " (" + labelForKey(kb) + ")" } else { c.title });
+      HTMLElement badge = div(li, "badge");
+      badge.setAttribute("aria-hidden", "true");
+      badge.style.display = "none";
+      HTMLElement badgeContent = div(badge, "badge-content");
+      div(li, "active-item-indicator");
+      string id = c.id;
+      PaneCompositePart self = this;
+      li.addEventListener("mousedown", (Event e) => {
+        MouseEvent m = asMouse(e);
+        if (m.button == 0) {
+          self.open(id);
+        }
+      });
+      c.onDidChangeBadge.on(() => {
+        badge.style.display = if (c.badge > 0) { "" } else { "none" };
+        badgeContent.textContent = `${c.badge}`;
+      });
+      this.tabItems.set(c.id, li);
+    }
+    this.updateTabs();
+  }
+
+  void updateTabs() {
+    for (string id, HTMLElement li of this.tabItems) {
+      {
+        bool on = id == this.activeId;
+        toggleClass(li, "checked", on);
+        li.setAttribute("aria-selected", if (on) { "true" } else { "false" });
+        li.tabIndex = if (on) { 0 } else { -1 };
+      }
+    }
+  }
+
+  ContainerView? active() {
+    return this.views.get(this.activeId);
+  }
+
+  ContainerView ensureView(ViewContainer c) {
+    ContainerView? existing = this.views.get(c.id);
+    if (existing != null) {
+      return existing;
+    }
+    string kind = if (this.location == "sidebar") { "viewlet" } else { if (this.location == "panel") { "panel" } else { "auxiliarybar" } };
+    ContainerView v = new ContainerView(c, kind);
+    v.element.style.display = "none";
+    this.content.appendChild(v.element);
+    this.views.set(c.id, v);
+    PaneCompositePart self = this;
+    c.onDidChangeTitleActions.on(() => {
+      if (self.activeId == c.id) {
+        self.updateTitle();
+      }
+    });
+    return v;
+  }
+
+  void updateTitle() {
+    ContainerView? v = this.active();
+    if (v == null) {
+      this.h2.textContent = "";
+      this.titleActions.setActions([], []);
+      return;
+    }
+    ViewContainer c = v.container;
+    this.h2.textContent = c.title;
+    this.h2.title = c.title;
+    // A container showing a single merged view shows that view's actions in the title.
+    Action[] actions = c.titleActions;
+    MenuEntry[] menu = c.titleMenu;
+    if (v.panes.length == 1 && !v.panes[0].headerVisible) {
+      if (v.panes[0].actions.length > 0) {
+        actions = v.panes[0].actions;
+      }
+      if (v.panes[0].menu.length > 0) {
+        menu = v.panes[0].menu;
+      }
+    }
+    this.titleActions.setActions(actions, menu);
+    toggleClass(this.title, "has-actions", actions.length > 0 || menu.length > 0);
+  }
+
+  void open(string id) {
+    ViewContainer? c = viewContainers.get(id);
+    if (c == null) {
+      return;
+    }
+    if (this.activeId == id) {
+      return;
+    }
+    ContainerView? prev = this.active();
+    if (prev != null) {
+      prev.setVisible(false);
+    }
+    ContainerView v = this.ensureView(c);
+    this.activeId = id;
+    v.setVisible(true);
+    this.part.element.setAttribute("data-active-composite", id);
+    this.updateTitle();
+    this.updateTabs();
+    string key = if (this.location == "sidebar") { "activeViewlet" } else { if (this.location == "panel") { "activePanel" } else { "activeAuxiliary" } };
+    setContext(key, id);
+    this.layout(this.part.width, this.part.height);
+    this.onDidChangeActive.fire(id);
+  }
+
+  // Re-reads a merged single view's actions into the title (views call this after setActions).
+  void refreshTitle() {
+    this.updateTitle();
+  }
+
+  void layout(int width, int height) {
+    int w = width - this.insetWidth;
+    int h = height - this.insetHeight;
+    if (w < 0) {
+      w = 0;
+    }
+    if (h < 0) {
+      h = 0;
+    }
+    this.content.style.width = `${w}px`;
+    this.content.style.height = `${h}px`;
+    ContainerView? v = this.active();
+    if (v != null) {
+      v.layout(w, h);
+    }
+  }
+}

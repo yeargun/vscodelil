@@ -1,0 +1,387 @@
+// View containers and views (vs/workbench/common/views.ts, browser/parts/views/viewPane.ts,
+// viewPaneContainer.ts, base/browser/ui/splitview/paneview.ts).
+//
+// A ViewContainer (Explorer, Search, Terminal, ...) lives in a location (sidebar, panel or
+// auxiliarybar) and holds views. Each view is a collapsible ViewPane with a header and a
+// body that a contribution fills in its `render` callback.
+
+import { HTMLElement, Event, el, append, div, toggleClass, asMouse, asKey, KeyboardEvent, MouseEvent } from "vscode-base/src/browser/dom";
+import { SplitView, SplitItem } from "vscode-base/src/browser/ui/splitview";
+import { Action, Toolbar } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry } from "vscode-base/src/browser/ui/contextmenu";
+import { Signal, Emitter } from "vscode-base/src/common/event";
+import { sortBy } from "vscode-base/src/common/strings";
+import { contextMatches, onDidChangeContext } from "../platform/commands";
+
+export int PANE_HEADER_SIZE = 28;
+
+export class ViewDescriptor {
+  string id;
+  string name;
+  string containerId;
+  string icon;              // codicon id, e.g. "explorer-view-icon"
+  int order;
+  bool collapsed = false;   // initial state
+  bool canCollapse = true;
+  string headerClass = "";  // extra class on .pane-header (e.g. "timeline-view")
+  string paneClass = "";    // extra class on .pane
+  string when = "";
+  int minimumBodySize = 120;
+  float weight = 1.0;
+  func(ViewPane)->void render;
+  init(string id, string name, string containerId, string icon, int order, func(ViewPane)->void render) {
+    this.id = id;
+    this.name = name;
+    this.containerId = containerId;
+    this.icon = icon;
+    this.order = order;
+    this.render = render;
+  }
+}
+
+export class ViewContainer {
+  string id;                // e.g. "workbench.view.explorer"
+  string title;             // e.g. "Explorer"
+  string icon;              // codicon id for the activity bar
+  string location;          // "sidebar" | "panel" | "auxiliarybar"
+  int order;
+  string keybinding = "";
+  string viewletClass = ""; // extra class on the viewlet element (e.g. "explorer-viewlet")
+  bool mergeSingleView = true;
+  ViewDescriptor[] views = [];
+  Action[] titleActions = [];        // shown in the composite title (always)
+  MenuEntry[] titleMenu = [];        // the "..." overflow of the composite title
+  int badge = 0;
+  string badgeTitle = "";
+  Signal onDidChangeBadge = new Signal();
+  Signal onDidChangeTitleActions = new Signal();
+  // optional: a container that renders its whole body itself (no panes), e.g. Terminal
+  (func(HTMLElement)->void)? renderBody = null;
+  (func(int, int)->void)? layoutBody = null;
+  (func()->void)? onShow = null;
+  init(string id, string title, string icon, string location, int order) {
+    this.id = id;
+    this.title = title;
+    this.icon = icon;
+    this.location = location;
+    this.order = order;
+  }
+  void setBadge(int count, string title) {
+    this.badge = count;
+    this.badgeTitle = title;
+    this.onDidChangeBadge.fire();
+  }
+  void setTitleActions(Action[] actions, MenuEntry[] menu) {
+    this.titleActions = actions;
+    this.titleMenu = menu;
+    this.onDidChangeTitleActions.fire();
+  }
+}
+
+export Map<string, ViewContainer> viewContainers = new Map();
+export Map<string, ViewDescriptor> viewDescriptors = new Map();
+export Emitter<ViewContainer> onDidRegisterContainer = new Emitter();
+
+export ViewContainer registerViewContainer(string id, string title, string icon, string location, int order) {
+  ViewContainer c = new ViewContainer(id, title, icon, location, order);
+  viewContainers.set(id, c);
+  onDidRegisterContainer.fire(c);
+  return c;
+}
+
+export ViewDescriptor registerView(string id, string name, string containerId, string icon, int order, func(ViewPane)->void render) {
+  ViewDescriptor d = new ViewDescriptor(id, name, containerId, icon, order, render);
+  viewDescriptors.set(id, d);
+  ViewContainer? c = viewContainers.get(containerId);
+  if (c != null) {
+    c.views.push(d);
+    c.views = sortBy(c.views, (ViewDescriptor a, ViewDescriptor b) => a.order - b.order);
+  }
+  return d;
+}
+
+export ViewContainer[] containersAt(string location) {
+  ViewContainer[] out = [];
+  for (string cid, ViewContainer c of viewContainers) {
+    if (c.location == location) {
+      out.push(c);
+    }
+  }
+  return sortBy(out, (ViewContainer a, ViewContainer b) => a.order - b.order);
+}
+
+// ---- ViewPane ------------------------------------------------------------------------------
+
+export class ViewPane {
+  ViewDescriptor descriptor;
+  HTMLElement element;      // .pane
+  HTMLElement header;       // .pane-header
+  HTMLElement body;         // .pane-body
+  HTMLElement titleEl;      // h3.title
+  HTMLElement twisty;
+  HTMLElement? descriptionEl = null;
+  Toolbar toolbar;
+  bool expanded;
+  bool headerVisible = true;
+  bool rendered = false;
+  int width = 0;
+  int height = 0;           // body height
+  SplitItem? item = null;
+  Signal onDidChangeExpansion = new Signal();
+  Signal onDidChangeActions = new Signal();
+  (func(int, int)->void)[] layoutListeners = [];
+  (func(bool)->void)[] visibilityListeners = [];
+  Action[] actions = [];
+  MenuEntry[] menu = [];
+  init(ViewDescriptor descriptor) {
+    this.descriptor = descriptor;
+    this.expanded = !descriptor.collapsed;
+    string paneCls = "pane vertical";
+    if (descriptor.paneClass.length > 0) {
+      paneCls = paneCls + " " + descriptor.paneClass;
+    }
+    this.element = el("div", paneCls);
+    this.header = div(this.element, "pane-header");
+    this.header.tabIndex = 0;
+    this.header.setAttribute("role", "button");
+    this.header.setAttribute("draggable", "true");
+    this.header.setAttribute("style", "color: var(--vscode-sideBarSectionHeader-foreground); background-color: var(--vscode-sideBarSectionHeader-background); border-top: 1px solid var(--vscode-sideBarSectionHeader-border);");
+    if (descriptor.headerClass.length > 0) {
+      this.header.classList.add(descriptor.headerClass);
+    }
+    this.twisty = div(this.header, "twisty-container codicon");
+    HTMLElement icon = div(this.header, "icon codicon codicon-" + descriptor.icon);
+    this.titleEl = append(this.header, el("h3", "title"));
+    this.titleEl.textContent = descriptor.name;
+    this.titleEl.title = descriptor.name;
+    HTMLElement actionsEl = div(this.header, "actions");
+    this.toolbar = new Toolbar(actionsEl, false, "toolbar");
+    this.body = div(this.element, "pane-body");
+    ViewPane self = this;
+    this.header.addEventListener("click", (Event e) => {
+      self.setExpanded(!self.expanded);
+    });
+    this.header.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter" || k.key == " ") {
+        e.preventDefault();
+        self.setExpanded(!self.expanded);
+      } else if (k.key == "ArrowLeft") {
+        self.setExpanded(false);
+      } else if (k.key == "ArrowRight") {
+        self.setExpanded(true);
+      }
+    });
+    this.updateHeader();
+  }
+  void updateHeader() {
+    toggleClass(this.element, "expanded", this.expanded);
+    toggleClass(this.header, "expanded", this.expanded);
+    this.header.setAttribute("aria-expanded", if (this.expanded) { "true" } else { "false" });
+    this.header.setAttribute("aria-label", this.descriptor.name + " Section");
+    this.twisty.classList.toggle("codicon-view-pane-container-expanded", this.expanded);
+    this.twisty.classList.toggle("codicon-view-pane-container-collapsed", !this.expanded);
+    this.body.style.display = if (this.expanded) { "" } else { "none" };
+  }
+  void setTitle(string title) {
+    this.titleEl.textContent = title;
+    this.titleEl.title = title;
+  }
+  void setDescription(string text) {
+    if (this.descriptionEl == null) {
+      HTMLElement d = el("span", "description");
+      this.header.insertBefore(d, this.titleEl.nextSibling);
+      this.descriptionEl = d;
+    }
+    HTMLElement de = this.descriptionEl as JsValue as HTMLElement;
+    de.textContent = text;
+  }
+  void setActions(Action[] actions, MenuEntry[] menu) {
+    this.actions = actions;
+    this.menu = menu;
+    this.toolbar.setActions(actions, menu);
+    this.onDidChangeActions.fire();
+  }
+  void setExpanded(bool expanded) {
+    if (!this.descriptor.canCollapse && !expanded) {
+      return;
+    }
+    if (this.expanded == expanded) {
+      return;
+    }
+    this.expanded = expanded;
+    this.updateHeader();
+    this.renderIfNeeded();
+    this.onDidChangeExpansion.fire();
+  }
+  void setHeaderVisible(bool visible) {
+    this.headerVisible = visible;
+    this.header.style.display = if (visible) { "" } else { "none" };
+    toggleClass(this.element, "merged-header", !visible);
+  }
+  void renderIfNeeded() {
+    if (!this.rendered && this.expanded) {
+      this.rendered = true;
+      this.descriptor.render(this);
+    }
+  }
+  void onLayout(func(int, int)->void fn) {
+    this.layoutListeners.push(fn);
+  }
+  void onVisibility(func(bool)->void fn) {
+    this.visibilityListeners.push(fn);
+  }
+  void layout(int width, int height) {
+    int bodyHeight = height;
+    if (this.headerVisible) {
+      bodyHeight = height - PANE_HEADER_SIZE;
+    }
+    if (bodyHeight < 0) {
+      bodyHeight = 0;
+    }
+    this.width = width;
+    this.height = bodyHeight;
+    this.body.style.height = `${bodyHeight}px`;
+    if (this.expanded) {
+      for (func(int, int)->void fn of this.layoutListeners) {
+        fn(width, bodyHeight);
+      }
+    }
+  }
+  void fireVisibility(bool visible) {
+    for (func(bool)->void fn of this.visibilityListeners) {
+      fn(visible);
+    }
+  }
+}
+
+// ---- PaneView: the stack of panes inside a container ---------------------------------------
+
+export class PaneView {
+  HTMLElement element;      // .monaco-pane-view
+  SplitView split;
+  ViewPane[] panes = [];
+  int width = 0;
+  int height = 0;
+  init(HTMLElement parent) {
+    this.element = div(parent, "monaco-pane-view");
+    this.split = new SplitView(true, "");
+    this.element.appendChild(this.split.element);
+  }
+  void addPane(ViewPane pane) {
+    SplitItem item = this.split.addItem(PANE_HEADER_SIZE, PANE_HEADER_SIZE, 100000, pane.expanded);
+    item.view.classList.add("visible");
+    item.view.appendChild(pane.element);
+    pane.item = item;
+    item.onLayout = (int size, int ortho) => {
+      pane.layout(ortho, size);
+    };
+    this.panes.push(pane);
+    PaneView self = this;
+    pane.onDidChangeExpansion.on(() => {
+      self.updateItems();
+      self.layout(self.width, self.height);
+    });
+    this.updateItems();
+  }
+  void updateItems() {
+    int visibleCount = 0;
+    for (ViewPane p of this.panes) {
+      visibleCount = visibleCount + 1;
+    }
+    for (ViewPane p of this.panes) {
+      SplitItem? it = p.item;
+      if (it != null) {
+        int header = if (p.headerVisible) { PANE_HEADER_SIZE } else { 0 };
+        if (p.expanded) {
+          it.flex = true;
+          it.minimum = header + if (visibleCount > 1) { p.descriptor.minimumBodySize } else { 0 };
+          it.maximum = 100000;
+        } else {
+          it.flex = false;
+          it.size = header;
+          it.minimum = header;
+          it.maximum = header;
+        }
+      }
+    }
+  }
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    this.split.layout(height, width);
+  }
+}
+
+// ---- The body of one container: panes, or a custom body ------------------------------------
+
+export class ContainerView {
+  ViewContainer container;
+  HTMLElement element;      // #<id>.composite.viewlet
+  PaneView? paneView = null;
+  ViewPane[] panes = [];
+  bool visible = false;
+  init(ViewContainer container, string kindClass) {
+    this.container = container;
+    string cls = "composite " + kindClass;
+    if (container.viewletClass.length > 0) {
+      cls = cls + " " + container.viewletClass;
+    }
+    this.element = el("div", cls);
+    this.element.id = container.id;
+    if (container.renderBody != null) {
+      func(HTMLElement)->void r = container.renderBody as JsValue as func(HTMLElement)->void;
+      r(this.element);
+      return;
+    }
+    PaneView pv = new PaneView(this.element);
+    this.paneView = pv;
+    for (ViewDescriptor d of container.views) {
+      ViewPane p = new ViewPane(d);
+      p.onDidChangeActions.on(() => { container.onDidChangeTitleActions.fire(); });
+      this.panes.push(p);
+      pv.addPane(p);
+    }
+    if (this.panes.length == 1 && container.mergeSingleView) {
+      this.panes[0].setHeaderVisible(false);
+      this.panes[0].expanded = true;
+      this.panes[0].updateHeader();
+      pv.updateItems();
+    }
+  }
+  ViewPane? pane(string id) {
+    for (ViewPane p of this.panes) {
+      if (p.descriptor.id == id) {
+        return p;
+      }
+    }
+    return null;
+  }
+  void setVisible(bool visible) {
+    this.visible = visible;
+    this.element.style.display = if (visible) { "" } else { "none" };
+    if (visible) {
+      for (ViewPane p of this.panes) {
+        p.renderIfNeeded();
+      }
+      if (this.container.onShow != null) {
+        func()->void f = this.container.onShow as JsValue as func()->void;
+        f();
+      }
+    }
+    for (ViewPane p of this.panes) {
+      p.fireVisibility(visible);
+    }
+  }
+  void layout(int width, int height) {
+    this.element.style.width = `${width}px`;
+    this.element.style.height = `${height}px`;
+    if (this.paneView != null) {
+      PaneView pv = this.paneView as JsValue as PaneView;
+      pv.layout(width, height);
+    } else if (this.container.layoutBody != null) {
+      func(int, int)->void f = this.container.layoutBody as JsValue as func(int, int)->void;
+      f(width, height);
+    }
+  }
+}

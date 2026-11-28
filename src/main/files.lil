@@ -1,0 +1,103 @@
+// File service (vs/platform/files/node): directory listing, reads, writes, trash, copy and a
+// recursive watcher that tells the renderer about changes.
+
+import { ipcMain, readFileSync, writeFileSync, existsSync, mkdirSync, statSync, lstatSync, readdirSync, renameSync, cpSync, rmSync, watch, join, shell, Stats, BrowserWindow, Window } from "./node";
+import { newObject, setProp, toStr } from "vscode-base/src/common/js";
+
+JsValue statObject(string name, string path) {
+  JsValue o = newObject();
+  setProp(o, "name", name);
+  setProp(o, "path", path);
+  try {
+    Stats l = lstatSync(path);
+    bool link = l.isSymbolicLink();
+    Stats s = if (link) { statSync(path) } else { l };
+    setProp(o, "isDirectory", s.isDirectory());
+    setProp(o, "isSymlink", link);
+    setProp(o, "size", s.size);
+    setProp(o, "mtime", s.mtimeMs);
+  } catch (auto e) {
+    setProp(o, "isDirectory", false);
+    setProp(o, "isSymlink", true);
+    setProp(o, "size", 0);
+    setProp(o, "mtime", 0);
+  }
+  return o;
+}
+
+JsValue[] readDirectory(string path) {
+  JsValue[] out = [];
+  JsValue names = readdirSync(path, null as JsValue);
+  int n = names.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    string name = names[i] as string;
+    out.push(statObject(name, join(path, name)));
+  }
+  return out;
+}
+
+Map<string, JsValue> watchers = new Map();
+
+export void registerFileService() {
+  ipcMain.handle("fs.readDir", (JsValue event, JsValue arg) => {
+    try {
+      return readDirectory(arg as string) as JsValue;
+    } catch (auto e) {
+      JsValue[] empty = [];
+      return empty as JsValue;
+    }
+  });
+  ipcMain.handle("fs.stat", (JsValue event, JsValue arg) => {
+    string p = arg as string;
+    if (!existsSync(p)) {
+      return null as JsValue;
+    }
+    string[] parts = p.split("/");
+    return statObject(parts[parts.length - 1], p);
+  });
+  ipcMain.handle("fs.readFile", (JsValue event, JsValue arg) => {
+    return readFileSync(arg as string, "utf8") as JsValue;
+  });
+  ipcMain.handle("fs.writeFile", (JsValue event, JsValue arg) => {
+    writeFileSync(arg.path as string, arg.content as string, "utf8");
+    return true;
+  });
+  ipcMain.handle("fs.mkdir", (JsValue event, JsValue arg) => {
+    mkdirSync(arg as string, object { recursive: true });
+    return true;
+  });
+  ipcMain.handle("fs.rename", (JsValue event, JsValue arg) => {
+    renameSync(arg.from as string, arg.to as string);
+    return true;
+  });
+  ipcMain.handle("fs.copy", (JsValue event, JsValue arg) => {
+    cpSync(arg.from as string, arg.to as string, object { recursive: true });
+    return true;
+  });
+  ipcMain.handle("fs.delete", (JsValue event, JsValue arg) => {
+    rmSync(arg as string, object { recursive: true, force: true });
+    return true;
+  });
+  ipcMain.handle("fs.trash", (JsValue event, JsValue arg) => {
+    return shell.trashItem(arg as string).then((JsValue r) => true as JsValue) as JsValue;
+  });
+  ipcMain.on("fs.watch", (JsValue event, JsValue arg) => {
+    string root = arg as string;
+    JsValue sender = event.sender;
+    if (watchers.has(root)) {
+      return;
+    }
+    try {
+      JsValue w = watch(root, object { recursive: true }, (string kind, string file) => {
+        if (file.startsWith(".git/") || file.includes("/.git/") || file.startsWith("node_modules/")) {
+          return;
+        }
+        if (!sender.isDestroyed().truthy()) {
+          sender.send("fs.changed", object { root: root, path: join(root, file), kind: kind });
+        }
+      });
+      watchers.set(root, w);
+    } catch (auto e) {
+    }
+  });
+}

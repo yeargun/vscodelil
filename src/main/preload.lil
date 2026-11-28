@@ -1,0 +1,33 @@
+// Preload (vs/base/parts/sandbox/electron-browser/preload.ts): exposes a narrow channel API
+// to the workbench as window.vscodeHost.
+
+import extern { contextBridge, ipcRenderer } from "electron";
+import extern { homedir } from "node:os";
+
+extern class ContextBridge {
+  void exposeInMainWorld(string key, JsValue api);
+}
+extern class IpcRenderer {
+  Task<JsValue> invoke(string channel, JsValue arg);
+  void on(string channel, func(JsValue, JsValue)->void cb);
+  void send(string channel, JsValue arg);
+}
+extern ContextBridge contextBridge;
+extern IpcRenderer ipcRenderer;
+extern string homedir();
+extern class Process {
+  string platform;
+  JsValue argv;
+}
+extern Process process;
+
+contextBridge.exposeInMainWorld("vscodeHost", object {
+  platform: process.platform,
+  homeDir: homedir(),
+  argv: process.argv,
+  invoke: (string channel, JsValue arg) => ipcRenderer.invoke(channel, arg),
+  send: (string channel, JsValue arg) => { ipcRenderer.send(channel, arg); },
+  on: (string channel, func(JsValue)->void cb) => {
+    ipcRenderer.on(channel, (JsValue event, JsValue arg) => { cb(arg); });
+  }
+});

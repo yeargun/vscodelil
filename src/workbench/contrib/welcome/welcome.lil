@@ -1,0 +1,5 @@
+// Welcome page / walkthroughs (vs/workbench/contrib/welcomeGettingStarted).
+// Placeholder until its owner implements it.
+
+export void registerWelcome() {
+}

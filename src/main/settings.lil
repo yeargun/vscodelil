@@ -1,0 +1,127 @@
+// User settings (vs/platform/configuration + userDataProfile): <userData>/User/settings.json,
+// read with comments and trailing commas allowed, written back pretty-printed.
+
+import { ipcMain, app, join, existsSync, readFileSync, writeFileSync, mkdirSync, watch } from "./node";
+import { jsonParse, jsonPretty, newObject, setProp, deleteProp, isUndefined } from "vscode-base/src/common/js";
+
+export string settingsPath() {
+  return join(join(app.getPath("userData"), "User"), "settings.json");
+}
+
+export string keybindingsPath() {
+  return join(join(app.getPath("userData"), "User"), "keybindings.json");
+}
+
+// Strips // and /* */ comments and trailing commas (JSONC), outside strings.
+export string stripJsonc(string text) {
+  string out = "";
+  int i = 0;
+  bool inString = false;
+  while (i < text.length) {
+    string c = text.charAt(i);
+    if (inString) {
+      out = out + c;
+      if (c == "\\" && i + 1 < text.length) {
+        out = out + text.charAt(i + 1);
+        i = i + 2;
+        continue;
+      }
+      if (c == "\"") {
+        inString = false;
+      }
+      i = i + 1;
+      continue;
+    }
+    if (c == "\"") {
+      inString = true;
+      out = out + c;
+      i = i + 1;
+      continue;
+    }
+    if (c == "/" && i + 1 < text.length && text.charAt(i + 1) == "/") {
+      while (i < text.length && text.charAt(i) != "\n") {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (c == "/" && i + 1 < text.length && text.charAt(i + 1) == "*") {
+      i = i + 2;
+      while (i + 1 < text.length && !(text.charAt(i) == "*" && text.charAt(i + 1) == "/")) {
+        i = i + 1;
+      }
+      i = i + 2;
+      continue;
+    }
+    out = out + c;
+    i = i + 1;
+  }
+  return out.replace(new Regex(",(\\s*[}\\]])", "g"), "$1");
+}
+
+JsValue readSettings() {
+  string p = settingsPath();
+  if (!existsSync(p)) {
+    return newObject();
+  }
+  try {
+    string text = stripJsonc(readFileSync(p, "utf8"));
+    if (text.trim().length == 0) {
+      return newObject();
+    }
+    return jsonParse(text);
+  } catch (auto e) {
+    return newObject();
+  }
+}
+
+void writeSettings(JsValue values) {
+  mkdirSync(join(app.getPath("userData"), "User"), object { recursive: true });
+  writeFileSync(settingsPath(), jsonPretty(values) + "\n", "utf8");
+}
+
+export void registerSettings() {
+  ipcMain.handle("settings.read", (JsValue event, JsValue arg) => {
+    return readSettings();
+  });
+  ipcMain.handle("settings.path", (JsValue event, JsValue arg) => {
+    mkdirSync(join(app.getPath("userData"), "User"), object { recursive: true });
+    if (!existsSync(settingsPath())) {
+      writeFileSync(settingsPath(), "{\n}\n", "utf8");
+    }
+    return settingsPath() as JsValue;
+  });
+  ipcMain.handle("settings.keybindingsPath", (JsValue event, JsValue arg) => {
+    mkdirSync(join(app.getPath("userData"), "User"), object { recursive: true });
+    if (!existsSync(keybindingsPath())) {
+      writeFileSync(keybindingsPath(), "// Place your key bindings in this file to override the defaults\n[\n]\n", "utf8");
+    }
+    return keybindingsPath() as JsValue;
+  });
+  ipcMain.handle("settings.update", (JsValue event, JsValue arg) => {
+    JsValue values = readSettings();
+    string key = arg.key as string;
+    if (isUndefined(arg.value) || JS.strictEqual(arg.value, null as JsValue)) {
+      deleteProp(values, key);
+    } else {
+      setProp(values, key, arg.value);
+    }
+    writeSettings(values);
+    return values;
+  });
+  ipcMain.on("settings.watch", (JsValue event, JsValue arg) => {
+    JsValue sender = event.sender;
+    string p = settingsPath();
+    mkdirSync(join(app.getPath("userData"), "User"), object { recursive: true });
+    if (!existsSync(p)) {
+      writeFileSync(p, "{\n}\n", "utf8");
+    }
+    try {
+      watch(p, object {}, (string kind, string file) => {
+        if (!sender.isDestroyed().truthy()) {
+          sender.send("settings.changed", readSettings());
+        }
+      });
+    } catch (auto e) {
+    }
+  });
+}

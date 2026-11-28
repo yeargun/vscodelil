@@ -1,0 +1,153 @@
+// Activity bar (vs/workbench/browser/parts/activitybar): one tab per side bar container,
+// Accounts and Manage at the bottom. Clicking the active tab hides the side bar.
+
+import { HTMLElement, Event, el, append, div, toggleClass, asMouse, MouseEvent } from "vscode-base/src/browser/dom";
+import { activitybarPart, setSideBarVisible, isVisible, sidebarPart } from "../../layout";
+import { ViewContainer, containersAt } from "../../views";
+import { PaneCompositePart } from "../paneComposite";
+import { keybindingFor, labelForKey, executeCommand } from "../../../platform/commands";
+import { showContextMenu, MenuEntry, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
+
+HTMLElement content = div(activitybarPart.element, "content");
+HTMLElement compositeBar = div(content, "composite-bar");
+HTMLElement topBar = div(compositeBar, "monaco-action-bar vertical");
+HTMLElement topList = append(topBar, el("ul", "actions-container"));
+HTMLElement bottomWrap = div(content, "");
+HTMLElement bottomBar = div(bottomWrap, "monaco-action-bar vertical");
+HTMLElement bottomList = append(bottomBar, el("ul", "actions-container"));
+Map<string, HTMLElement> items = new Map();
+PaneCompositePart? sidebarHost = null;
+
+void initStyle() {
+  activitybarPart.element.setAttribute("style", "--activity-bar-width: 36px; --activity-bar-action-height: 36px; --activity-bar-action-gap: 8px; --activity-bar-icon-size: 24px; background-color: var(--vscode-activityBar-background);");
+  topList.setAttribute("role", "tablist");
+  topList.setAttribute("aria-label", "Active View Switcher");
+  bottomList.setAttribute("role", "toolbar");
+  activitybarPart.onLayout((int w, int h) => {
+    content.style.width = "36px";
+    content.style.height = `${h - 6}px`;
+  });
+}
+
+HTMLElement makeItem(HTMLElement list, string icon, string label, string role) {
+  HTMLElement li = append(list, el("li", "action-item icon"));
+  li.setAttribute("role", role);
+  li.tabIndex = -1;
+  HTMLElement a = append(li, el("a", "action-label codicon codicon-" + icon));
+  a.setAttribute("aria-label", label);
+  a.title = label;
+  a.style.color = "var(--vscode-activityBar-inactiveForeground)";
+  HTMLElement badge = div(li, "badge");
+  badge.setAttribute("aria-hidden", "true");
+  badge.style.display = "none";
+  HTMLElement bc = div(badge, "badge-content");
+  bc.style.color = "var(--vscode-activityBarBadge-foreground)";
+  bc.style.backgroundColor = "var(--vscode-activityBarBadge-background)";
+  div(li, "active-item-indicator");
+  return li;
+}
+
+export void createActivityBar(PaneCompositePart sidebar) {
+  sidebarHost = sidebar;
+  initStyle();
+  for (ViewContainer c of containersAt("sidebar")) {
+    string kb = keybindingFor(c.id);
+    string label = if (kb.length > 0) { c.title + " (" + labelForKey(kb) + ")" } else { c.title };
+    HTMLElement li = makeItem(topList, c.icon, label, "tab");
+    li.setAttribute("draggable", "true");
+    li.setAttribute("aria-label", "");
+    string id = c.id;
+    li.addEventListener("mousedown", (Event e) => {
+      MouseEvent m = asMouse(e);
+      if (m.button != 0) {
+        return;
+      }
+      e.preventDefault();
+      onTabClicked(id);
+    });
+    li.addEventListener("contextmenu", (Event e) => {
+      e.preventDefault();
+      MouseEvent m = asMouse(e);
+      showContextMenu([
+        menuItem("Hide '" + c.title + "'", () => {}),
+        menuSeparator(),
+        menuItem("Hide Activity Bar", () => { executeCommand("workbench.action.toggleActivityBarVisibility", null as JsValue); })
+      ], m.clientX as JsValue as int, m.clientY as JsValue as int);
+    });
+    HTMLElement badge = li.querySelector(".badge") as JsValue as HTMLElement;
+    HTMLElement bc = li.querySelector(".badge-content") as JsValue as HTMLElement;
+    HTMLElement a = li.querySelector(".action-label") as JsValue as HTMLElement;
+    c.onDidChangeBadge.on(() => {
+      badge.style.display = if (c.badge > 0) { "" } else { "none" };
+      bc.textContent = `${c.badge}`;
+      string tip = label + if (c.badgeTitle.length > 0) { " - " + c.badgeTitle } else { "" };
+      a.setAttribute("aria-label", tip);
+      badge.setAttribute("aria-label", tip);
+    });
+    items.set(c.id, li);
+  }
+  HTMLElement accounts = makeItem(bottomList, "accounts-view-bar-icon", "Accounts", "button");
+  HTMLElement manage = makeItem(bottomList, "settings-view-bar-icon", "Manage", "button");
+  HTMLElement pb = div(manage, "profile-badge");
+  div(pb, "profile-badge-content");
+  accounts.addEventListener("mousedown", (Event e) => {
+    e.preventDefault();
+    MouseEvent m = asMouse(e);
+    showContextMenu([
+      menuItem("Backup and Sync Settings...", () => {}),
+      menuSeparator(),
+      menuItem("Sign in to use AI Features", () => {})
+    ], m.clientX as JsValue as int, m.clientY as JsValue as int);
+  });
+  manage.addEventListener("mousedown", (Event e) => {
+    e.preventDefault();
+    MouseEvent m = asMouse(e);
+    showContextMenu([
+      menuItem("Command Palette...", () => { executeCommand("workbench.action.showCommands", null as JsValue); }),
+      menuSeparator(),
+      menuItem("Profiles", () => {}),
+      menuItem("Settings", () => { executeCommand("workbench.action.openSettings", null as JsValue); }),
+      menuItem("Extensions", () => { executeCommand("workbench.view.extensions", null as JsValue); }),
+      menuItem("Keyboard Shortcuts", () => { executeCommand("workbench.action.openGlobalKeybindings", null as JsValue); }),
+      menuItem("Snippets", () => {}),
+      menuItem("Tasks", () => {}),
+      menuSeparator(),
+      menuItem("Themes", () => { executeCommand("workbench.action.selectTheme", null as JsValue); }),
+      menuSeparator(),
+      menuItem("Check for Updates...", () => {})
+    ], m.clientX as JsValue as int, m.clientY as JsValue as int);
+  });
+  sidebar.onDidChangeActive.event((string id) => { updateChecked(); });
+}
+
+void onTabClicked(string id) {
+  if (sidebarHost == null) {
+    return;
+  }
+  PaneCompositePart host = sidebarHost as JsValue as PaneCompositePart;
+  if (host.activeId == id && isVisible(sidebarPart)) {
+    setSideBarVisible(false);
+    updateChecked();
+    return;
+  }
+  setSideBarVisible(true);
+  host.open(id);
+  updateChecked();
+}
+
+export void updateChecked() {
+  if (sidebarHost == null) {
+    return;
+  }
+  PaneCompositePart host = sidebarHost as JsValue as PaneCompositePart;
+  for (string id, HTMLElement li of items) {
+    {
+      bool on = id == host.activeId && isVisible(sidebarPart);
+      toggleClass(li, "checked", on);
+      li.setAttribute("aria-selected", if (on) { "true" } else { "false" });
+      li.tabIndex = if (on) { 0 } else { -1 };
+      HTMLElement a = li.querySelector(".action-label") as JsValue as HTMLElement;
+      a.style.color = if (on) { "var(--vscode-activityBar-foreground)" } else { "var(--vscode-activityBar-inactiveForeground)" };
+    }
+  }
+}

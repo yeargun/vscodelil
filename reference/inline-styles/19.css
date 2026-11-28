@@ -1,0 +1,18 @@
+
+
+				/* Status bar focus outline */
+				.monaco-workbench .part.statusbar:focus {
+					outline-color: rgba(57, 148, 188, 0.7);
+				}
+
+				/* Status bar item focus outline */
+				.monaco-workbench .part.statusbar > .items-container > .statusbar-item a:focus-visible {
+					outline: 1px solid rgba(57, 148, 188, 0.7);
+					outline-offset: -2px;
+				}
+
+				/* Notification Beak */
+				.monaco-workbench .part.statusbar > .items-container > .statusbar-item.has-beak > .status-bar-item-beak-container:before {
+					border-bottom-color: #2a2b2c;
+				}
+			

@@ -1,0 +1,267 @@
+// The workbench grid (vs/workbench/browser/layout.ts + workbench.ts): title bar, banner,
+// activity bar, primary side bar, editor, panel, secondary side bar and status bar, laid out
+// in nested split views with VS Code's DOM, classes and part ids.
+
+import { HTMLElement, Event, el, append, document, window, onWindowResize, setTimeout } from "vscode-base/src/browser/dom";
+import { SplitView, SplitItem } from "vscode-base/src/browser/ui/splitview";
+import { Signal } from "vscode-base/src/common/event";
+import { attachWorkbench, currentTheme } from "../platform/theme";
+import { setContextBool, setContext } from "../platform/commands";
+
+export class Part {
+  string id;
+  HTMLElement element;
+  int width = 0;
+  int height = 0;
+  bool visible = true;
+  (func(int, int)->void)[] layoutListeners = [];
+  init(string id, HTMLElement element) {
+    this.id = id;
+    this.element = element;
+  }
+  void onLayout(func(int, int)->void fn) {
+    this.layoutListeners.push(fn);
+  }
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    for (func(int, int)->void fn of this.layoutListeners) {
+      fn(width, height);
+    }
+  }
+}
+
+HTMLElement makePart(string tag, string id, string cls, string role) {
+  HTMLElement e = el(tag, cls);
+  e.id = id;
+  e.setAttribute("role", role);
+  return e;
+}
+
+export HTMLElement workbench = el("div", "monaco-enable-motion modern-ui modern-ui-tabs modern-ui-connected-editor-tabs modern-ui-notifications-dialogs monaco-workbench mac chromium floating-panels panel-position-bottom panel-alignment-center macos-tahoe file-icons-enabled modern-ui-frosted-glass");
+
+export Part titlebarPart = new Part("workbench.parts.titlebar", makePart("div", "workbench.parts.titlebar", "part titlebar inactive", "none"));
+export Part bannerPart = new Part("workbench.parts.banner", makePart("div", "workbench.parts.banner", "part banner", "banner"));
+export Part activitybarPart = new Part("workbench.parts.activitybar", makePart("div", "workbench.parts.activitybar", "part activitybar left", "none"));
+export Part sidebarPart = new Part("workbench.parts.sidebar", makePart("div", "workbench.parts.sidebar", "part sidebar left pane-composite-part floating-part-outer-top floating-part-outer-bottom", "none"));
+export Part editorPart = new Part("workbench.parts.editor", makePart("div", "workbench.parts.editor", "part editor editor-tabs-multiple floating-editor-outer-top floating-editor-outer-bottom", "main"));
+export Part panelPart = new Part("workbench.parts.panel", makePart("div", "workbench.parts.panel", "part panel basepanel bottom pane-composite-part", "none"));
+export Part auxiliarybarPart = new Part("workbench.parts.auxiliarybar", makePart("div", "workbench.parts.auxiliarybar", "part auxiliarybar basepanel right pane-composite-part floating-part-outer-right floating-part-outer-top floating-part-outer-bottom", "none"));
+export Part statusbarPart = new Part("workbench.parts.statusbar", makePart("footer", "workbench.parts.statusbar", "part statusbar status-border-top", "status"));
+
+export Signal onDidChangePartVisibility = new Signal();
+export Signal onDidLayout = new Signal();
+
+SplitView outer = new SplitView(true, "");
+SplitView middle = new SplitView(false, "");
+SplitView editorColumn = new SplitView(true, "");
+SplitItem titleItem = outer.addItem(35, 35, 35, false);
+SplitItem bannerItem = outer.addItem(0, 0, 0, false);
+SplitItem middleItem = outer.addItem(800, 100, 100000, true);
+SplitItem statusItem = outer.addItem(28, 28, 28, false);
+SplitItem activityItem = middle.addItem(48, 48, 48, false);
+SplitItem sidebarItem = middle.addItem(300, 170, 100000, false);
+SplitItem editorColumnItem = middle.addItem(600, 220, 100000, true);
+SplitItem auxItem = middle.addItem(300, 170, 100000, false);
+SplitItem editorItem = editorColumn.addItem(500, 70, 100000, true);
+SplitItem panelItem = editorColumn.addItem(300, 77, 100000, false);
+bool panelMaximized = false;
+int panelSizeBeforeMax = 300;
+
+export int windowWidth = 0;
+export int windowHeight = 0;
+
+// Builds the grid DOM: grid-view > branch-node > split-view(vertical) ...
+export void createLayout(HTMLElement container) {
+  attachWorkbench(workbench);
+  workbench.classList.add(currentTheme().base);
+  workbench.classList.add(currentTheme().themeClass);
+  workbench.setAttribute("role", "application");
+  container.appendChild(workbench);
+
+  HTMLElement grid = append(workbench, el("div", "monaco-grid-view"));
+  HTMLElement root = append(grid, el("div", "monaco-grid-branch-node"));
+  root.appendChild(outer.element);
+
+  titleItem.view.appendChild(titlebarPart.element);
+  bannerItem.view.appendChild(bannerPart.element);
+  bannerItem.visible = false;
+  bannerItem.view.classList.remove("visible");
+  HTMLElement midBranch = append(middleItem.view, el("div", "monaco-grid-branch-node"));
+  midBranch.appendChild(middle.element);
+  statusItem.view.appendChild(statusbarPart.element);
+
+  activityItem.view.appendChild(activitybarPart.element);
+  sidebarItem.view.appendChild(sidebarPart.element);
+  sidebarItem.snap = true;
+  HTMLElement colBranch = append(editorColumnItem.view, el("div", "monaco-grid-branch-node"));
+  colBranch.appendChild(editorColumn.element);
+  auxItem.view.appendChild(auxiliarybarPart.element);
+  auxItem.snap = true;
+  editorItem.view.appendChild(editorPart.element);
+  panelItem.view.appendChild(panelPart.element);
+  panelItem.snap = true;
+
+  titleItem.onLayout = (int h, int w) => {
+    titlebarPart.element.style.width = `${w}px`;
+    titlebarPart.element.style.height = `${h}px`;
+    titlebarPart.layout(w, h);
+  };
+  statusItem.onLayout = (int h, int w) => {
+    statusbarPart.element.style.width = `${w}px`;
+    statusbarPart.element.style.height = `${h}px`;
+    statusbarPart.layout(w, h);
+  };
+  middleItem.onLayout = (int h, int w) => {
+    middle.layout(w, h);
+  };
+  activityItem.onLayout = (int w, int h) => {
+    activitybarPart.layout(w, h);
+  };
+  sidebarItem.onLayout = (int w, int h) => {
+    sidebarPart.layout(w, h);
+  };
+  editorColumnItem.onLayout = (int w, int h) => {
+    editorColumn.layout(h, w);
+  };
+  auxItem.onLayout = (int w, int h) => {
+    auxiliarybarPart.layout(w, h);
+  };
+  editorItem.onLayout = (int h, int w) => {
+    editorPart.layout(w, h);
+  };
+  panelItem.onLayout = (int h, int w) => {
+    panelPart.layout(w, h);
+  };
+  middle.onDidSashEnd.on(() => { onDidLayout.fire(); });
+  editorColumn.onDidSashEnd.on(() => { onDidLayout.fire(); });
+
+  // the panel starts hidden, like a fresh window
+  panelItem.visible = false;
+  panelItem.view.classList.remove("visible");
+  panelPart.visible = false;
+  updateLayoutClasses();
+  onWindowResize(() => { layoutWorkbench(); });
+  layoutWorkbench();
+}
+
+export void layoutWorkbench() {
+  windowWidth = window.innerWidth;
+  windowHeight = window.innerHeight;
+  workbench.style.width = `${windowWidth}px`;
+  workbench.style.height = `${windowHeight}px`;
+  outer.layout(windowHeight, windowWidth);
+  onDidLayout.fire();
+}
+
+void updateLayoutClasses() {
+  workbench.classList.toggle("nosidebar", !sidebarPart.visible);
+  workbench.classList.toggle("nopanel", !panelPart.visible);
+  workbench.classList.toggle("noauxiliarybar", !auxiliarybarPart.visible);
+  workbench.classList.toggle("nostatusbar", !statusbarPart.visible);
+  workbench.classList.toggle("noactivitybar", !activitybarPart.visible);
+  workbench.classList.toggle("maximized", panelMaximized);
+  // floating cards: the editor gets the outer bottom gutter only when no panel is below it
+  editorPart.element.classList.toggle("floating-editor-outer-bottom", !panelPart.visible);
+  panelPart.element.classList.toggle("floating-part-outer-bottom", panelPart.visible);
+  editorPart.element.style.height = if (panelPart.visible) { "calc(100% + 0px)" } else { "calc(100% - 4px)" };
+  panelPart.element.style.height = if (panelPart.visible) { "calc(100% - 8px)" } else { "" };
+  sidebarPart.element.style.height = "calc(100% - 4px)";
+  auxiliarybarPart.element.style.height = "calc(100% - 4px)";
+  setContextBool("sideBarVisible", sidebarPart.visible);
+  setContextBool("panelVisible", panelPart.visible);
+  setContextBool("auxiliaryBarVisible", auxiliarybarPart.visible);
+  setContextBool("panelMaximized", panelMaximized);
+}
+
+export bool isVisible(Part part) {
+  return part.visible;
+}
+
+void setPartVisible(Part part, SplitItem item, SplitView view, bool visible) {
+  if (part.visible == visible) {
+    return;
+  }
+  part.visible = visible;
+  updateLayoutClasses();
+  view.setVisible(item, visible);
+  onDidChangePartVisibility.fire();
+  onDidLayout.fire();
+}
+
+export void setSideBarVisible(bool visible) {
+  setPartVisible(sidebarPart, sidebarItem, middle, visible);
+}
+
+export void setAuxiliaryBarVisible(bool visible) {
+  setPartVisible(auxiliarybarPart, auxItem, middle, visible);
+}
+
+export void setPanelVisible(bool visible) {
+  if (!visible && panelMaximized) {
+    panelMaximized = false;
+    editorItem.visible = true;
+    editorItem.view.classList.add("visible");
+  }
+  setPartVisible(panelPart, panelItem, editorColumn, visible);
+}
+
+export void setStatusBarVisible(bool visible) {
+  setPartVisible(statusbarPart, statusItem, outer, visible);
+}
+
+export void setActivityBarVisible(bool visible) {
+  setPartVisible(activitybarPart, activityItem, middle, visible);
+}
+
+export bool isPanelMaximized() {
+  return panelMaximized;
+}
+
+export void togglePanelMaximized() {
+  if (!panelPart.visible) {
+    setPanelVisible(true);
+  }
+  panelMaximized = !panelMaximized;
+  if (panelMaximized) {
+    panelSizeBeforeMax = panelItem.size;
+    editorItem.visible = false;
+    editorItem.view.classList.remove("visible");
+    panelItem.flex = true;
+  } else {
+    editorItem.visible = true;
+    editorItem.view.classList.add("visible");
+    panelItem.flex = false;
+    panelItem.size = panelSizeBeforeMax;
+  }
+  updateLayoutClasses();
+  editorColumn.layout(editorColumn.size, editorColumn.orthoSize);
+  onDidLayout.fire();
+}
+
+export int sideBarSize() {
+  return sidebarItem.size;
+}
+
+export void setSideBarSize(int size) {
+  sidebarItem.size = size;
+  middle.layout(middle.size, middle.orthoSize);
+}
+
+export void setPanelSize(int size) {
+  panelItem.size = size;
+  editorColumn.layout(editorColumn.size, editorColumn.orthoSize);
+}
+
+export void setAuxiliaryBarSize(int size) {
+  auxItem.size = size;
+  middle.layout(middle.size, middle.orthoSize);
+}
+
+export void setTitlebarActive(bool active) {
+  titlebarPart.element.classList.toggle("inactive", !active);
+}
+
+export void setFullscreen(bool fullscreen) {
+  workbench.classList.toggle("fullscreen", fullscreen);
+}

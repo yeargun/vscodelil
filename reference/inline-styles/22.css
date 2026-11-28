@@ -1,0 +1,14 @@
+.monaco-list.list_id_3:hover .monaco-tl-indent > .indent-guide, .monaco-list.list_id_3.always .monaco-tl-indent > .indent-guide  { opacity: 1; border-color: var(--vscode-tree-inactiveIndentGuidesStroke); }
+.monaco-list.list_id_3 .monaco-tl-indent > .indent-guide.active { opacity: 1; border-color: var(--vscode-tree-indentGuidesStroke); }
+.monaco-list.list_id_3 .monaco-scrollable-element .monaco-tree-sticky-container { background-color: var(--vscode-quickInput-background); }
+.monaco-list.list_id_3 .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-row { background-color: var(--vscode-quickInput-background); }
+.monaco-list.list_id_3 .monaco-scrollable-element .monaco-tree-sticky-container .monaco-tree-sticky-container-shadow { box-shadow: var(--vscode-scrollbar-shadow) 0 6px 6px -6px inset; height: 3px; }
+.monaco-list.list_id_3.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { color: var(--vscode-quickInputList-focusForeground); }
+.monaco-list.list_id_3:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { color: inherit; }
+.monaco-list.list_id_3.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-contrastActiveBorder))); outline-offset: -1px;}
+.monaco-list.list_id_3:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused.selected { outline: inherit;}
+.monaco-list.list_id_3.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container:focus .monaco-list-row.focused { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+.monaco-list.list_id_3:not(.sticky-scroll-focused) .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.focused { outline: inherit; }
+.context-menu-visible .monaco-list.list_id_3.last-focused.sticky-scroll-focused .monaco-scrollable-element .monaco-tree-sticky-container .monaco-list-row.passive-focused { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+.context-menu-visible .monaco-list.list_id_3.last-focused.sticky-scroll-focused .monaco-list-rows .monaco-list-row.focused { outline: inherit; }
+.context-menu-visible .monaco-list.list_id_3.last-focused:not(.sticky-scroll-focused) .monaco-tree-sticky-container .monaco-list-rows .monaco-list-row.focused { outline: inherit; }

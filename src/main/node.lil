@@ -1,0 +1,174 @@
+// Typed view of Node.js and Electron for the main process (CommonJS output: bare
+// specifiers become require() calls).
+
+import extern { app, BrowserWindow, ipcMain, protocol, net, Menu, dialog, shell, nativeTheme, clipboard, screen } from "electron";
+import extern { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, lstatSync, readdirSync, renameSync, cpSync, rmSync, watch, openSync, closeSync, readSync } from "node:fs";
+import extern { join, dirname, basename, resolve, extname, sep } from "node:path";
+import extern { homedir, tmpdir, userInfo } from "node:os";
+import extern { spawn, execFile } from "node:child_process";
+import extern { pathToFileURL } from "node:url";
+
+export extern class WebContents {
+  void send(string channel, JsValue arg);
+  void openDevTools(JsValue options);
+  void toggleDevTools();
+  void reload();
+  void on(string event, func(JsValue, JsValue)->void cb);
+  void setZoomLevel(float level);
+  float getZoomLevel();
+  int id;
+}
+
+export extern class Window {
+  WebContents webContents;
+  void loadURL(string url);
+  void show();
+  void focus();
+  void close();
+  void minimize();
+  void maximize();
+  void unmaximize();
+  bool isMaximized();
+  bool isFullScreen();
+  void setFullScreen(bool on);
+  void setTitle(string title);
+  void setRepresentedFilename(string path);
+  void setDocumentEdited(bool edited);
+  void on(string event, func()->void cb);
+  void once(string event, func()->void cb);
+  JsValue getBounds();
+  int id;
+}
+
+export extern class App {
+  void on(string event, func()->void cb);
+  Task<JsValue> whenReady();
+  void quit();
+  string getPath(string name);
+  string getVersion();
+  string getName();
+  void setName(string name);
+  void addRecentDocument(string path);
+  bool isPackaged;
+  JsValue dock;
+}
+
+export extern class IpcMain {
+  void handle(string channel, func(JsValue, JsValue)->JsValue fn);
+  void on(string channel, func(JsValue, JsValue)->void fn);
+}
+
+export extern class Protocol {
+  void registerSchemesAsPrivileged(JsValue schemes);
+  void handle(string scheme, func(JsValue)->JsValue fn);
+}
+
+export extern class Net {
+  JsValue fetch(string url);
+}
+
+export extern class Dialog {
+  Task<JsValue> showOpenDialog(Window win, JsValue options);
+  Task<JsValue> showSaveDialog(Window win, JsValue options);
+  Task<JsValue> showMessageBox(Window win, JsValue options);
+}
+
+export extern class Shell {
+  Task<JsValue> trashItem(string path);
+  void showItemInFolder(string path);
+  Task<JsValue> openExternal(string url);
+  Task<string> openPath(string path);
+}
+
+export extern class MenuApi {
+  JsValue buildFromTemplate(JsValue template);
+  void setApplicationMenu(JsValue menu);
+}
+
+export extern class Stats {
+  bool isDirectory();
+  bool isFile();
+  bool isSymbolicLink();
+  float size;
+  float mtimeMs;
+}
+
+export extern class Dirent {
+  string name;
+  bool isDirectory();
+  bool isFile();
+  bool isSymbolicLink();
+}
+
+export extern class ChildProcess {
+  JsValue stdin;
+  JsValue stdout;
+  JsValue stderr;
+  int pid;
+  void kill(string signal);
+  void on(string event, func(JsValue)->void cb);
+}
+
+export extern App app;
+export extern JsValue BrowserWindow;
+export extern IpcMain ipcMain;
+export extern Protocol protocol;
+export extern Net net;
+export extern MenuApi Menu;
+export extern Dialog dialog;
+export extern Shell shell;
+export extern JsValue nativeTheme;
+export extern JsValue clipboard;
+export extern JsValue screen;
+
+export extern string readFileSync(string path, string encoding);
+export extern void writeFileSync(string path, string data, string encoding);
+export extern bool existsSync(string path);
+export extern void mkdirSync(string path, JsValue options);
+export extern Stats statSync(string path);
+export extern Stats lstatSync(string path);
+export extern JsValue readdirSync(string path, JsValue options);
+export extern void renameSync(string from, string to);
+export extern void cpSync(string from, string to, JsValue options);
+export extern void rmSync(string path, JsValue options);
+export extern JsValue watch(string path, JsValue options, func(string, string)->void cb);
+export extern int openSync(string path, string flags);
+export extern void closeSync(int fd);
+export extern int readSync(int fd, JsValue buffer, int offset, int length, int position);
+
+export extern string join(string a, string b);
+export extern string dirname(string p);
+export extern string basename(string p);
+export extern string resolve(string p);
+export extern string extname(string p);
+export extern string sep;
+
+export extern string homedir();
+export extern string tmpdir();
+export extern JsValue userInfo();
+
+export extern ChildProcess spawn(string command, JsValue args, JsValue options);
+export extern ChildProcess execFile(string command, JsValue args, JsValue options, func(JsValue, string, string)->void cb);
+
+export extern JsValue pathToFileURL(string path);
+
+export extern string __dirname;
+
+export extern class Process {
+  JsValue argv;
+  JsValue env;
+  string platform;
+  string cwd();
+  void exit(int code);
+  JsValue versions;
+}
+export extern Process process;
+
+export extern class NodeConsole {
+  void log(JsValue v);
+  void error(JsValue v);
+}
+export extern NodeConsole console;
+
+export extern int setTimeout(func()->void cb, int ms);
+export extern void clearTimeout(int handle);

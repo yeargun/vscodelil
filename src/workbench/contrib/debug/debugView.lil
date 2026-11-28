@@ -1,0 +1,5 @@
+// Run and Debug view and Debug Console (vs/workbench/contrib/debug).
+// Placeholder until its owner implements it.
+
+export void registerDebug() {
+}

@@ -1,0 +1,5 @@
+// Quick input: quick open, command palette, pickers (vs/platform/quickinput).
+// Placeholder until its owner implements it.
+
+export void createQuickInput() {
+}

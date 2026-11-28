@@ -1,0 +1,39 @@
+
+.mtk1 { color: #bbbebf; }
+.mtk2 { color: #121314; }
+.mtk3 { color: #d4d4d4; }
+.mtk4 { color: #000080; }
+.mtk5 { color: #6a9955; }
+.mtk6 { color: #569cd6; }
+.mtk7 { color: #b5cea8; }
+.mtk8 { color: #646695; }
+.mtk9 { color: #d7ba7d; }
+.mtk10 { color: #9cdcfe; }
+.mtk11 { color: #f44747; }
+.mtk12 { color: #c586c0; }
+.mtk13 { color: #ce9178; }
+.mtk14 { color: #6796e6; }
+.mtk15 { color: #808080; }
+.mtk16 { color: #d16969; }
+.mtk17 { color: #dcdcaa; }
+.mtk18 { color: #4ec9b0; }
+.mtk19 { color: #4fc1ff; }
+.mtk20 { color: #c8c8c8; }
+.mtk21 { color: #8b949e; }
+.mtk22 { color: #ff7b72; }
+.mtk23 { color: #79c0ff; }
+.mtk24 { color: #ffa657; }
+.mtk25 { color: #c9d1d9; }
+.mtk26 { color: #d2a8ff; }
+.mtk27 { color: #7ee787; }
+.mtk28 { color: #a5d6ff; }
+.mtk29 { color: #ffa198; }
+.mtk30 { color: #f0f6fc; }
+.mtk31 { color: #0d1117; }
+.mtk32 { color: #cd9731; }
+.mtk33 { color: #b267e6; }
+.mtki { font-style: italic; }
+.mtkb { font-weight: bold; }
+.mtku { text-decoration: underline; text-underline-position: under; }
+.mtks { text-decoration: line-through; }
+.mtks.mtku { text-decoration: underline line-through; text-underline-position: under; }

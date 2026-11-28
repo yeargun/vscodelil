@@ -1,0 +1,48 @@
+// Notification service (vs/platform/notification): toasts at the bottom right and the
+// notification center. The notifications part installs the implementation.
+
+export class NotificationAction {
+  string label;
+  func()->void run;
+  init(string label, func()->void run) {
+    this.label = label;
+    this.run = run;
+  }
+}
+
+(func(string, string, NotificationAction[])->void)? notifyHandler = null;
+(func(string)->func()->void)? progressHandler = null;
+
+export void installNotifications(func(string, string, NotificationAction[])->void notify, func(string)->func()->void progress) {
+  notifyHandler = notify;
+  progressHandler = progress;
+}
+
+// severity: "info" | "warning" | "error"
+export void notify(string severity, string message, NotificationAction[] actions) {
+  if (notifyHandler != null) {
+    func(string, string, NotificationAction[])->void f = notifyHandler as JsValue as func(string, string, NotificationAction[])->void;
+    f(severity, message, actions);
+  }
+}
+
+export void notifyInfo(string message) {
+  notify("info", message, []);
+}
+
+export void notifyWarning(string message) {
+  notify("warning", message, []);
+}
+
+export void notifyError(string message) {
+  notify("error", message, []);
+}
+
+// Shows a progress notification/status; returns a function that ends it.
+export func()->void startProgress(string title) {
+  if (progressHandler != null) {
+    func(string)->func()->void f = progressHandler as func(string)->func()->void;
+    return f(title);
+  }
+  return () => {};
+}

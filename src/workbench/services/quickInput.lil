@@ -1,0 +1,107 @@
+// Quick input service (vs/platform/quickinput): the quick pick and input box at the top of
+// the window. The quick input part installs the implementation; features call these.
+
+export class QuickPickItem {
+  string label;
+  string description = "";
+  string detail = "";
+  string icon = "";               // codicon id shown before the label
+  string iconClass = "";          // or explicit classes (file icons)
+  string keybinding = "";         // normalized key, rendered with keybinding labels
+  string separator = "";          // when set, a separator with this label goes above the item
+  bool picked = false;
+  bool alwaysShow = false;
+  JsValue data;
+  init(string label, JsValue data) {
+    this.label = label;
+    this.data = data;
+  }
+}
+
+export class QuickPickOptions {
+  string placeholder = "";
+  string title = "";
+  string value = "";
+  bool matchOnDescription = false;
+  bool matchOnDetail = false;
+  bool canPickMany = false;
+  bool sortByLabel = true;        // fuzzy sort when filtering
+  int activeIndex = 0;
+  (func(QuickPickItem)->void)? onActive = null;   // live preview (e.g. themes)
+  (func()->void)? onCancel = null;
+}
+
+export class InputBoxOptions {
+  string prompt = "";
+  string placeholder = "";
+  string value = "";
+  string title = "";
+  bool password = false;
+  (func(string)->string)? validate = null;    // returns an error message or ""
+}
+
+// A provider for a quick access prefix: ">" commands, "" files, ":" go to line, "@" symbols,
+// "?" help, "view " views, "#" workspace symbols. `provide` returns items for the filter text.
+export class QuickAccessProvider {
+  string prefix;
+  string placeholder;
+  string helpLabel;
+  func(string)->QuickPickItem[] provide;
+  func(QuickPickItem, string)->void accept;
+  bool noFuzzy = false;           // provider filters itself
+  init(string prefix, string placeholder, string helpLabel, func(string)->QuickPickItem[] provide, func(QuickPickItem, string)->void accept) {
+    this.prefix = prefix;
+    this.placeholder = placeholder;
+    this.helpLabel = helpLabel;
+    this.provide = provide;
+    this.accept = accept;
+  }
+}
+
+export QuickAccessProvider[] quickAccessProviders = [];
+
+export void registerQuickAccessProvider(QuickAccessProvider p) {
+  quickAccessProviders.push(p);
+}
+
+(func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void)? pickHandler = null;
+(func(InputBoxOptions, func(string)->void)->void)? inputHandler = null;
+(func(string)->void)? quickAccessHandler = null;
+(func()->void)? hideHandler = null;
+
+export void installQuickInput(func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void pick, func(InputBoxOptions, func(string)->void)->void input, func(string)->void quickAccess, func()->void hide) {
+  pickHandler = pick;
+  inputHandler = input;
+  quickAccessHandler = quickAccess;
+  hideHandler = hide;
+}
+
+// Shows a list; `onAccept` gets the chosen item(s). Escape calls options.onCancel.
+export void showQuickPick(QuickPickItem[] items, QuickPickOptions options, func(QuickPickItem[])->void onAccept) {
+  if (pickHandler != null) {
+    func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void f = pickHandler as func(QuickPickItem[], QuickPickOptions, func(QuickPickItem[])->void)->void;
+    f(items, options, onAccept);
+  }
+}
+
+export void showInputBox(InputBoxOptions options, func(string)->void onAccept) {
+  if (inputHandler != null) {
+    func(InputBoxOptions, func(string)->void)->void f = inputHandler as func(InputBoxOptions, func(string)->void)->void;
+    f(options, onAccept);
+  }
+}
+
+// Opens quick access with a prefixed value, e.g. ">" for the command palette.
+export void showQuickAccess(string value) {
+  if (quickAccessHandler != null) {
+    func(string)->void f = quickAccessHandler as JsValue as func(string)->void;
+    f(value);
+  }
+}
+
+export void hideQuickInput() {
+  if (hideHandler != null) {
+    func()->void f = hideHandler as JsValue as func()->void;
+    f();
+  }
+}

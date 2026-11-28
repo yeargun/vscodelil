@@ -1,0 +1,17 @@
+
+			.monaco-editor .dirty-diff-added,
+			.monaco-editor .dirty-diff-modified {
+				border-left-width:3px;
+			}
+			.monaco-editor .dirty-diff-added.pattern,
+			.monaco-editor .dirty-diff-added.pattern:before,
+			.monaco-editor .dirty-diff-modified.pattern,
+			.monaco-editor .dirty-diff-modified.pattern:before {
+				background-size: 3px 3px;
+			}
+			.monaco-editor .dirty-diff-added,
+			.monaco-editor .dirty-diff-modified,
+			.monaco-editor .dirty-diff-deleted {
+				opacity: 1;
+			}
+		

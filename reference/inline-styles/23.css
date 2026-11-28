@@ -1,0 +1,73 @@
+.monaco-list.list_id_4 .monaco-list-rows { background: var(--vscode-quickInput-background); }
+.monaco-list.list_id_4:focus .monaco-list-row.focused { background-color: var(--vscode-quickInputList-focusBackground); }
+.monaco-list.list_id_4:focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-quickInputList-focusBackground); }
+.monaco-list.list_id_4:focus .monaco-list-row.focused { color: var(--vscode-quickInputList-focusForeground); }
+.monaco-list.list_id_4:focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); }
+.monaco-list.list_id_4:focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-list-activeSelectionBackground); }
+.monaco-list.list_id_4:focus .monaco-list-row.selected { color: var(--vscode-list-activeSelectionForeground); }
+.monaco-list.list_id_4:focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }
+
+				.monaco-drag-image.list_id_4,
+				.monaco-list.list_id_4:focus .monaco-list-row.selected.focused { background-color: var(--vscode-list-activeSelectionBackground); }
+			
+
+				.monaco-drag-image.list_id_4,
+				.monaco-list.list_id_4:focus .monaco-list-row.selected.focused { color: var(--vscode-list-activeSelectionForeground); }
+			
+.monaco-list.list_id_4 .monaco-list-row.focused { color:  var(--vscode-quickInputList-focusForeground); }
+.monaco-list.list_id_4 .monaco-list-row.focused:is(:hover, .hovered) { color:  var(--vscode-quickInputList-focusForeground); }
+.monaco-list.list_id_4 .monaco-list-row.focused .codicon { color:  var(--vscode-quickInputList-focusIconForeground); }
+.monaco-list.list_id_4 .monaco-list-row.focused { background-color:  var(--vscode-quickInputList-focusBackground); }
+.monaco-list.list_id_4 .monaco-list-row.focused:is(:hover, .hovered) { background-color:  var(--vscode-quickInputList-focusBackground); }
+.monaco-list.list_id_4 .monaco-list-row.selected { background-color:  var(--vscode-quickInputList-focusBackground); }
+.monaco-list.list_id_4 .monaco-list-row.selected:is(:hover, .hovered) { background-color:  var(--vscode-quickInputList-focusBackground); }
+.monaco-list.list_id_4 .monaco-list-row.selected { color: var(--vscode-quickInputList-focusForeground); }
+.monaco-list.list_id_4:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); }
+.monaco-list.list_id_4:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { color:  var(--vscode-list-hoverForeground); }
+.monaco-list.list_id_4:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-contrastActiveBorder))); outline-offset: -1px;}
+
+				.monaco-drag-image.list_id_4,
+				.monaco-list.list_id_4:focus .monaco-list-row.focused,
+				.context-menu-visible .monaco-list.list_id_4.last-focused .monaco-list-row.focused { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+			
+.monaco-list.list_id_4 .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-contrastActiveBorder)); outline-offset: -1px; }
+.monaco-list.list_id_4 .monaco-list-row.selected { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+.monaco-list.list_id_4 .monaco-list-row.focused { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+.monaco-list.list_id_4 .monaco-list-row:is(:hover, .hovered) { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+
+				.monaco-list.list_id_4.drop-target,
+				.monaco-list.list_id_4 .monaco-list-rows.drop-target,
+				.monaco-list.list_id_4 .monaco-list-row.drop-target { background-color: var(--vscode-list-dropBackground) !important; color: inherit !important; }
+			
+
+			.monaco-list.list_id_4 .monaco-list-rows.drop-target-before .monaco-list-row:first-child::before,
+			.monaco-list.list_id_4 .monaco-list-row.drop-target-before::before {
+				content: ""; position: absolute; top: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+			.monaco-list.list_id_4 .monaco-list-rows.drop-target-after .monaco-list-row:last-child::after,
+			.monaco-list.list_id_4 .monaco-list-row.drop-target-after::after {
+				content: ""; position: absolute; bottom: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+				.monaco-table > .monaco-split-view2,
+				.monaco-table > .monaco-split-view2 .monaco-sash.vertical::before,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: var(--vscode-tree-tableColumnsBorder);
+				}
+
+				.monaco-enable-motion .monaco-table > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: transparent;
+				}
+			
+
+				.monaco-table .monaco-list-row[data-parity=odd]:not(.focused):not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(:focus) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(.focused) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr {
+					background-color: var(--vscode-tree-tableOddRowsBackground);
+				}
+			

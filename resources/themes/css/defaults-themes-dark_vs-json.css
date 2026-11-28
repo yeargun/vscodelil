@@ -1,0 +1,1477 @@
+.monaco-workbench { forced-color-adjust: none; }
+.monaco-editor .inputarea.ime-input { background-color: #1e1e1e; }
+.monaco-editor .view-overlays .current-line-exact { border: 2px solid #282828; }
+.monaco-editor .margin-view-overlays .current-line-exact-margin { border: 2px solid #282828; }
+.monaco-editor .bracket-indent-guide.lvl-0 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-1 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-2 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-3 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-4 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-5 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-6 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-7 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-8 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-9 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-10 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-11 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-12 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-13 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-14 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-15 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-16 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-17 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-18 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-19 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-20 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-21 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-22 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-23 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-24 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-25 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-26 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .bracket-indent-guide.lvl-27 { --guide-color: rgba(255, 215, 0, 0.3); --guide-color-active: #ffd700; }
+.monaco-editor .bracket-indent-guide.lvl-28 { --guide-color: rgba(218, 112, 214, 0.3); --guide-color-active: #da70d6; }
+.monaco-editor .bracket-indent-guide.lvl-29 { --guide-color: rgba(23, 159, 255, 0.3); --guide-color-active: #179fff; }
+.monaco-editor .vertical { box-shadow: 1px 0 0 0 var(--guide-color) inset; }
+.monaco-editor .horizontal-top { border-top: 1px solid var(--guide-color); }
+.monaco-editor .horizontal-bottom { border-bottom: 1px solid var(--guide-color); }
+.monaco-editor .vertical.indent-active { box-shadow: 1px 0 0 0 var(--guide-color-active) inset; }
+.monaco-editor .horizontal-top.indent-active { border-top: 1px solid var(--guide-color-active); }
+.monaco-editor .horizontal-bottom.indent-active { border-bottom: 1px solid var(--guide-color-active); }
+.monaco-editor .lines-content .core-guide-indent.lvl-0 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-1 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-2 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-3 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-4 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-5 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-6 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-7 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-8 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-9 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-10 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-11 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-12 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-13 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-14 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-15 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-16 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-17 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-18 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-19 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-20 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-21 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-22 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-23 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-24 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-25 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-26 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-27 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-28 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent.lvl-29 { --indent-color: #404040; --indent-color-active: #707070; }
+.monaco-editor .lines-content .core-guide-indent { box-shadow: 1px 0 0 0 var(--indent-color) inset; }
+.monaco-editor .lines-content .core-guide-indent.indent-active { box-shadow: 1px 0 0 0 var(--indent-color-active) inset; }
+.monaco-editor .line-numbers.dimmed-line-number { color: rgba(133, 133, 133, 0.4); }
+.monaco-editor .cursors-layer .cursor { background-color: #aeafad; border-color: #aeafad; color: #515052; }
+.monaco-editor .cursors-layer .cursor-primary { background-color: #aeafad; border-color: #aeafad; color: #515052; }
+.monaco-editor .cursors-layer .cursor-secondary { background-color: #aeafad; border-color: #aeafad; color: #515052; }
+.monaco-editor .unexpected-closing-bracket { color: rgba(255, 18, 18, 0.8); }
+.monaco-editor .bracket-highlighting-0 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-1 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-2 { color: #179fff; }
+.monaco-editor .bracket-highlighting-3 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-4 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-5 { color: #179fff; }
+.monaco-editor .bracket-highlighting-6 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-7 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-8 { color: #179fff; }
+.monaco-editor .bracket-highlighting-9 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-10 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-11 { color: #179fff; }
+.monaco-editor .bracket-highlighting-12 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-13 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-14 { color: #179fff; }
+.monaco-editor .bracket-highlighting-15 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-16 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-17 { color: #179fff; }
+.monaco-editor .bracket-highlighting-18 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-19 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-20 { color: #179fff; }
+.monaco-editor .bracket-highlighting-21 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-22 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-23 { color: #179fff; }
+.monaco-editor .bracket-highlighting-24 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-25 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-26 { color: #179fff; }
+.monaco-editor .bracket-highlighting-27 { color: #ffd700; }
+.monaco-editor .bracket-highlighting-28 { color: #da70d6; }
+.monaco-editor .bracket-highlighting-29 { color: #179fff; }
+.monaco-editor .squiggly-error { background: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%206%203'%20enable-background%3D'new%200%200%206%203'%20height%3D'3'%20width%3D'6'%3E%3Cg%20fill%3D'%23f14c4c'%3E%3Cpolygon%20points%3D'5.5%2C0%202.5%2C3%201.1%2C3%204.1%2C0'%2F%3E%3Cpolygon%20points%3D'4%2C0%206%2C2%206%2C0.6%205.4%2C0'%2F%3E%3Cpolygon%20points%3D'0%2C2%201%2C3%202.4%2C3%200%2C0.6'%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E") repeat-x bottom left; }
+:root { --monaco-editor-error-decoration: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%206%203'%20enable-background%3D'new%200%200%206%203'%20height%3D'3'%20width%3D'6'%3E%3Cg%20fill%3D'%23f14c4c'%3E%3Cpolygon%20points%3D'5.5%2C0%202.5%2C3%201.1%2C3%204.1%2C0'%2F%3E%3Cpolygon%20points%3D'4%2C0%206%2C2%206%2C0.6%205.4%2C0'%2F%3E%3Cpolygon%20points%3D'0%2C2%201%2C3%202.4%2C3%200%2C0.6'%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E"); }
+.monaco-editor .squiggly-warning { background: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%206%203'%20enable-background%3D'new%200%200%206%203'%20height%3D'3'%20width%3D'6'%3E%3Cg%20fill%3D'%23cca700'%3E%3Cpolygon%20points%3D'5.5%2C0%202.5%2C3%201.1%2C3%204.1%2C0'%2F%3E%3Cpolygon%20points%3D'4%2C0%206%2C2%206%2C0.6%205.4%2C0'%2F%3E%3Cpolygon%20points%3D'0%2C2%201%2C3%202.4%2C3%200%2C0.6'%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E") repeat-x bottom left; }
+:root { --monaco-editor-warning-decoration: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%206%203'%20enable-background%3D'new%200%200%206%203'%20height%3D'3'%20width%3D'6'%3E%3Cg%20fill%3D'%23cca700'%3E%3Cpolygon%20points%3D'5.5%2C0%202.5%2C3%201.1%2C3%204.1%2C0'%2F%3E%3Cpolygon%20points%3D'4%2C0%206%2C2%206%2C0.6%205.4%2C0'%2F%3E%3Cpolygon%20points%3D'0%2C2%201%2C3%202.4%2C3%200%2C0.6'%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E"); }
+.monaco-editor .squiggly-info { background: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%206%203'%20enable-background%3D'new%200%200%206%203'%20height%3D'3'%20width%3D'6'%3E%3Cg%20fill%3D'%2359a4f9'%3E%3Cpolygon%20points%3D'5.5%2C0%202.5%2C3%201.1%2C3%204.1%2C0'%2F%3E%3Cpolygon%20points%3D'4%2C0%206%2C2%206%2C0.6%205.4%2C0'%2F%3E%3Cpolygon%20points%3D'0%2C2%201%2C3%202.4%2C3%200%2C0.6'%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E") repeat-x bottom left; }
+:root { --monaco-editor-info-decoration: url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%206%203'%20enable-background%3D'new%200%200%206%203'%20height%3D'3'%20width%3D'6'%3E%3Cg%20fill%3D'%2359a4f9'%3E%3Cpolygon%20points%3D'5.5%2C0%202.5%2C3%201.1%2C3%204.1%2C0'%2F%3E%3Cpolygon%20points%3D'4%2C0%206%2C2%206%2C0.6%205.4%2C0'%2F%3E%3Cpolygon%20points%3D'0%2C2%201%2C3%202.4%2C3%200%2C0.6'%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E"); }
+.monaco-editor .squiggly-hint { background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20height%3D%223%22%20width%3D%2212%22%3E%3Cg%20fill%3D%22rgba(238%2C%20238%2C%20238%2C%200.7)%22%3E%3Ccircle%20cx%3D%221%22%20cy%3D%221%22%20r%3D%221%22%2F%3E%3Ccircle%20cx%3D%225%22%20cy%3D%221%22%20r%3D%221%22%2F%3E%3Ccircle%20cx%3D%229%22%20cy%3D%221%22%20r%3D%221%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E") no-repeat bottom left; }
+:root { --monaco-editor-hint-decoration: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20height%3D%223%22%20width%3D%2212%22%3E%3Cg%20fill%3D%22rgba(238%2C%20238%2C%20238%2C%200.7)%22%3E%3Ccircle%20cx%3D%221%22%20cy%3D%221%22%20r%3D%221%22%2F%3E%3Ccircle%20cx%3D%225%22%20cy%3D%221%22%20r%3D%221%22%2F%3E%3Ccircle%20cx%3D%229%22%20cy%3D%221%22%20r%3D%221%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E"); }
+.monaco-editor.showUnused .squiggly-inline-unnecessary { opacity: 0.667; }
+:root { --monaco-editor-unnecessary-decoration-opacity: 0.667; }
+.monaco-editor .quickfix-edit-highlight { background-color: rgba(234, 92, 0, 0.33); }
+.monaco-editor .monaco-hover .hover-row:not(:first-child):not(:empty) { border-top: 1px solid rgba(204, 204, 204, 0.1); }
+.monaco-editor .monaco-hover hr { border-top: 1px solid rgba(204, 204, 204, 0.1); }
+.monaco-editor .monaco-hover hr { border-bottom: 0px solid rgba(204, 204, 204, 0.1); }
+.monaco-editor .selectionHighlight { background-color: rgba(173, 214, 255, 0.07); }
+
+			.monaco-workbench .part.editor > .content .editor-group-container > .title > .tabs-and-actions-container.wrapping .tabs-container > .tab {
+				border-bottom: 1px solid #252526;
+			}
+		
+
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container.active > .title .tabs-container > .tab.sizing-shrink.dragged-over:not(.active):not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-shrink.dragged-over:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container.active > .title .tabs-container > .tab.sizing-fixed.dragged-over:not(.active):not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-fixed.dragged-over:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #3c3f41, transparent) !important;
+				}
+		
+
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container.active > .title .tabs-container > .tab.sizing-shrink.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container.active > .title .tabs-container > .tab.sizing-fixed.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #1e1e1e, transparent);
+				}
+
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container.active > .title .tabs-container > .tab.sizing-shrink.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container.active > .title .tabs-container > .tab.sizing-fixed.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #1e1e1e, transparent);
+				}
+		
+
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-shrink.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-fixed.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #1e1e1e, transparent);
+				}
+
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-shrink.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-fixed.active:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #1e1e1e, transparent);
+				}
+		
+
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container.active > .title .tabs-container > .tab.sizing-shrink:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container.active > .title .tabs-container > .tab.sizing-fixed:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #2d2d2d, transparent);
+				}
+
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container.active > .title .tabs-container > .tab.sizing-shrink:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container.active > .title .tabs-container > .tab.sizing-fixed:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #2d2d2d, transparent);
+				}
+		
+
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-shrink:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content:not(.dragged-over) .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-fixed:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #2d2d2d, transparent);
+				}
+
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-shrink:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after,
+				.monaco-workbench .part.editor > .content.dragged-over .editor-group-container:not(.active) > .title .tabs-container > .tab.sizing-fixed:not(.dragged):not(.sticky-compact) > .tab-label > .monaco-icon-label-container::after {
+					background: linear-gradient(to left, #2d2d2d, transparent);
+				}
+		
+
+			.monaco-workbench .activitybar > .content :not(.monaco-menu) > .monaco-action-bar .action-item.checked .active-item-indicator:before {
+				border-left-color: #ffffff;
+			}
+		
+
+				.monaco-workbench .activitybar > .content :not(.monaco-menu) > .monaco-action-bar .action-item:focus .active-item-indicator::before {
+						border-left-color: #007fd4;
+					}
+				
+.monaco-hover.workbench-hover .hover-row:not(:first-child):not(:empty) { border-top: 1px solid rgba(204, 204, 204, 0.1); }
+.monaco-hover.workbench-hover hr { border-top: 1px solid rgba(204, 204, 204, 0.1); }
+.suggest-input-container .monaco-editor .focused .selected-text { background-color: #264f78; }
+.keybindings-editor > .keybindings-body > .keybindings-table-container .monaco-table .monaco-table-tr .monaco-table-td .code { color: #aaaaaa; }
+.keybindings-editor > .keybindings-body > .keybindings-table-container .monaco-table.focused .monaco-list-row.selected .monaco-table-tr .monaco-table-td .code { color: #ccd7de; }
+.extension-editor .header .actions-status-container > .status .codicon.codicon-extensions-error-message { color: #f14c4c; }
+.extension-editor .body .subcontent .runtime-status .codicon.codicon-extensions-error-message { color: #f14c4c; }
+.monaco-hover.extension-hover .markdown-hover .hover-contents .codicon.codicon-extensions-error-message { color: #f14c4c; }
+.extension-editor .header .actions-status-container > .status .codicon.codicon-extensions-warning-message { color: #cca700; }
+.extension-editor .body .subcontent .runtime-status .codicon.codicon-extensions-warning-message { color: #cca700; }
+.monaco-hover.extension-hover .markdown-hover .hover-contents .codicon.codicon-extensions-warning-message { color: #cca700; }
+.extension-editor .header .actions-status-container > .status .codicon.codicon-extensions-info-message { color: #59a4f9; }
+.extension-editor .body .subcontent .runtime-status .codicon.codicon-extensions-info-message { color: #59a4f9; }
+.monaco-hover.extension-hover .markdown-hover .hover-contents .codicon.codicon-extensions-info-message { color: #59a4f9; }
+
+	.notebook-text-diff-editor .diagonal-fill {
+		background-image: linear-gradient(
+			-45deg,
+			rgba(204, 204, 204, 0.2) 12.5%,
+			#0000 12.5%, #0000 50%,
+			rgba(204, 204, 204, 0.2) 50%, rgba(204, 204, 204, 0.2) 62.5%,
+			#0000 62.5%, #0000 100%
+		);
+		background-size: 8px 8px;
+	}
+	
+.notebook-text-diff-editor .cell-body { margin: 16px; }
+.notebook-text-diff-editor .cell-placeholder-body { margin: 16px 0; }
+.interactive-input-editor .monaco-editor .focused .selected-text { background-color: #264f78; }
+.extension-ratings .codicon-extensions-star-full, .extension-ratings .codicon-extensions-star-half { color: #ff8e00; }
+.monaco-hover.extension-hover .markdown-hover .hover-contents .codicon.codicon-extensions-star-full { color: #ff8e00; }
+.codicon.codicon-extensions-verified-publisher { color: #3794ff; }
+.monaco-hover.extension-hover .markdown-hover .hover-contents .codicon.codicon-extensions-sponsor { color: var(--vscode-extensionIcon-sponsorForeground); }
+.extension-editor > .header > .details > .subtitle .sponsor .codicon.codicon-extensions-sponsor { color: var(--vscode-extensionIcon-sponsorForeground); }
+.extension-private-badge { color: rgba(255, 255, 255, 0.38); }
+.extensions-list .monaco-list .monaco-list-row.disabled:not(.selected) .author .verified-publisher .codicon.codicon-extensions-verified-publisher { color: #2e5c92; }
+.extensions-grid-view .extension-container:not(.disabled) .author { color: #bababa; }
+.extensions-grid-view .extension-container.disabled { color: #757575; }
+.monaco-workbench .simple-find-part .monaco-sash { background-color: #454545; border-color: #454545 }
+.monaco-workbench .sidebar, .monaco-workbench .auxiliarybar { --vscode-debug-ansi-terminal-ansiBlack:#878787;--vscode-debug-ansi-terminal-ansiRed:#db6a6a;--vscode-debug-ansi-terminal-ansiGreen:#0dbc79;--vscode-debug-ansi-terminal-ansiYellow:#e5e510;--vscode-debug-ansi-terminal-ansiBlue:#4e8ed3;--vscode-debug-ansi-terminal-ansiMagenta:#c965c9;--vscode-debug-ansi-terminal-ansiCyan:#11a8cd;--vscode-debug-ansi-terminal-ansiWhite:#e5e5e5;--vscode-debug-ansi-terminal-ansiBrightBlack:#848484;--vscode-debug-ansi-terminal-ansiBrightRed:#f14c4c;--vscode-debug-ansi-terminal-ansiBrightGreen:#23d18b;--vscode-debug-ansi-terminal-ansiBrightYellow:#f5f543;--vscode-debug-ansi-terminal-ansiBrightBlue:#3b8eea;--vscode-debug-ansi-terminal-ansiBrightMagenta:#d670d6;--vscode-debug-ansi-terminal-ansiBrightCyan:#29b8db;--vscode-debug-ansi-terminal-ansiBrightWhite:#e5e5e5 }
+.monaco-workbench .panel { --vscode-debug-ansi-terminal-ansiBlack:#878787;--vscode-debug-ansi-terminal-ansiRed:#d75959;--vscode-debug-ansi-terminal-ansiGreen:#0dbc79;--vscode-debug-ansi-terminal-ansiYellow:#e5e510;--vscode-debug-ansi-terminal-ansiBlue:#3a81ce;--vscode-debug-ansi-terminal-ansiMagenta:#c353c3;--vscode-debug-ansi-terminal-ansiCyan:#11a8cd;--vscode-debug-ansi-terminal-ansiWhite:#e5e5e5;--vscode-debug-ansi-terminal-ansiBrightBlack:#848484;--vscode-debug-ansi-terminal-ansiBrightRed:#f14c4c;--vscode-debug-ansi-terminal-ansiBrightGreen:#23d18b;--vscode-debug-ansi-terminal-ansiBrightYellow:#f5f543;--vscode-debug-ansi-terminal-ansiBrightBlue:#3b8eea;--vscode-debug-ansi-terminal-ansiBrightMagenta:#d670d6;--vscode-debug-ansi-terminal-ansiBrightCyan:#29b8db;--vscode-debug-ansi-terminal-ansiBrightWhite:#e5e5e5 }
+.monaco-workbench .monaco-list-row.selected { --vscode-debug-ansi-terminal-ansiBlack:#9e9e9e;--vscode-debug-ansi-terminal-ansiRed:#df7979;--vscode-debug-ansi-terminal-ansiGreen:#0dbc79;--vscode-debug-ansi-terminal-ansiYellow:#e5e510;--vscode-debug-ansi-terminal-ansiBlue:#609ad8;--vscode-debug-ansi-terminal-ansiMagenta:#d483d4;--vscode-debug-ansi-terminal-ansiCyan:#11a8cd;--vscode-debug-ansi-terminal-ansiWhite:#e5e5e5;--vscode-debug-ansi-terminal-ansiBrightBlack:#9c9c9c;--vscode-debug-ansi-terminal-ansiBrightRed:#f56f6f;--vscode-debug-ansi-terminal-ansiBrightGreen:#23d18b;--vscode-debug-ansi-terminal-ansiBrightYellow:#f5f543;--vscode-debug-ansi-terminal-ansiBrightBlue:#4f9aed;--vscode-debug-ansi-terminal-ansiBrightMagenta:#d670d6;--vscode-debug-ansi-terminal-ansiBrightCyan:#29b8db;--vscode-debug-ansi-terminal-ansiBrightWhite:#e5e5e5 }
+.monaco-workbench .monaco-list-row.focused { --vscode-debug-ansi-terminal-ansiBlack:#000000;--vscode-debug-ansi-terminal-ansiRed:#cd3131;--vscode-debug-ansi-terminal-ansiGreen:#0dbc79;--vscode-debug-ansi-terminal-ansiYellow:#e5e510;--vscode-debug-ansi-terminal-ansiBlue:#2472c8;--vscode-debug-ansi-terminal-ansiMagenta:#bc3fbc;--vscode-debug-ansi-terminal-ansiCyan:#11a8cd;--vscode-debug-ansi-terminal-ansiWhite:#e5e5e5;--vscode-debug-ansi-terminal-ansiBrightBlack:#666666;--vscode-debug-ansi-terminal-ansiBrightRed:#f14c4c;--vscode-debug-ansi-terminal-ansiBrightGreen:#23d18b;--vscode-debug-ansi-terminal-ansiBrightYellow:#f5f543;--vscode-debug-ansi-terminal-ansiBrightBlue:#3b8eea;--vscode-debug-ansi-terminal-ansiBrightMagenta:#d670d6;--vscode-debug-ansi-terminal-ansiBrightCyan:#29b8db;--vscode-debug-ansi-terminal-ansiBrightWhite:#e5e5e5 }
+.monaco-workbench .monaco-list:focus .monaco-list-row.focused { --vscode-debug-ansi-terminal-ansiBlack:#000000;--vscode-debug-ansi-terminal-ansiRed:#cd3131;--vscode-debug-ansi-terminal-ansiGreen:#0dbc79;--vscode-debug-ansi-terminal-ansiYellow:#e5e510;--vscode-debug-ansi-terminal-ansiBlue:#2472c8;--vscode-debug-ansi-terminal-ansiMagenta:#bc3fbc;--vscode-debug-ansi-terminal-ansiCyan:#11a8cd;--vscode-debug-ansi-terminal-ansiWhite:#e5e5e5;--vscode-debug-ansi-terminal-ansiBrightBlack:#666666;--vscode-debug-ansi-terminal-ansiBrightRed:#f14c4c;--vscode-debug-ansi-terminal-ansiBrightGreen:#23d18b;--vscode-debug-ansi-terminal-ansiBrightYellow:#f5f543;--vscode-debug-ansi-terminal-ansiBrightBlue:#3b8eea;--vscode-debug-ansi-terminal-ansiBrightMagenta:#d670d6;--vscode-debug-ansi-terminal-ansiBrightCyan:#29b8db;--vscode-debug-ansi-terminal-ansiBrightWhite:#e5e5e5 }
+.monaco-workbench .monaco-list:focus .monaco-list-row.selected { --vscode-debug-ansi-terminal-ansiBlack:#9e9e9e;--vscode-debug-ansi-terminal-ansiRed:#df7979;--vscode-debug-ansi-terminal-ansiGreen:#0dbc79;--vscode-debug-ansi-terminal-ansiYellow:#e5e510;--vscode-debug-ansi-terminal-ansiBlue:#609ad8;--vscode-debug-ansi-terminal-ansiMagenta:#cf75cf;--vscode-debug-ansi-terminal-ansiCyan:#11a8cd;--vscode-debug-ansi-terminal-ansiWhite:#e5e5e5;--vscode-debug-ansi-terminal-ansiBrightBlack:#9c9c9c;--vscode-debug-ansi-terminal-ansiBrightRed:#f56f6f;--vscode-debug-ansi-terminal-ansiBrightGreen:#23d18b;--vscode-debug-ansi-terminal-ansiBrightYellow:#f5f543;--vscode-debug-ansi-terminal-ansiBrightBlue:#4f9aed;--vscode-debug-ansi-terminal-ansiBrightMagenta:#d670d6;--vscode-debug-ansi-terminal-ansiBrightCyan:#29b8db;--vscode-debug-ansi-terminal-ansiBrightWhite:#e5e5e5 }
+.debug-hover-widget { --vscode-debug-ansi-terminal-ansiBlack:#878787;--vscode-debug-ansi-terminal-ansiRed:#db6a6a;--vscode-debug-ansi-terminal-ansiGreen:#0dbc79;--vscode-debug-ansi-terminal-ansiYellow:#e5e510;--vscode-debug-ansi-terminal-ansiBlue:#4e8ed3;--vscode-debug-ansi-terminal-ansiMagenta:#c965c9;--vscode-debug-ansi-terminal-ansiCyan:#11a8cd;--vscode-debug-ansi-terminal-ansiWhite:#e5e5e5;--vscode-debug-ansi-terminal-ansiBrightBlack:#848484;--vscode-debug-ansi-terminal-ansiBrightRed:#f14c4c;--vscode-debug-ansi-terminal-ansiBrightGreen:#23d18b;--vscode-debug-ansi-terminal-ansiBrightYellow:#f5f543;--vscode-debug-ansi-terminal-ansiBrightBlue:#3b8eea;--vscode-debug-ansi-terminal-ansiBrightMagenta:#d670d6;--vscode-debug-ansi-terminal-ansiBrightCyan:#29b8db;--vscode-debug-ansi-terminal-ansiBrightWhite:#e5e5e5 }
+
+	.notebook-editor {
+		--notebook-find-width: 419px;
+		--notebook-find-horizontal-padding: 4px;
+	}
+	
+.monaco-editor .glyph-margin-widgets, .monaco-workbench .debug-breakpoints, .monaco-workbench .disassembly-view, .monaco-editor .contentWidgets {
+			.codicon.codicon-debug-breakpoint,
+		.codicon.codicon-debug-breakpoint-function,
+		.codicon.codicon-debug-breakpoint-conditional,
+		.codicon.codicon-debug-breakpoint-data,
+		.codicon.codicon-debug-breakpoint-log,
+			.codicon.codicon-debug-breakpoint-unsupported,
+			.codicon.codicon-debug-hint:not([class*='codicon-debug-breakpoint']):not([class*='codicon-debug-stackframe']),
+			.codicon.codicon-debug-breakpoint.codicon.codicon-debug-stackframe-focused::after,
+			.codicon.codicon-debug-breakpoint.codicon.codicon-debug-stackframe::after {
+				color: #e51400 !important;
+			}
+		}
+.monaco-editor .glyph-margin-widgets, .monaco-workbench .debug-breakpoints, .monaco-workbench .disassembly-view, .monaco-editor .contentWidgets {
+			.codicon.codicon-debug-breakpoint-pending {
+				color: #e51400 !important;
+				font-size: 12px !important;
+			}
+		}
+.monaco-editor .glyph-margin-widgets, .monaco-workbench .debug-breakpoints, .monaco-workbench .disassembly-view, .monaco-editor .contentWidgets {
+			.codicon.codicon-debug-breakpoint-disabled,
+		.codicon.codicon-debug-breakpoint-function-disabled,
+		.codicon.codicon-debug-breakpoint-conditional-disabled,
+		.codicon.codicon-debug-breakpoint-data-disabled,
+		.codicon.codicon-debug-breakpoint-log-disabled {
+				color: #848484;
+			}
+		}
+.monaco-editor .glyph-margin-widgets, .monaco-workbench .debug-breakpoints, .monaco-workbench .disassembly-view, .monaco-editor .contentWidgets {
+			.codicon.codicon-debug-breakpoint-unverified,
+		.codicon.codicon-debug-breakpoint-function-unverified,
+		.codicon.codicon-debug-breakpoint-conditional-unverified,
+		.codicon.codicon-debug-breakpoint-data-unverified,
+		.codicon.codicon-debug-breakpoint-log-unverified {
+				color: #848484;
+			}
+		}
+
+		.monaco-editor .debug-top-stack-frame-column {
+			color: #ffcc00 !important;
+		}
+		.monaco-editor .glyph-margin-widgets, .monaco-workbench .debug-breakpoints, .monaco-workbench .disassembly-view, .monaco-editor .contentWidgets {
+			.codicon.codicon-debug-stackframe {
+				color: #ffcc00 !important;
+			}
+		}
+		
+.monaco-editor .glyph-margin-widgets, .monaco-workbench .debug-breakpoints, .monaco-workbench .disassembly-view, .monaco-editor .contentWidgets {
+			.codicon.codicon-debug-stackframe-focused {
+				color: #89d185 !important;
+			}
+		}
+.monaco-workbench .extension-editor .content .details .additional-details-container .resources-container a.resource { color: #3794ff; }
+.monaco-workbench .extension-editor .content .feature-contributions a { color: #3794ff; }
+.monaco-workbench .extension-editor .content .details .additional-details-container .resources-container a.resource:hover,
+			.monaco-workbench .extension-editor .content .details .additional-details-container .resources-container a.resource:active { color: #3794ff; }
+.monaco-workbench .extension-editor .content .feature-contributions a:hover,
+			.monaco-workbench .extension-editor .content .feature-contributions a:active { color: #3794ff; }
+.monaco-workbench .extension-editor .content > .details > .additional-details-container .categories-container > .categories > .category.clickable:hover { background-color: #1177bb; border-color: #1177bb; }
+.monaco-workbench .extension-editor .content > .details > .additional-details-container .categories-container > .categories > .category.clickable:hover { color: #ffffff; }
+.extension-ratings .codicon-mcp-server-starred { color: #ff8e00; }
+.monaco-hover.extension-hover .markdown-hover .hover-contents .codicon.codicon-mcp-server-starred { color: #ff8e00; }
+
+	.coverage-deco-inline.coverage-deco-hit.coverage-deco-hovered {
+		background: rgba(156, 204, 44, 0.26);
+		outline-color: rgba(156, 204, 44, 0.3);
+	}
+	.coverage-deco-inline.coverage-deco-miss.coverage-deco-hovered {
+		background: rgba(255, 0, 0, 0.26);
+		outline-color: rgba(255, 0, 0, 0.3);
+	}
+		
+
+			.coverage-deco-branch-miss-indicator::before {
+				border-color: #781212;
+				background-color: #781212;
+			}
+			.monaco-workbench .test-error-content-widget .inner{
+				background: #f14c4c;
+			}
+			.monaco-workbench .test-error-content-widget .inner .arrow svg {
+				fill: #f14c4c;
+			}
+		
+.monaco-workbench .codicon.codicon-testing-error-icon {
+			color: #f88070 !important;
+		}
+
+			.test-explorer .computed-state.retired.codicon.codicon-testing-error-icon,
+			.testing-run-glyph.retired.codicon.codicon-testing-error-icon{
+				color: rgba(248, 128, 112, 0.7) !important;
+			}
+		
+.monaco-workbench .codicon.codicon-testing-failed-icon {
+			color: #f88070 !important;
+		}
+
+			.test-explorer .computed-state.retired.codicon.codicon-testing-failed-icon,
+			.testing-run-glyph.retired.codicon.codicon-testing-failed-icon{
+				color: rgba(248, 128, 112, 0.7) !important;
+			}
+		
+.monaco-workbench .codicon.codicon-testing-passed-icon {
+			color: #73c991 !important;
+		}
+
+			.test-explorer .computed-state.retired.codicon.codicon-testing-passed-icon,
+			.testing-run-glyph.retired.codicon.codicon-testing-passed-icon{
+				color: rgba(115, 201, 145, 0.7) !important;
+			}
+		
+.monaco-workbench .codicon.codicon-testing-queued-icon {
+			color: #cca700 !important;
+		}
+
+			.test-explorer .computed-state.retired.codicon.codicon-testing-queued-icon,
+			.testing-run-glyph.retired.codicon.codicon-testing-queued-icon{
+				color: rgba(204, 167, 0, 0.7) !important;
+			}
+		
+.monaco-workbench .codicon.codicon-testing-skipped-icon {
+			color: #848484 !important;
+		}
+
+			.test-explorer .computed-state.retired.codicon.codicon-testing-skipped-icon,
+			.testing-run-glyph.retired.codicon.codicon-testing-skipped-icon{
+				color: rgba(132, 132, 132, 0.7) !important;
+			}
+		
+.monaco-workbench .codicon.codicon-testing-unset-icon {
+			color: #848484 !important;
+		}
+
+			.test-explorer .computed-state.retired.codicon.codicon-testing-unset-icon,
+			.testing-run-glyph.retired.codicon.codicon-testing-unset-icon{
+				color: rgba(132, 132, 132, 0.7) !important;
+			}
+		
+
+		.monaco-editor .glyph-margin-widgets .codicon.codicon-testing-run-icon,
+		.monaco-editor .glyph-margin-widgets .codicon.codicon-testing-run-all-icon,
+		.monaco-editor .glyph-margin-widgets .codicon.codicon-testing-debug-icon,
+		.monaco-editor .glyph-margin-widgets .codicon.codicon-testing-debug-all-icon {
+			color: #73c991;
+		}
+	
+.test-explorer .test-explorer-messages { color: rgba(204, 204, 204, 0.65); }
+.scm-view .scm-editor-container .monaco-editor .focused .selected-text { background-color: #264f78; }
+
+			/* Text colour of the call stack row's filename */
+			.debug-pane .debug-call-stack .monaco-list-row:not(.selected) .stack-frame > .file .file-name {
+				color: #8c8c8c
+			}
+
+			/* Line & column number "badge" for selected call stack row */
+			.debug-pane .monaco-list-row.selected .line-number {
+				background-color: #4d4d4d;
+				color: #ffffff;
+			}
+
+			/* Line & column number "badge" for unselected call stack row (basically all other rows) */
+			.debug-pane .line-number {
+				background-color: rgba(77, 77, 77, 0.6);
+				color: rgba(255, 255, 255, 0.6);
+			}
+
+			/* State "badge" displaying the active session's current state.
+			* Only visible when there are more active debug sessions/threads running.
+			*/
+			.debug-pane .debug-call-stack .thread > .state.label,
+			.debug-pane .debug-call-stack .session > .state.label {
+				background-color: rgba(136, 136, 136, 0.27);
+				color: #cccccc;
+			}
+
+			/* State "badge" displaying the active session's current state.
+			* Only visible when there are more active debug sessions/threads running
+			* and thread paused due to a thrown exception.
+			*/
+			.debug-pane .debug-call-stack .thread > .state.label.exception,
+			.debug-pane .debug-call-stack .session > .state.label.exception {
+				background-color: #6c2022;
+				color: #cccccc;
+			}
+
+			/* Info "badge" shown when the debugger pauses due to a thrown exception. */
+			.debug-pane .call-stack-state-message > .label.exception {
+				background-color: #6c2022;
+				color: #cccccc;
+			}
+
+			/* Animation of changed values in Debug viewlet */
+			@keyframes debugViewletValueChanged {
+				0%   { background-color: rgba(86, 156, 214, 0) }
+				5%   { background-color: rgba(86, 156, 214, 0.9) }
+				100% { background-color: rgba(86, 156, 214, 0.3) }
+			}
+
+			.debug-pane .monaco-list-row .expression .value.changed {
+				background-color: rgba(86, 156, 214, 0.3);
+				animation-name: debugViewletValueChanged;
+				animation-duration: 1s;
+				animation-fill-mode: forwards;
+			}
+
+			.monaco-list-row .expression .lazy-button:hover {
+				background-color: rgba(90, 93, 94, 0.31)
+			}
+		
+
+			.monaco-workbench .monaco-list-row .expression .name {
+				color: #c586c0;
+			}
+
+			.monaco-workbench .monaco-list-row .expression .type {
+				color: #4a90e2;
+			}
+
+			.monaco-workbench .monaco-list-row .expression .value,
+			.monaco-workbench .debug-hover-widget .value {
+				color: rgba(204, 204, 204, 0.6);
+			}
+
+			.monaco-workbench .monaco-list-row .expression .value.string,
+			.monaco-workbench .debug-hover-widget .value.string {
+				color: #ce9178;
+			}
+
+			.monaco-workbench .monaco-list-row .expression .value.boolean,
+			.monaco-workbench .debug-hover-widget .value.boolean {
+				color: #4e94ce;
+			}
+
+			.monaco-workbench .monaco-list-row .expression .error,
+			.monaco-workbench .debug-hover-widget .error,
+			.monaco-workbench .debug-pane .debug-variables .scope .error {
+				color: #f48771;
+			}
+
+			.monaco-workbench .monaco-list-row .expression .value.number,
+			.monaco-workbench .debug-hover-widget .value.number {
+				color: #b5cea8;
+			}
+		
+
+			.repl .repl-input-wrapper {
+				border-top: 1px solid rgba(128, 128, 128, 0.38);
+			}
+
+			.monaco-workbench .repl .repl-tree .output .expression .value.info {
+				color: #59a4f9;
+			}
+
+			.monaco-workbench .repl .repl-tree .output .expression .value.warn {
+				color: #cca700;
+			}
+
+			.monaco-workbench .repl .repl-tree .output .expression .value.error {
+				color: #f48771;
+			}
+
+			.monaco-workbench .repl .repl-tree .output .expression .source {
+				color: #cccccc;
+			}
+
+			.monaco-workbench .repl .repl-tree .monaco-tl-contents .arrow {
+				color: #cccccc;
+			}
+		
+
+				.monaco-workbench.vs .repl .repl-tree .monaco-tl-contents .arrow {
+					opacity: 0.25;
+				}
+
+				.monaco-workbench.vs-dark .repl .repl-tree .monaco-tl-contents .arrow {
+					opacity: 0.4;
+				}
+
+				.monaco-workbench.hc-black .repl .repl-tree .monaco-tl-contents .arrow,
+				.monaco-workbench.hc-light .repl .repl-tree .monaco-tl-contents .arrow {
+					opacity: 1;
+				}
+			
+.monaco-workbench .codicon.codicon-debug-start { color: #89d185; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-pause, .monaco-workbench .codicon.codicon-debug-pause { color: #75beff; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-stop,.monaco-workbench .codicon.codicon-debug-stop { color: #f48771; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-disconnect,.monaco-workbench .debug-view-content .codicon.codicon-debug-disconnect, .monaco-workbench .debug-toolbar .codicon.codicon-debug-disconnect, .monaco-workbench .command-center-center .codicon.codicon-debug-disconnect { color: #f48771; }
+.monaco-workbench .codicon.codicon-debug-restart, .monaco-workbench .codicon.codicon-debug-restart-frame, .monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-restart, .monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-restart-frame { color: #89d185; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-step-over, .monaco-workbench .codicon.codicon-debug-step-over { color: #75beff; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-step-into, .monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-step-into, .monaco-workbench .codicon.codicon-debug-step-into { color: #75beff; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-step-out, .monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-step-out, .monaco-workbench .codicon.codicon-debug-step-out { color: #75beff; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-continue, .monaco-workbench .codicon.codicon-debug-continue, .monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-reverse-continue, .monaco-workbench .codicon.codicon-debug-reverse-continue { color: #75beff; }
+.monaco-workbench .part > .title > .title-actions .action-label.codicon.codicon-debug-step-back, .monaco-workbench .codicon.codicon-debug-step-back { color: #75beff; }
+.monaco-workbench.modern-ui-tabs.modern-ui-connected-editor-tabs { --modern-ui-connected-tab-surface: #1e1e1e; }
+.monaco-workbench.modern-ui-tabs.modern-ui-connected-editor-tabs { --modern-ui-connected-tab-strip-background: #252526; }
+.monaco-workbench.modern-ui-tabs.modern-ui-connected-editor-tabs { --modern-ui-connected-tab-upper-hover-background: #2a2d2e; }
+.monaco-workbench.modern-ui-tabs.modern-ui-connected-editor-tabs.modern-ui { --modern-ui-connected-tab-strip-background: #303031; }
+.monaco-workbench.modern-ui-tabs.modern-ui-connected-editor-tabs.modern-ui { --modern-ui-connected-tab-upper-hover-background: #2a2d2e; }
+.monaco-workbench { background-color: #252526; }
+
+		.monaco-workbench.monaco-enable-motion .interactive-input-part .monaco-action-bar .action-label.codicon-sync.codicon-modifier-spin:not(.disabled),
+		.monaco-workbench.monaco-enable-motion .interactive-input-part .monaco-action-bar .action-label.codicon-loading.codicon-modifier-spin:not(.disabled) {
+			color: #59a4f9;
+			outline: 1px solid #59a4f9;
+			outline-offset: -1px;
+			animation: pulseAnimation 1s infinite;
+			border-radius: 50%;
+		}
+
+		.monaco-workbench.monaco-enable-motion .interactive-input-part .monaco-action-bar .action-label.codicon-sync.codicon-modifier-spin:not(.disabled)::before,
+		.monaco-workbench.monaco-enable-motion .interactive-input-part .monaco-action-bar .action-label.codicon-loading.codicon-modifier-spin:not(.disabled)::before {
+			position: absolute;
+			outline: 1px solid #59a4f9;
+			outline-offset: 2px;
+			border-radius: 50%;
+			width: 16px;
+			height: 16px;
+		}
+
+		.monaco-workbench.monaco-enable-motion .interactive-input-part .monaco-action-bar .action-label.codicon-sync.codicon-modifier-spin:not(.disabled)::after,
+		.monaco-workbench.monaco-enable-motion .interactive-input-part .monaco-action-bar .action-label.codicon-loading.codicon-modifier-spin:not(.disabled)::after {
+			outline: 2px solid #59a4f9;
+			outline-offset: -1px;
+			animation: pulseAnimation 1500ms cubic-bezier(0.75, 0, 0.25, 1) infinite;
+		}
+
+		@keyframes pulseAnimation {
+			0% {
+				outline-width: 2px;
+			}
+			62% {
+				outline-width: 5px;
+				outline-color: rgba(89, 164, 249, 0.38);
+			}
+			100% {
+				outline-width: 2px;
+			}
+		}
+	
+.monaco-workbench { --vscode-foreground: #cccccc;
+--vscode-strongForeground: #ffffff;
+--vscode-disabledForeground: rgba(204, 204, 204, 0.5);
+--vscode-errorForeground: #f48771;
+--vscode-descriptionForeground: rgba(204, 204, 204, 0.7);
+--vscode-icon-foreground: #c5c5c5;
+--vscode-focusBorder: #007fd4;
+--vscode-textLink-foreground: #3794ff;
+--vscode-textLink-activeForeground: #3794ff;
+--vscode-textSeparator-foreground: rgba(255, 255, 255, 0.18);
+--vscode-textPreformat-foreground: #d7ba7d;
+--vscode-textPreformat-background: rgba(255, 255, 255, 0.1);
+--vscode-textBlockQuote-background: #222222;
+--vscode-textBlockQuote-border: rgba(0, 122, 204, 0.5);
+--vscode-textCodeBlock-background: rgba(10, 10, 10, 0.4);
+--vscode-sash-hoverBorder: #007fd4;
+--vscode-badge-background: #4d4d4d;
+--vscode-badge-foreground: #ffffff;
+--vscode-activityWarningBadge-foreground: #ffffff;
+--vscode-activityWarningBadge-background: #b27c00;
+--vscode-activityErrorBadge-foreground: #000000;
+--vscode-activityErrorBadge-background: #f14c4c;
+--vscode-scrollbar-shadow: #000000;
+--vscode-scrollbarSlider-background: rgba(121, 121, 121, 0.4);
+--vscode-scrollbarSlider-hoverBackground: rgba(100, 100, 100, 0.7);
+--vscode-scrollbarSlider-activeBackground: rgba(191, 191, 191, 0.4);
+--vscode-progressBar-background: #0e70c0;
+--vscode-chart-line: #236b8e;
+--vscode-chart-axis: rgba(191, 191, 191, 0.4);
+--vscode-chart-guide: rgba(191, 191, 191, 0.2);
+--vscode-editor-background: #1e1e1e;
+--vscode-editor-foreground: #d4d4d4;
+--vscode-editorStickyScroll-background: #1e1e1e;
+--vscode-editorStickyScrollGutter-background: #1e1e1e;
+--vscode-editorStickyScrollHover-background: #2a2d2e;
+--vscode-editorStickyScroll-shadow: #000000;
+--vscode-editorWidget-background: #252526;
+--vscode-editorWidget-foreground: #cccccc;
+--vscode-editorWidget-border: rgba(204, 204, 204, 0.2);
+--vscode-editorError-foreground: #f14c4c;
+--vscode-editorWarning-foreground: #cca700;
+--vscode-editorInfo-foreground: #59a4f9;
+--vscode-editorHint-foreground: rgba(238, 238, 238, 0.7);
+--vscode-editorLink-activeForeground: #4e94ce;
+--vscode-editor-selectionBackground: #264f78;
+--vscode-editor-inactiveSelectionBackground: #3a3d41;
+--vscode-editor-selectionHighlightBackground: rgba(173, 214, 255, 0.15);
+--vscode-editor-compositionBorder: #ffffff;
+--vscode-editor-findMatchBackground: #515c6a;
+--vscode-editor-findMatchHighlightBackground: rgba(234, 92, 0, 0.33);
+--vscode-editor-findRangeHighlightBackground: rgba(58, 61, 65, 0.4);
+--vscode-editor-hoverHighlightBackground: rgba(38, 79, 120, 0.25);
+--vscode-editorHoverWidget-background: #252526;
+--vscode-editorHoverWidget-foreground: #cccccc;
+--vscode-editorHoverWidget-border: rgba(204, 204, 204, 0.2);
+--vscode-editorHoverWidget-statusBarBackground: #2c2c2d;
+--vscode-editorInlayHint-foreground: #969696;
+--vscode-editorInlayHint-background: rgba(77, 77, 77, 0.1);
+--vscode-editorInlayHint-typeForeground: #969696;
+--vscode-editorInlayHint-typeBackground: rgba(77, 77, 77, 0.1);
+--vscode-editorInlayHint-parameterForeground: #969696;
+--vscode-editorInlayHint-parameterBackground: rgba(77, 77, 77, 0.1);
+--vscode-editorLightBulb-foreground: #ffcc00;
+--vscode-editorLightBulbAutoFix-foreground: #75beff;
+--vscode-editorLightBulbAi-foreground: #ffcc00;
+--vscode-editor-snippetTabstopHighlightBackground: rgba(124, 124, 124, 0.3);
+--vscode-editor-snippetFinalTabstopHighlightBorder: #525252;
+--vscode-diffEditor-insertedTextBackground: rgba(156, 204, 44, 0.2);
+--vscode-diffEditor-removedTextBackground: rgba(255, 0, 0, 0.2);
+--vscode-diffEditor-insertedLineBackground: rgba(155, 185, 85, 0.2);
+--vscode-diffEditor-removedLineBackground: rgba(255, 0, 0, 0.2);
+--vscode-diffEditor-diagonalFill: rgba(204, 204, 204, 0.2);
+--vscode-diffEditor-unchangedRegionBackground: #252526;
+--vscode-diffEditor-unchangedRegionForeground: #cccccc;
+--vscode-diffEditor-unchangedCodeBackground: rgba(116, 116, 116, 0.16);
+--vscode-widget-shadow: rgba(0, 0, 0, 0.36);
+--vscode-widget-border: #303031;
+--vscode-toolbar-hoverBackground: rgba(90, 93, 94, 0.31);
+--vscode-toolbar-activeBackground: rgba(99, 102, 103, 0.31);
+--vscode-breadcrumb-foreground: rgba(204, 204, 204, 0.8);
+--vscode-breadcrumb-background: #1e1e1e;
+--vscode-breadcrumb-focusForeground: #e0e0e0;
+--vscode-breadcrumb-activeSelectionForeground: #e0e0e0;
+--vscode-breadcrumbPicker-background: #252526;
+--vscode-merge-currentHeaderBackground: rgba(64, 200, 174, 0.5);
+--vscode-merge-currentContentBackground: rgba(64, 200, 174, 0.2);
+--vscode-merge-incomingHeaderBackground: rgba(64, 166, 255, 0.5);
+--vscode-merge-incomingContentBackground: rgba(64, 166, 255, 0.2);
+--vscode-merge-commonHeaderBackground: rgba(96, 96, 96, 0.4);
+--vscode-merge-commonContentBackground: rgba(96, 96, 96, 0.16);
+--vscode-editorOverviewRuler-currentContentForeground: rgba(64, 200, 174, 0.5);
+--vscode-editorOverviewRuler-incomingContentForeground: rgba(64, 166, 255, 0.5);
+--vscode-editorOverviewRuler-commonContentForeground: rgba(96, 96, 96, 0.4);
+--vscode-editorOverviewRuler-findMatchForeground: rgba(209, 134, 22, 0.49);
+--vscode-editorOverviewRuler-selectionHighlightForeground: rgba(160, 160, 160, 0.8);
+--vscode-problemsErrorIcon-foreground: #f14c4c;
+--vscode-problemsWarningIcon-foreground: #cca700;
+--vscode-problemsInfoIcon-foreground: #59a4f9;
+--vscode-minimap-findMatchHighlight: rgba(234, 92, 0, 0.33);
+--vscode-minimap-selectionOccurrenceHighlight: rgba(173, 214, 255, 0.15);
+--vscode-minimap-selectionHighlight: #264f78;
+--vscode-minimap-infoHighlight: #59a4f9;
+--vscode-minimap-warningHighlight: #cca700;
+--vscode-minimap-errorHighlight: rgba(255, 18, 18, 0.7);
+--vscode-minimap-foregroundOpacity: #000000;
+--vscode-minimapSlider-background: rgba(121, 121, 121, 0.2);
+--vscode-minimapSlider-hoverBackground: rgba(100, 100, 100, 0.35);
+--vscode-minimapSlider-activeBackground: rgba(191, 191, 191, 0.2);
+--vscode-charts-foreground: #cccccc;
+--vscode-charts-lines: rgba(204, 204, 204, 0.5);
+--vscode-charts-red: #f14c4c;
+--vscode-charts-blue: #59a4f9;
+--vscode-charts-yellow: #cca700;
+--vscode-charts-orange: rgba(234, 92, 0, 0.33);
+--vscode-charts-green: #89d185;
+--vscode-charts-purple: #b180d7;
+--vscode-list-focusOutline: #007fd4;
+--vscode-list-activeSelectionBackground: #04395e;
+--vscode-list-activeSelectionForeground: #ffffff;
+--vscode-list-activeSelectionIconForeground: #ffffff;
+--vscode-list-inactiveSelectionBackground: #37373d;
+--vscode-list-hoverBackground: #2a2d2e;
+--vscode-list-dropBackground: #383b3d;
+--vscode-list-dropBetweenBackground: #c5c5c5;
+--vscode-list-highlightForeground: #2aaaff;
+--vscode-list-focusHighlightForeground: #2aaaff;
+--vscode-list-invalidItemForeground: #b89500;
+--vscode-list-errorForeground: #f88070;
+--vscode-list-warningForeground: #cca700;
+--vscode-listFilterWidget-background: #252526;
+--vscode-listFilterWidget-outline: rgba(0, 0, 0, 0);
+--vscode-listFilterWidget-noMatchesOutline: #be1100;
+--vscode-listFilterWidget-shadow: rgba(0, 0, 0, 0.36);
+--vscode-list-filterMatchBackground: rgba(234, 92, 0, 0.33);
+--vscode-list-deemphasizedForeground: #8c8c8c;
+--vscode-tree-indentGuidesStroke: #585858;
+--vscode-tree-inactiveIndentGuidesStroke: rgba(88, 88, 88, 0.4);
+--vscode-tree-tableColumnsBorder: rgba(204, 204, 204, 0.13);
+--vscode-tree-tableOddRowsBackground: rgba(204, 204, 204, 0.04);
+--vscode-editorActionList-background: #252526;
+--vscode-editorActionList-foreground: #cccccc;
+--vscode-editorActionList-focusForeground: #ffffff;
+--vscode-editorActionList-focusBackground: #04395e;
+--vscode-input-background: #3c3c3c;
+--vscode-input-foreground: #cccccc;
+--vscode-inputOption-activeBorder: #007acc;
+--vscode-inputOption-hoverBackground: rgba(90, 93, 94, 0.5);
+--vscode-inputOption-activeBackground: rgba(0, 127, 212, 0.4);
+--vscode-inputOption-activeForeground: #ffffff;
+--vscode-input-placeholderForeground: #a6a6a6;
+--vscode-inputValidation-infoBackground: #063b49;
+--vscode-inputValidation-infoBorder: #007acc;
+--vscode-inputValidation-warningBackground: #352a05;
+--vscode-inputValidation-warningBorder: #b89500;
+--vscode-inputValidation-errorBackground: #5a1d1d;
+--vscode-inputValidation-errorBorder: #be1100;
+--vscode-dropdown-background: #3c3c3c;
+--vscode-dropdown-foreground: #f0f0f0;
+--vscode-dropdown-border: #3c3c3c;
+--vscode-button-foreground: #ffffff;
+--vscode-button-separator: rgba(255, 255, 255, 0.4);
+--vscode-button-background: #0e639c;
+--vscode-button-hoverBackground: #1177bb;
+--vscode-button-secondaryForeground: #cccccc;
+--vscode-button-secondaryBackground: #2a2d2e;
+--vscode-button-secondaryBorder: rgba(204, 204, 204, 0.15);
+--vscode-button-secondaryHoverBackground: #333637;
+--vscode-radio-activeForeground: #ffffff;
+--vscode-radio-activeBackground: rgba(0, 127, 212, 0.4);
+--vscode-radio-activeBorder: #007acc;
+--vscode-radio-inactiveBorder: rgba(255, 255, 255, 0.2);
+--vscode-radio-inactiveHoverBackground: rgba(90, 93, 94, 0.5);
+--vscode-checkbox-background: #3c3c3c;
+--vscode-checkbox-selectBackground: #252526;
+--vscode-checkbox-foreground: #f0f0f0;
+--vscode-checkbox-border: #6b6b6b;
+--vscode-checkbox-selectBorder: #c5c5c5;
+--vscode-checkbox-disabled-background: #777777;
+--vscode-checkbox-disabled-foreground: #b4b4b4;
+--vscode-keybindingLabel-background: rgba(128, 128, 128, 0.17);
+--vscode-keybindingLabel-foreground: #cccccc;
+--vscode-keybindingLabel-border: rgba(51, 51, 51, 0.6);
+--vscode-keybindingLabel-bottomBorder: rgba(68, 68, 68, 0.6);
+--vscode-menu-border: #454545;
+--vscode-menu-foreground: #cccccc;
+--vscode-menu-background: #252526;
+--vscode-menu-selectionForeground: #ffffff;
+--vscode-menu-selectionBackground: #0078d4;
+--vscode-menu-separatorBackground: #454545;
+--vscode-quickInput-background: #252526;
+--vscode-quickInput-foreground: #cccccc;
+--vscode-quickInputTitle-background: rgba(255, 255, 255, 0.1);
+--vscode-pickerGroup-foreground: #3794ff;
+--vscode-pickerGroup-border: #3f3f46;
+--vscode-quickInputList-focusForeground: #ffffff;
+--vscode-quickInputList-focusIconForeground: #ffffff;
+--vscode-quickInputList-focusBackground: #04395e;
+--vscode-quickInputList-focusHighlightForeground: #2aaaff;
+--vscode-search-resultsInfoForeground: rgba(204, 204, 204, 0.65);
+--vscode-searchEditor-findMatchBackground: rgba(234, 92, 0, 0.22);
+--vscode-editor-lineHighlightBorder: #282828;
+--vscode-editor-rangeHighlightBackground: rgba(255, 255, 255, 0.04);
+--vscode-editor-symbolHighlightBackground: rgba(234, 92, 0, 0.33);
+--vscode-editorCursor-foreground: #aeafad;
+--vscode-editorMultiCursor-primary-foreground: #aeafad;
+--vscode-editorMultiCursor-secondary-foreground: #aeafad;
+--vscode-editorWhitespace-foreground: rgba(227, 228, 226, 0.16);
+--vscode-editorWordWrapIndicator-foreground: rgba(227, 228, 226, 0.16);
+--vscode-editorLineNumber-foreground: #858585;
+--vscode-editorIndentGuide-background: rgba(227, 228, 226, 0.16);
+--vscode-editorIndentGuide-activeBackground: rgba(227, 228, 226, 0.16);
+--vscode-editorIndentGuide-background1: #404040;
+--vscode-editorIndentGuide-background2: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-background3: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-background4: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-background5: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-background6: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-activeBackground1: #707070;
+--vscode-editorIndentGuide-activeBackground2: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-activeBackground3: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-activeBackground4: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-activeBackground5: rgba(0, 0, 0, 0);
+--vscode-editorIndentGuide-activeBackground6: rgba(0, 0, 0, 0);
+--vscode-editorActiveLineNumber-foreground: #c6c6c6;
+--vscode-editorLineNumber-activeForeground: #c6c6c6;
+--vscode-editorRuler-foreground: #5a5a5a;
+--vscode-editorCodeLens-foreground: #999999;
+--vscode-editorBracketMatch-background: rgba(0, 100, 0, 0.1);
+--vscode-editorBracketMatch-border: #888888;
+--vscode-editorOverviewRuler-border: rgba(127, 127, 127, 0.3);
+--vscode-editorGutter-background: #1e1e1e;
+--vscode-editorUnnecessaryCode-opacity: rgba(0, 0, 0, 0.67);
+--vscode-editorGhostText-foreground: rgba(255, 255, 255, 0.34);
+--vscode-editorOverviewRuler-rangeHighlightForeground: rgba(0, 122, 204, 0.6);
+--vscode-editorOverviewRuler-errorForeground: rgba(255, 18, 18, 0.7);
+--vscode-editorOverviewRuler-warningForeground: #cca700;
+--vscode-editorOverviewRuler-infoForeground: #59a4f9;
+--vscode-editorBracketHighlight-foreground1: #ffd700;
+--vscode-editorBracketHighlight-foreground2: #da70d6;
+--vscode-editorBracketHighlight-foreground3: #179fff;
+--vscode-editorBracketHighlight-foreground4: rgba(0, 0, 0, 0);
+--vscode-editorBracketHighlight-foreground5: rgba(0, 0, 0, 0);
+--vscode-editorBracketHighlight-foreground6: rgba(0, 0, 0, 0);
+--vscode-editorBracketHighlight-unexpectedBracket-foreground: rgba(255, 18, 18, 0.8);
+--vscode-editorBracketPairGuide-background1: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-background2: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-background3: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-background4: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-background5: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-background6: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-activeBackground1: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-activeBackground2: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-activeBackground3: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-activeBackground4: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-activeBackground5: rgba(0, 0, 0, 0);
+--vscode-editorBracketPairGuide-activeBackground6: rgba(0, 0, 0, 0);
+--vscode-editorUnicodeHighlight-border: #cca700;
+--vscode-diffEditor-move-border: rgba(139, 139, 139, 0.61);
+--vscode-diffEditor-moveActive-border: #ffa500;
+--vscode-diffEditor-unchangedRegionShadow: #000000;
+--vscode-editorOverviewRuler-bracketMatchForeground: #a0a0a0;
+--vscode-actionBar-toggledBackground: #383a49;
+--vscode-symbolIcon-arrayForeground: #cccccc;
+--vscode-symbolIcon-booleanForeground: #cccccc;
+--vscode-symbolIcon-classForeground: #ee9d28;
+--vscode-symbolIcon-colorForeground: #cccccc;
+--vscode-symbolIcon-constantForeground: #cccccc;
+--vscode-symbolIcon-constructorForeground: #b180d7;
+--vscode-symbolIcon-enumeratorForeground: #ee9d28;
+--vscode-symbolIcon-enumeratorMemberForeground: #75beff;
+--vscode-symbolIcon-eventForeground: #ee9d28;
+--vscode-symbolIcon-fieldForeground: #75beff;
+--vscode-symbolIcon-fileForeground: #cccccc;
+--vscode-symbolIcon-folderForeground: #cccccc;
+--vscode-symbolIcon-functionForeground: #b180d7;
+--vscode-symbolIcon-interfaceForeground: #75beff;
+--vscode-symbolIcon-keyForeground: #cccccc;
+--vscode-symbolIcon-keywordForeground: #cccccc;
+--vscode-symbolIcon-methodForeground: #b180d7;
+--vscode-symbolIcon-moduleForeground: #cccccc;
+--vscode-symbolIcon-namespaceForeground: #cccccc;
+--vscode-symbolIcon-nullForeground: #cccccc;
+--vscode-symbolIcon-numberForeground: #cccccc;
+--vscode-symbolIcon-objectForeground: #cccccc;
+--vscode-symbolIcon-operatorForeground: #cccccc;
+--vscode-symbolIcon-packageForeground: #cccccc;
+--vscode-symbolIcon-propertyForeground: #cccccc;
+--vscode-symbolIcon-referenceForeground: #cccccc;
+--vscode-symbolIcon-snippetForeground: #cccccc;
+--vscode-symbolIcon-stringForeground: #cccccc;
+--vscode-symbolIcon-structForeground: #cccccc;
+--vscode-symbolIcon-textForeground: #cccccc;
+--vscode-symbolIcon-typeParameterForeground: #cccccc;
+--vscode-symbolIcon-unitForeground: #cccccc;
+--vscode-symbolIcon-variableForeground: #75beff;
+--vscode-peekViewTitle-background: #252526;
+--vscode-peekViewTitleLabel-foreground: #ffffff;
+--vscode-peekViewTitleDescription-foreground: rgba(204, 204, 204, 0.7);
+--vscode-peekView-border: #59a4f9;
+--vscode-peekViewResult-background: #252526;
+--vscode-peekViewResult-lineForeground: #bbbbbb;
+--vscode-peekViewResult-fileForeground: #ffffff;
+--vscode-peekViewResult-selectionBackground: rgba(51, 153, 255, 0.2);
+--vscode-peekViewResult-selectionForeground: #ffffff;
+--vscode-peekViewEditor-background: #001f33;
+--vscode-peekViewEditorGutter-background: #001f33;
+--vscode-peekViewEditorStickyScroll-background: #001f33;
+--vscode-peekViewEditorStickyScrollGutter-background: #001f33;
+--vscode-peekViewResult-matchHighlightBackground: rgba(234, 92, 0, 0.3);
+--vscode-peekViewEditor-matchHighlightBackground: rgba(255, 143, 0, 0.6);
+--vscode-editor-foldBackground: rgba(38, 79, 120, 0.3);
+--vscode-editor-foldPlaceholderForeground: #808080;
+--vscode-editorGutter-foldingControlForeground: #c5c5c5;
+--vscode-editorMarkerNavigationError-background: #f14c4c;
+--vscode-editorMarkerNavigationError-headerBackground: rgba(241, 76, 76, 0.1);
+--vscode-editorMarkerNavigationWarning-background: #cca700;
+--vscode-editorMarkerNavigationWarning-headerBackground: rgba(204, 167, 0, 0.1);
+--vscode-editorMarkerNavigationInfo-background: #59a4f9;
+--vscode-editorMarkerNavigationInfo-headerBackground: rgba(89, 164, 249, 0.1);
+--vscode-editorMarkerNavigation-background: #1e1e1e;
+--vscode-editorSuggestWidget-background: #252526;
+--vscode-editorSuggestWidget-border: rgba(204, 204, 204, 0.2);
+--vscode-editorSuggestWidget-foreground: #d4d4d4;
+--vscode-editorSuggestWidget-selectedForeground: #ffffff;
+--vscode-editorSuggestWidget-selectedIconForeground: #ffffff;
+--vscode-editorSuggestWidget-selectedBackground: #04395e;
+--vscode-editorSuggestWidget-highlightForeground: #2aaaff;
+--vscode-editorSuggestWidget-focusHighlightForeground: #2aaaff;
+--vscode-editorSuggestWidgetStatus-foreground: rgba(212, 212, 212, 0.5);
+--vscode-inlineEdit-originalBackground: rgba(255, 0, 0, 0.04);
+--vscode-inlineEdit-modifiedBackground: rgba(156, 204, 44, 0.06);
+--vscode-inlineEdit-originalChangedLineBackground: rgba(255, 0, 0, 0.16);
+--vscode-inlineEdit-originalChangedTextBackground: rgba(255, 0, 0, 0.16);
+--vscode-inlineEdit-modifiedChangedLineBackground: rgba(155, 185, 85, 0.14);
+--vscode-inlineEdit-modifiedChangedTextBackground: rgba(156, 204, 44, 0.14);
+--vscode-inlineEdit-gutterIndicator-primaryForeground: #ffffff;
+--vscode-inlineEdit-gutterIndicator-primaryBorder: #0e639c;
+--vscode-inlineEdit-gutterIndicator-primaryBackground: rgba(14, 99, 156, 0.4);
+--vscode-inlineEdit-gutterIndicator-secondaryForeground: #cccccc;
+--vscode-inlineEdit-gutterIndicator-secondaryBorder: rgba(204, 204, 204, 0.2);
+--vscode-inlineEdit-gutterIndicator-secondaryBackground: #252526;
+--vscode-inlineEdit-gutterIndicator-successfulForeground: #ffffff;
+--vscode-inlineEdit-gutterIndicator-successfulBorder: #0e639c;
+--vscode-inlineEdit-gutterIndicator-successfulBackground: #0e639c;
+--vscode-inlineEdit-gutterIndicator-background: rgba(45, 45, 45, 0.5);
+--vscode-inlineEdit-originalBorder: rgba(255, 0, 0, 0.2);
+--vscode-inlineEdit-modifiedBorder: rgba(156, 204, 44, 0.2);
+--vscode-inlineEdit-tabWillAcceptModifiedBorder: rgba(156, 204, 44, 0.2);
+--vscode-inlineEdit-tabWillAcceptOriginalBorder: rgba(255, 0, 0, 0.2);
+--vscode-editor-linkedEditingBackground: rgba(255, 0, 0, 0.3);
+--vscode-editor-wordHighlightBackground: rgba(87, 87, 87, 0.72);
+--vscode-editor-wordHighlightStrongBackground: rgba(0, 73, 114, 0.72);
+--vscode-editor-wordHighlightTextBackground: rgba(87, 87, 87, 0.72);
+--vscode-editorOverviewRuler-wordHighlightForeground: rgba(160, 160, 160, 0.8);
+--vscode-editorOverviewRuler-wordHighlightStrongForeground: rgba(192, 160, 192, 0.8);
+--vscode-editorOverviewRuler-wordHighlightTextForeground: rgba(160, 160, 160, 0.8);
+--vscode-editorHoverWidget-highlightForeground: #2aaaff;
+--vscode-editor-placeholder-foreground: rgba(255, 255, 255, 0.34);
+--vscode-tab-activeBackground: #1e1e1e;
+--vscode-tab-unfocusedActiveBackground: #1e1e1e;
+--vscode-tab-inactiveBackground: #2d2d2d;
+--vscode-tab-unfocusedInactiveBackground: #2d2d2d;
+--vscode-tab-activeForeground: #ffffff;
+--vscode-tab-inactiveForeground: #a6a6a6;
+--vscode-tab-unfocusedActiveForeground: rgba(255, 255, 255, 0.5);
+--vscode-tab-unfocusedInactiveForeground: rgba(166, 166, 166, 0.5);
+--vscode-tab-border: #252526;
+--vscode-tab-divider: #252526;
+--vscode-tab-lastPinnedBorder: rgba(204, 204, 204, 0.2);
+--vscode-tab-selectedBorderTop: #007fd4;
+--vscode-tab-selectedBackground: #37373d;
+--vscode-tab-selectedForeground: #ffffff;
+--vscode-tab-dragAndDropBorder: #ffffff;
+--vscode-tab-activeModifiedBorder: #3399cc;
+--vscode-tab-inactiveModifiedBorder: rgba(51, 153, 204, 0.5);
+--vscode-tab-unfocusedActiveModifiedBorder: rgba(51, 153, 204, 0.5);
+--vscode-tab-unfocusedInactiveModifiedBorder: rgba(51, 153, 204, 0.25);
+--vscode-editorPane-background: #1e1e1e;
+--vscode-editorGroupHeader-tabsBackground: #252526;
+--vscode-editorGroupHeader-connectedTabsBackground: #303031;
+--vscode-editorGroupHeader-tabsBorder: #303031;
+--vscode-editorGroupHeader-noTabsBackground: #1e1e1e;
+--vscode-editorGroup-border: #444444;
+--vscode-editorGroup-dropBackground: rgba(83, 89, 93, 0.5);
+--vscode-editorGroup-dropIntoPromptForeground: #cccccc;
+--vscode-editorGroup-dropIntoPromptBackground: #252526;
+--vscode-sideBySideEditor-horizontalBorder: #444444;
+--vscode-sideBySideEditor-verticalBorder: #444444;
+--vscode-banner-background: #04395e;
+--vscode-banner-foreground: #ffffff;
+--vscode-banner-iconForeground: #59a4f9;
+--vscode-statusBar-foreground: #ffffff;
+--vscode-statusBar-noFolderForeground: #ffffff;
+--vscode-statusBar-background: #007acc;
+--vscode-statusBar-inactiveBackground: #1476b8;
+--vscode-statusBar-noFolderBackground: #68217a;
+--vscode-statusBar-focusBorder: #ffffff;
+--vscode-statusBarItem-activeBackground: rgba(255, 255, 255, 0.18);
+--vscode-statusBarItem-focusBorder: #ffffff;
+--vscode-statusBarItem-hoverBackground: rgba(255, 255, 255, 0.12);
+--vscode-statusBarItem-hoverForeground: #ffffff;
+--vscode-statusBarItem-compactHoverBackground: rgba(255, 255, 255, 0.12);
+--vscode-statusBarItem-prominentForeground: #ffffff;
+--vscode-statusBarItem-prominentBackground: rgba(0, 0, 0, 0.5);
+--vscode-statusBarItem-prominentHoverForeground: #ffffff;
+--vscode-statusBarItem-prominentHoverBackground: rgba(255, 255, 255, 0.12);
+--vscode-statusBarItem-errorBackground: #c72e0f;
+--vscode-statusBarItem-errorForeground: #ffffff;
+--vscode-statusBarItem-errorHoverForeground: #ffffff;
+--vscode-statusBarItem-errorHoverBackground: rgba(255, 255, 255, 0.12);
+--vscode-statusBarItem-warningBackground: #7a6400;
+--vscode-statusBarItem-warningForeground: #ffffff;
+--vscode-statusBarItem-warningHoverForeground: #ffffff;
+--vscode-statusBarItem-warningHoverBackground: rgba(255, 255, 255, 0.12);
+--vscode-activityBar-background: #333333;
+--vscode-activityBar-foreground: #ffffff;
+--vscode-activityBar-inactiveForeground: rgba(255, 255, 255, 0.4);
+--vscode-activityBar-activeBorder: #ffffff;
+--vscode-activityBar-dropBorder: #ffffff;
+--vscode-activityBarBadge-background: #007acc;
+--vscode-activityBarBadge-foreground: #ffffff;
+--vscode-activityBarTop-foreground: #e7e7e7;
+--vscode-activityBarTop-activeBorder: #e7e7e7;
+--vscode-activityBarTop-inactiveForeground: rgba(231, 231, 231, 0.6);
+--vscode-activityBarTop-dropBorder: #e7e7e7;
+--vscode-panel-background: #1e1e1e;
+--vscode-panel-border: rgba(128, 128, 128, 0.35);
+--vscode-panelTitle-activeForeground: #e7e7e7;
+--vscode-panelTitle-inactiveForeground: rgba(231, 231, 231, 0.6);
+--vscode-panelTitle-activeBorder: #e7e7e7;
+--vscode-panelTitleBadge-background: #007acc;
+--vscode-panelTitleBadge-foreground: #ffffff;
+--vscode-panel-dropBorder: #e7e7e7;
+--vscode-panelSection-dropBackground: rgba(83, 89, 93, 0.5);
+--vscode-panelSectionHeader-background: rgba(128, 128, 128, 0.2);
+--vscode-panelSection-border: rgba(128, 128, 128, 0.35);
+--vscode-panelStickyScroll-background: #1e1e1e;
+--vscode-panelStickyScroll-shadow: #000000;
+--vscode-browser-border: rgba(0, 0, 0, 0);
+--vscode-profileBadge-background: #4d4d4d;
+--vscode-profileBadge-foreground: #ffffff;
+--vscode-statusBarItem-remoteBackground: #16825d;
+--vscode-statusBarItem-remoteForeground: #ffffff;
+--vscode-statusBarItem-remoteHoverForeground: #ffffff;
+--vscode-statusBarItem-remoteHoverBackground: rgba(255, 255, 255, 0.12);
+--vscode-statusBarItem-offlineBackground: #6c1717;
+--vscode-statusBarItem-offlineForeground: #ffffff;
+--vscode-statusBarItem-offlineHoverForeground: #ffffff;
+--vscode-statusBarItem-offlineHoverBackground: rgba(255, 255, 255, 0.12);
+--vscode-extensionBadge-remoteBackground: #007acc;
+--vscode-extensionBadge-remoteForeground: #ffffff;
+--vscode-sideBar-background: #252526;
+--vscode-sideBarTitle-background: #252526;
+--vscode-sideBarTitle-foreground: #bbbbbb;
+--vscode-sideBar-dropBackground: rgba(83, 89, 93, 0.5);
+--vscode-sideBarSectionHeader-background: rgba(0, 0, 0, 0);
+--vscode-sideBarSectionHeader-border: rgba(204, 204, 204, 0.2);
+--vscode-sideBarActivityBarTop-border: rgba(204, 204, 204, 0.2);
+--vscode-sideBarStickyScroll-background: #252526;
+--vscode-sideBarStickyScroll-shadow: #000000;
+--vscode-surface-background: #252526;
+--vscode-surface-border: #252526;
+--vscode-editor-border: #252526;
+--vscode-modernPanel-border: #252526;
+--vscode-modernSash-gripForeground: rgba(204, 204, 204, 0.4);
+--vscode-modernTab-activeBackground: #37373d;
+--vscode-modernTab-activeForeground: #cccccc;
+--vscode-modernTab-hoverBackground: #2a2d2e;
+--vscode-modernTab-hoverForeground: #cccccc;
+--vscode-modernEditorTab-activeBackground: #37373d;
+--vscode-modernEditorTab-activeActionBackground: #37373d;
+--vscode-modernEditorTab-activeForeground: #cccccc;
+--vscode-modernEditorTab-inactiveBackground: rgba(0, 0, 0, 0);
+--vscode-modernEditorTab-hoverBackground: #2a2d2e;
+--vscode-modernEditorTab-hoverActionBackground: #2a2d2e;
+--vscode-modernEditorTab-hoverForeground: #cccccc;
+--vscode-modernEditorTab-activeHoverBackground: #2a2d2e;
+--vscode-modernEditorTab-activeHoverActionBackground: #2a2d2e;
+--vscode-modernEditorTab-selectedActionBackground: #37373d;
+--vscode-modernActivityBar-background: #333333;
+--vscode-modernActivityBar-inactiveBackground: #333333;
+--vscode-modernActivityBarItem-activeBackground: #1e1e1e;
+--vscode-modernActivityBarItem-activeForeground: #cccccc;
+--vscode-modernActivityBarItem-hoverBackground: rgba(30, 30, 30, 0.4);
+--vscode-modernActivityBarItem-hoverForeground: #cccccc;
+--vscode-modernActivityBar-border: #252526;
+--vscode-titleBar-activeForeground: #cccccc;
+--vscode-titleBar-inactiveForeground: rgba(204, 204, 204, 0.6);
+--vscode-titleBar-activeBackground: #3c3c3c;
+--vscode-titleBar-inactiveBackground: #323233;
+--vscode-modernUI-shellBackground: #3c3c3c;
+--vscode-modernUI-inactiveShellBackground: #323233;
+--vscode-menubar-selectionForeground: #cccccc;
+--vscode-menubar-selectionBackground: rgba(90, 93, 94, 0.31);
+--vscode-commandCenter-foreground: #cccccc;
+--vscode-commandCenter-activeForeground: #cccccc;
+--vscode-commandCenter-inactiveForeground: rgba(204, 204, 204, 0.6);
+--vscode-commandCenter-background: rgba(255, 255, 255, 0.05);
+--vscode-commandCenter-activeBackground: rgba(255, 255, 255, 0.08);
+--vscode-commandCenter-border: rgba(204, 204, 204, 0.2);
+--vscode-commandCenter-activeBorder: rgba(204, 204, 204, 0.3);
+--vscode-commandCenter-inactiveBorder: rgba(204, 204, 204, 0.15);
+--vscode-notificationCenter-border: #303031;
+--vscode-notificationToast-border: #303031;
+--vscode-notifications-foreground: #cccccc;
+--vscode-notifications-background: #252526;
+--vscode-notificationLink-foreground: #3794ff;
+--vscode-notificationCenterHeader-background: #303031;
+--vscode-notifications-border: #303031;
+--vscode-notificationsErrorIcon-foreground: #f14c4c;
+--vscode-notificationsWarningIcon-foreground: #cca700;
+--vscode-notificationsInfoIcon-foreground: #59a4f9;
+--vscode-agentSessionReadIndicator-foreground: rgba(204, 204, 204, 0.2);
+--vscode-agentSessionSelectedBadge-border: rgba(255, 255, 255, 0.3);
+--vscode-agentSessionSelectedUnfocusedBadge-border: rgba(204, 204, 204, 0.3);
+--vscode-editorGutter-modifiedBackground: #1b81a8;
+--vscode-editorGutter-modifiedSecondaryBackground: #0d4054;
+--vscode-editorGutter-addedBackground: #487e02;
+--vscode-editorGutter-addedSecondaryBackground: #243f01;
+--vscode-editorGutter-deletedBackground: #f14c4c;
+--vscode-editorGutter-deletedSecondaryBackground: #b00e0e;
+--vscode-minimapGutter-modifiedBackground: #1b81a8;
+--vscode-minimapGutter-addedBackground: #487e02;
+--vscode-minimapGutter-deletedBackground: #f14c4c;
+--vscode-editorOverviewRuler-modifiedForeground: rgba(27, 129, 168, 0.6);
+--vscode-editorOverviewRuler-addedForeground: rgba(72, 126, 2, 0.6);
+--vscode-editorOverviewRuler-deletedForeground: rgba(241, 76, 76, 0.6);
+--vscode-editorGutter-itemGlyphForeground: #d4d4d4;
+--vscode-editorGutter-itemBackground: #37373d;
+--vscode-terminal-foreground: #cccccc;
+--vscode-terminal-selectionBackground: #264f78;
+--vscode-terminal-inactiveSelectionBackground: #3a3d41;
+--vscode-terminalCommandDecoration-defaultBackground: rgba(255, 255, 255, 0.25);
+--vscode-terminalCommandDecoration-successBackground: #1b81a8;
+--vscode-terminalCommandDecoration-errorBackground: #f14c4c;
+--vscode-terminalOverviewRuler-cursorForeground: rgba(160, 160, 160, 0.8);
+--vscode-terminal-border: rgba(128, 128, 128, 0.35);
+--vscode-terminalOverviewRuler-border: rgba(127, 127, 127, 0.3);
+--vscode-terminal-findMatchBackground: #515c6a;
+--vscode-terminal-hoverHighlightBackground: rgba(38, 79, 120, 0.13);
+--vscode-terminal-findMatchHighlightBackground: rgba(234, 92, 0, 0.33);
+--vscode-terminalOverviewRuler-findMatchForeground: rgba(209, 134, 22, 0.49);
+--vscode-terminal-dropBackground: rgba(83, 89, 93, 0.5);
+--vscode-terminal-initialHintForeground: rgba(255, 255, 255, 0.34);
+--vscode-scmGraph-historyItemRefColor: #59a4f9;
+--vscode-scmGraph-historyItemRemoteRefColor: #b180d7;
+--vscode-scmGraph-historyItemBaseRefColor: #ea5c00;
+--vscode-scmGraph-historyItemHoverDefaultLabelForeground: #cccccc;
+--vscode-scmGraph-historyItemHoverDefaultLabelBackground: #4d4d4d;
+--vscode-scmGraph-historyItemHoverLabelForeground: #1e1e1e;
+--vscode-scmGraph-historyItemHoverAdditionsForeground: #81b88b;
+--vscode-scmGraph-historyItemHoverDeletionsForeground: #c74e39;
+--vscode-scmGraph-foreground1: #ffb000;
+--vscode-scmGraph-foreground2: #dc267f;
+--vscode-scmGraph-foreground3: #994f00;
+--vscode-scmGraph-foreground4: #40b0a6;
+--vscode-scmGraph-foreground5: #b66dff;
+--vscode-commentsView-resolvedIcon: rgba(204, 204, 204, 0.5);
+--vscode-commentsView-unresolvedIcon: #007fd4;
+--vscode-editorCommentsWidget-replyInputBackground: #252526;
+--vscode-editorCommentsWidget-resolvedBorder: rgba(204, 204, 204, 0.5);
+--vscode-editorCommentsWidget-unresolvedBorder: #007fd4;
+--vscode-editorCommentsWidget-rangeBackground: rgba(0, 127, 212, 0.1);
+--vscode-editorCommentsWidget-rangeActiveBackground: rgba(0, 127, 212, 0.1);
+--vscode-editorGutter-commentRangeForeground: #37373d;
+--vscode-editorOverviewRuler-commentForeground: #37373d;
+--vscode-editorOverviewRuler-commentUnresolvedForeground: #37373d;
+--vscode-editorOverviewRuler-commentDraftForeground: #37373d;
+--vscode-editorGutter-commentGlyphForeground: #d4d4d4;
+--vscode-editorGutter-commentUnresolvedGlyphForeground: #d4d4d4;
+--vscode-editorGutter-commentDraftGlyphForeground: #d4d4d4;
+--vscode-agentsVoice-speakingForeground: #a371f7;
+--vscode-agentsVoice-speakingBackground: rgba(163, 113, 247, 0.08);
+--vscode-agents-background: #1e1e1e;
+--vscode-agentsPanel-background: #252526;
+--vscode-agentsDetail-background: #1e1e1e;
+--vscode-agentsPanel-border: #303031;
+--vscode-agentsCard-border: #303031;
+--vscode-agentsBottomPanel-border: #303031;
+--vscode-agentsGradient-tintColor: #0e639c;
+--vscode-agentFeedbackEditorWidget-background: #282829;
+--vscode-agentFeedbackEditorWidget-border: rgba(204, 204, 204, 0.35);
+--vscode-agentFeedbackInputWidget-border: rgba(204, 204, 204, 0.2);
+--vscode-agentsUpdateButton-downloadingBackground: rgba(14, 99, 156, 0.4);
+--vscode-agentsUpdateButton-downloadedBackground: rgba(14, 99, 156, 0.7);
+--vscode-agentsChatInput-background: #3c3c3c;
+--vscode-agentsChatInput-foreground: #cccccc;
+--vscode-agentsChatInput-border: #303031;
+--vscode-agentsChatInput-focusBorder: #007acc;
+--vscode-agentsChatInput-placeholderForeground: #a6a6a6;
+--vscode-agentsNewSessionButton-background: rgba(0, 0, 0, 0);
+--vscode-agentsNewSessionButton-border: #303031;
+--vscode-agentsNewSessionButton-hoverBackground: rgba(90, 93, 94, 0.31);
+--vscode-agentsBadge-background: #007acc;
+--vscode-agentsBadge-foreground: #ffffff;
+--vscode-agentsUnreadBadge-background: #007acc;
+--vscode-agentsUnreadBadge-foreground: #ffffff;
+--vscode-activeSessionView-background: #252526;
+--vscode-inactiveSessionView-background: #1e1e1e;
+--vscode-ports-iconRunningProcessForeground: #369432;
+--vscode-settings-headerForeground: #e7e7e7;
+--vscode-settings-settingsHeaderHoverForeground: rgba(231, 231, 231, 0.7);
+--vscode-settings-modifiedItemIndicator: #0c7d9d;
+--vscode-settings-headerBorder: rgba(128, 128, 128, 0.35);
+--vscode-settings-sashBorder: rgba(128, 128, 128, 0.35);
+--vscode-settings-dropdownBackground: #3c3c3c;
+--vscode-settings-dropdownForeground: #f0f0f0;
+--vscode-settings-dropdownBorder: #3c3c3c;
+--vscode-settings-dropdownListBorder: rgba(204, 204, 204, 0.2);
+--vscode-settings-checkboxBackground: #3c3c3c;
+--vscode-settings-checkboxForeground: #f0f0f0;
+--vscode-settings-checkboxBorder: #6b6b6b;
+--vscode-settings-textInputBackground: #3c3c3c;
+--vscode-settings-textInputForeground: #cccccc;
+--vscode-settings-numberInputBackground: #3c3c3c;
+--vscode-settings-numberInputForeground: #cccccc;
+--vscode-settings-focusedRowBackground: rgba(42, 45, 46, 0.6);
+--vscode-settings-rowHoverBackground: rgba(42, 45, 46, 0.3);
+--vscode-settings-focusedRowBorder: #007fd4;
+--vscode-keybindingTable-headerBackground: rgba(204, 204, 204, 0.04);
+--vscode-keybindingTable-rowsBackground: rgba(204, 204, 204, 0.04);
+--vscode-extensionButton-background: #2a2d2e;
+--vscode-extensionButton-foreground: #cccccc;
+--vscode-extensionButton-hoverBackground: #333637;
+--vscode-extensionButton-border: rgba(204, 204, 204, 0.15);
+--vscode-extensionButton-separator: rgba(255, 255, 255, 0.4);
+--vscode-extensionButton-prominentBackground: #0e639c;
+--vscode-extensionButton-prominentForeground: #ffffff;
+--vscode-extensionButton-prominentHoverBackground: #1177bb;
+--vscode-debugToolBar-background: #333333;
+--vscode-debugIcon-startForeground: #89d185;
+--vscode-notebook-cellBorderColor: #37373d;
+--vscode-notebook-focusedEditorBorder: #007fd4;
+--vscode-notebookStatusSuccessIcon-foreground: #89d185;
+--vscode-notebookEditorOverviewRuler-runningCellForeground: #89d185;
+--vscode-notebookStatusErrorIcon-foreground: #f48771;
+--vscode-notebookStatusRunningIcon-foreground: #cccccc;
+--vscode-notebook-cellToolbarSeparator: rgba(128, 128, 128, 0.35);
+--vscode-notebook-selectedCellBackground: #37373d;
+--vscode-notebook-selectedCellBorder: #37373d;
+--vscode-notebook-focusedCellBorder: #007fd4;
+--vscode-notebook-inactiveFocusedCellBorder: #37373d;
+--vscode-notebook-cellStatusBarItemHoverBackground: rgba(255, 255, 255, 0.15);
+--vscode-notebook-cellInsertionIndicator: #007fd4;
+--vscode-notebookScrollbarSlider-background: rgba(121, 121, 121, 0.4);
+--vscode-notebookScrollbarSlider-hoverBackground: rgba(100, 100, 100, 0.7);
+--vscode-notebookScrollbarSlider-activeBackground: rgba(191, 191, 191, 0.4);
+--vscode-notebook-symbolHighlightBackground: rgba(255, 255, 255, 0.04);
+--vscode-notebook-cellEditorBackground: #252526;
+--vscode-notebook-editorBackground: #1e1e1e;
+--vscode-inlineChat-foreground: #cccccc;
+--vscode-inlineChat-background: #252526;
+--vscode-inlineChat-border: rgba(204, 204, 204, 0.2);
+--vscode-inlineChat-shadow: rgba(0, 0, 0, 0.36);
+--vscode-inlineChatInput-border: rgba(204, 204, 204, 0.2);
+--vscode-inlineChatInput-focusBorder: #007fd4;
+--vscode-inlineChatInput-placeholderForeground: #a6a6a6;
+--vscode-inlineChatInput-background: #3c3c3c;
+--vscode-inlineChatDiff-inserted: rgba(156, 204, 44, 0.1);
+--vscode-editorOverviewRuler-inlineChatInserted: rgba(156, 204, 44, 0.12);
+--vscode-editorMinimap-inlineChatInserted: rgba(156, 204, 44, 0.12);
+--vscode-inlineChatDiff-removed: rgba(255, 0, 0, 0.1);
+--vscode-editorOverviewRuler-inlineChatRemoved: rgba(255, 0, 0, 0.12);
+--vscode-agentStatusIndicator-background: rgba(255, 255, 255, 0.05);
+--vscode-chat-requestBorder: rgba(255, 255, 255, 0.1);
+--vscode-chat-requestBackground: rgba(30, 30, 30, 0.62);
+--vscode-chat-statusBackground: rgba(204, 204, 204, 0.08);
+--vscode-chat-sessionStateIndicator-inProgressBorder: #cca700;
+--vscode-chat-sessionStateIndicator-unvisitedBorder: #89d185;
+--vscode-chat-sessionStateIndicator-needsInputBorder: #f48771;
+--vscode-chat-slashCommandBackground: rgba(38, 71, 120, 0.4);
+--vscode-chat-slashCommandForeground: #85b6ff;
+--vscode-chat-avatarBackground: #1f1f1f;
+--vscode-chat-avatarForeground: #cccccc;
+--vscode-chat-editedFileForeground: #e2c08d;
+--vscode-chat-requestCodeBorder: rgba(0, 73, 114, 0.72);
+--vscode-chat-requestBubbleBackground: rgba(38, 79, 120, 0.3);
+--vscode-chat-requestBubbleHoverBackground: rgba(38, 79, 120, 0.6);
+--vscode-chat-checkpointSeparator: #585858;
+--vscode-chat-linesAddedForeground: #54b054;
+--vscode-chat-linesRemovedForeground: #fc6a6a;
+--vscode-chat-findMatchHighlightBackground: rgba(234, 92, 0, 0.33);
+--vscode-chat-findMatchBackground: rgba(234, 92, 0, 0.67);
+--vscode-chat-thinkingShimmer: #ffffff;
+--vscode-chat-workingProgressStableIconForeground: #007acc;
+--vscode-chat-workingProgressInsidersIconForeground: #24bfa5;
+--vscode-chat-inputWorkingBorderColor1: #0e639c;
+--vscode-chat-inputWorkingBorderColor2: #07324e;
+--vscode-chat-inputWorkingBorderColor3: #1595ea;
+--vscode-chat-voiceGlowBaseColor: #007fd4;
+--vscode-chat-dictationActiveMicGlow: #007fd4;
+--vscode-extensionIcon-verifiedForeground: #3794ff;
+--vscode-extensionIcon-starForeground: #ff8e00;
+--vscode-extensionIcon-preReleaseForeground: #1d9271;
+--vscode-extensionIcon-sponsorForeground: #d758b3;
+--vscode-extensionIcon-privateForeground: rgba(255, 255, 255, 0.38);
+--vscode-simpleFindWidget-sashBorder: #454545;
+--vscode-debugExceptionWidget-border: #a31515;
+--vscode-debugExceptionWidget-background: #420b0d;
+--vscode-editor-inlineValuesForeground: rgba(255, 255, 255, 0.5);
+--vscode-editor-inlineValuesBackground: rgba(255, 200, 0, 0.2);
+--vscode-debugIcon-breakpointForeground: #e51400;
+--vscode-debugIcon-breakpointDisabledForeground: #848484;
+--vscode-debugIcon-breakpointUnverifiedForeground: #848484;
+--vscode-debugIcon-breakpointCurrentStackframeForeground: #ffcc00;
+--vscode-debugIcon-breakpointStackframeForeground: #89d185;
+--vscode-editor-stackFrameHighlightBackground: rgba(255, 255, 0, 0.2);
+--vscode-editor-focusedStackFrameHighlightBackground: rgba(122, 189, 122, 0.3);
+--vscode-multiDiffEditor-headerBackground: #262626;
+--vscode-multiDiffEditor-background: #1e1e1e;
+--vscode-multiDiffEditor-border: rgba(204, 204, 204, 0.2);
+--vscode-chat-mcpCompatibilityWarningForeground: #cca700;
+--vscode-minimap-chatEditHighlight: rgba(30, 30, 30, 0.6);
+--vscode-mcpIcon-starForeground: #ff8e00;
+--vscode-interactive-activeCodeBorder: #007acc;
+--vscode-interactive-inactiveCodeBorder: #37373d;
+--vscode-testing-iconFailed: #f88070;
+--vscode-testing-iconErrored: #f88070;
+--vscode-testing-iconPassed: #73c991;
+--vscode-testing-runAction: #73c991;
+--vscode-testing-iconQueued: #cca700;
+--vscode-testing-iconUnset: #848484;
+--vscode-testing-iconSkipped: #848484;
+--vscode-testing-peekBorder: #f14c4c;
+--vscode-testing-messagePeekBorder: #59a4f9;
+--vscode-testing-peekHeaderBackground: rgba(241, 76, 76, 0.1);
+--vscode-testing-messagePeekHeaderBackground: rgba(89, 164, 249, 0.1);
+--vscode-testing-coveredBackground: rgba(156, 204, 44, 0.2);
+--vscode-testing-coveredBorder: rgba(156, 204, 44, 0.15);
+--vscode-testing-coveredGutterBackground: rgba(156, 204, 44, 0.12);
+--vscode-testing-uncoveredBranchBackground: #781212;
+--vscode-testing-uncoveredBackground: rgba(255, 0, 0, 0.2);
+--vscode-testing-uncoveredBorder: rgba(255, 0, 0, 0.15);
+--vscode-testing-uncoveredGutterBackground: rgba(255, 0, 0, 0.3);
+--vscode-testing-coveredMinimapBackground: rgba(156, 204, 44, 0.12);
+--vscode-testing-uncoveredMinimapBackground: rgba(255, 0, 0, 0.3);
+--vscode-testing-coverCountBadgeBackground: #4d4d4d;
+--vscode-testing-coverCountBadgeForeground: #ffffff;
+--vscode-testing-message-error-badgeBackground: #f14c4c;
+--vscode-testing-message-error-badgeBorder: #f14c4c;
+--vscode-testing-message-error-badgeForeground: #000000;
+--vscode-testing-message-info-decorationForeground: rgba(212, 212, 212, 0.5);
+--vscode-testing-iconErrored-retired: rgba(248, 128, 112, 0.7);
+--vscode-testing-iconFailed-retired: rgba(248, 128, 112, 0.7);
+--vscode-testing-iconPassed-retired: rgba(115, 201, 145, 0.7);
+--vscode-testing-iconQueued-retired: rgba(204, 167, 0, 0.7);
+--vscode-testing-iconUnset-retired: rgba(132, 132, 132, 0.7);
+--vscode-testing-iconSkipped-retired: rgba(132, 132, 132, 0.7);
+--vscode-statusBar-debuggingBackground: #cc6633;
+--vscode-statusBar-debuggingForeground: #ffffff;
+--vscode-commandCenter-debuggingBackground: rgba(204, 102, 51, 0.26);
+--vscode-debugTokenExpression-name: #c586c0;
+--vscode-debugTokenExpression-type: #4a90e2;
+--vscode-debugTokenExpression-value: rgba(204, 204, 204, 0.6);
+--vscode-debugTokenExpression-string: #ce9178;
+--vscode-debugTokenExpression-boolean: #4e94ce;
+--vscode-debugTokenExpression-number: #b5cea8;
+--vscode-debugTokenExpression-error: #f48771;
+--vscode-debugView-exceptionLabelForeground: #cccccc;
+--vscode-debugView-exceptionLabelBackground: #6c2022;
+--vscode-debugView-stateLabelForeground: #cccccc;
+--vscode-debugView-stateLabelBackground: rgba(136, 136, 136, 0.27);
+--vscode-debugView-valueChangedHighlight: #569cd6;
+--vscode-debugConsole-infoForeground: #59a4f9;
+--vscode-debugConsole-warningForeground: #cca700;
+--vscode-debugConsole-errorForeground: #f48771;
+--vscode-debugConsole-sourceForeground: #cccccc;
+--vscode-debugConsoleInputIcon-foreground: #cccccc;
+--vscode-debugIcon-pauseForeground: #75beff;
+--vscode-debugIcon-stopForeground: #f48771;
+--vscode-debugIcon-disconnectForeground: #f48771;
+--vscode-debugIcon-restartForeground: #89d185;
+--vscode-debugIcon-stepOverForeground: #75beff;
+--vscode-debugIcon-stepIntoForeground: #75beff;
+--vscode-debugIcon-stepOutForeground: #75beff;
+--vscode-debugIcon-continueForeground: #75beff;
+--vscode-debugIcon-stepBackForeground: #75beff;
+--vscode-mergeEditor-change-background: rgba(155, 185, 85, 0.2);
+--vscode-mergeEditor-change-word-background: rgba(156, 204, 44, 0.2);
+--vscode-mergeEditor-changeBase-background: #4b1818;
+--vscode-mergeEditor-changeBase-word-background: #6f1313;
+--vscode-mergeEditor-conflict-unhandledUnfocused-border: rgba(255, 166, 0, 0.48);
+--vscode-mergeEditor-conflict-unhandledFocused-border: #ffa600;
+--vscode-mergeEditor-conflict-handledUnfocused-border: rgba(134, 134, 134, 0.29);
+--vscode-mergeEditor-conflict-handledFocused-border: rgba(193, 193, 193, 0.8);
+--vscode-mergeEditor-conflict-handled-minimapOverViewRuler: rgba(173, 172, 168, 0.93);
+--vscode-mergeEditor-conflict-unhandled-minimapOverViewRuler: #fcba03;
+--vscode-mergeEditor-conflictingLines-background: rgba(255, 234, 0, 0.28);
+--vscode-mergeEditor-conflict-input1-background: rgba(64, 200, 174, 0.2);
+--vscode-mergeEditor-conflict-input2-background: rgba(64, 166, 255, 0.2);
+--vscode-terminal-ansiBlack: #000000;
+--vscode-terminal-ansiRed: #cd3131;
+--vscode-terminal-ansiGreen: #0dbc79;
+--vscode-terminal-ansiYellow: #e5e510;
+--vscode-terminal-ansiBlue: #2472c8;
+--vscode-terminal-ansiMagenta: #bc3fbc;
+--vscode-terminal-ansiCyan: #11a8cd;
+--vscode-terminal-ansiWhite: #e5e5e5;
+--vscode-terminal-ansiBrightBlack: #666666;
+--vscode-terminal-ansiBrightRed: #f14c4c;
+--vscode-terminal-ansiBrightGreen: #23d18b;
+--vscode-terminal-ansiBrightYellow: #f5f543;
+--vscode-terminal-ansiBrightBlue: #3b8eea;
+--vscode-terminal-ansiBrightMagenta: #d670d6;
+--vscode-terminal-ansiBrightCyan: #29b8db;
+--vscode-terminal-ansiBrightWhite: #e5e5e5;
+--vscode-terminalStickyScrollHover-background: #2a2d2e;
+--vscode-terminalCommandGuide-foreground: #37373d;
+--vscode-terminalSymbolIcon-flagForeground: #ee9d28;
+--vscode-terminalSymbolIcon-aliasForeground: #b180d7;
+--vscode-terminalSymbolIcon-optionValueForeground: #75beff;
+--vscode-terminalSymbolIcon-methodForeground: #b180d7;
+--vscode-terminalSymbolIcon-argumentForeground: #75beff;
+--vscode-terminalSymbolIcon-optionForeground: #ee9d28;
+--vscode-terminalSymbolIcon-fileForeground: #cccccc;
+--vscode-terminalSymbolIcon-folderForeground: #cccccc;
+--vscode-terminalSymbolIcon-commitForeground: #cccccc;
+--vscode-terminalSymbolIcon-branchForeground: #cccccc;
+--vscode-terminalSymbolIcon-tagForeground: #cccccc;
+--vscode-terminalSymbolIcon-stashForeground: #cccccc;
+--vscode-terminalSymbolIcon-remoteForeground: #cccccc;
+--vscode-terminalSymbolIcon-pullRequestForeground: #cccccc;
+--vscode-terminalSymbolIcon-pullRequestDoneForeground: #cccccc;
+--vscode-terminalSymbolIcon-symbolicLinkFileForeground: #cccccc;
+--vscode-terminalSymbolIcon-symbolicLinkFolderForeground: #cccccc;
+--vscode-terminalSymbolIcon-symbolText: #cccccc;
+--vscode-markdownAlert-note-foreground: #59a4f9;
+--vscode-markdownAlert-tip-foreground: #89d185;
+--vscode-markdownAlert-important-foreground: #b180d7;
+--vscode-markdownAlert-warning-foreground: #cca700;
+--vscode-markdownAlert-caution-foreground: #f14c4c;
+--vscode-welcomePage-tileBackground: #252526;
+--vscode-welcomePage-tileHoverBackground: #2c2c2d;
+--vscode-welcomePage-tileBorder: rgba(255, 255, 255, 0.1);
+--vscode-welcomePage-progress-background: #3c3c3c;
+--vscode-welcomePage-progress-foreground: #3794ff;
+--vscode-walkthrough-stepTitle-foreground: #ffffff;
+--vscode-walkThrough-embeddedEditorBackground: rgba(0, 0, 0, 0.4);
+--vscode-profiles-sashBorder: rgba(128, 128, 128, 0.35);
+--vscode-gitDecoration-addedResourceForeground: #81b88b;
+--vscode-gitDecoration-modifiedResourceForeground: #e2c08d;
+--vscode-gitDecoration-deletedResourceForeground: #c74e39;
+--vscode-gitDecoration-renamedResourceForeground: #73c991;
+--vscode-gitDecoration-untrackedResourceForeground: #73c991;
+--vscode-gitDecoration-ignoredResourceForeground: #8c8c8c;
+--vscode-gitDecoration-stageModifiedResourceForeground: #e2c08d;
+--vscode-gitDecoration-stageDeletedResourceForeground: #c74e39;
+--vscode-gitDecoration-conflictingResourceForeground: #e4676b;
+--vscode-gitDecoration-submoduleResourceForeground: #8db9e2;
+--vscode-git-blame-editorDecorationForeground: #969696;
+--vscode-agents-layout-floatingPanelGap: 4px;
+--vscode-agents-fontSize-heading1: 26px;
+--vscode-agents-fontSize-heading2: 18px;
+--vscode-agents-fontSize-heading3: 13px;
+--vscode-agents-fontSize-body1: 13px;
+--vscode-agents-fontSize-body2: 11px;
+--vscode-agents-fontSize-label1: 12px;
+--vscode-agents-fontSize-label2: 11px;
+--vscode-agents-fontSize-label3: 10px;
+--vscode-agents-fontWeight-regular: 400;
+--vscode-agents-fontWeight-semiBold: 600;
+--vscode-bodyFontSize: 13px;
+--vscode-bodyFontSize-small: 12px;
+--vscode-bodyFontSize-xSmall: 11px;
+--vscode-fontSize-heading1: 26px;
+--vscode-fontSize-heading2: 18px;
+--vscode-fontSize-heading3: 13px;
+--vscode-fontSize-body1: 13px;
+--vscode-fontSize-body2: 11px;
+--vscode-fontSize-label1: 12px;
+--vscode-fontSize-label2: 11px;
+--vscode-fontSize-label3: 10px;
+--vscode-fontWeight-regular: 400;
+--vscode-fontWeight-semiBold: 600;
+--vscode-codiconFontSize: 16px;
+--vscode-codiconFontSize-compact: 12px;
+--vscode-cornerRadius-medium: 6px;
+--vscode-cornerRadius-xSmall: 2px;
+--vscode-cornerRadius-small: 4px;
+--vscode-cornerRadius-large: 8px;
+--vscode-cornerRadius-xLarge: 12px;
+--vscode-cornerRadius-circle: 9999px;
+--vscode-strokeThickness: 1px;
+--vscode-spacing-sizeNone: 0px;
+--vscode-spacing-size20: 2px;
+--vscode-spacing-size40: 4px;
+--vscode-spacing-size60: 6px;
+--vscode-spacing-size80: 8px;
+--vscode-spacing-size100: 10px;
+--vscode-spacing-size120: 12px;
+--vscode-spacing-size160: 16px;
+--vscode-spacing-size200: 20px;
+--vscode-spacing-size240: 24px;
+--vscode-spacing-size280: 28px;
+--vscode-spacing-size320: 32px;
+--vscode-spacing-size360: 36px;
+--vscode-spacing-size400: 40px; }

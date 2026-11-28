@@ -1,0 +1,164 @@
+// Status bar (vs/workbench/browser/parts/statusbar): left and right item lists. Contributions
+// add entries with addStatusEntry; text supports $(codicon) syntax like VS Code.
+
+import { HTMLElement, Event, el, append, div, toggleClass, span, document } from "vscode-base/src/browser/dom";
+import { statusbarPart } from "../../layout";
+import { executeCommand } from "../../../platform/commands";
+import { sortBy } from "vscode-base/src/common/strings";
+
+export class StatusEntry {
+  string id;
+  string alignment;     // "left" | "right"
+  float priority;
+  string text = "";
+  string tooltip = "";
+  string command = "";
+  string extraClass = "";
+  bool visible = true;
+  string backgroundColor = "";
+  string color = "";
+  HTMLElement element;
+  HTMLElement label;
+  init(string id, string alignment, float priority) {
+    this.id = id;
+    this.alignment = alignment;
+    this.priority = priority;
+    this.element = el("div", "statusbar-item " + alignment);
+    this.element.id = id;
+    this.label = append(this.element, el("a", "statusbar-item-label"));
+    this.label.setAttribute("role", "button");
+    this.label.tabIndex = -1;
+    div(this.element, "status-bar-item-beak-container");
+    StatusEntry self = this;
+    this.label.addEventListener("click", (Event e) => {
+      if (self.command.length > 0) {
+        executeCommand(self.command, null as JsValue);
+      }
+    });
+  }
+  void update(string text, string tooltip, string command) {
+    this.text = text;
+    this.tooltip = tooltip;
+    this.command = command;
+    renderLabel(this.label, text);
+    this.label.setAttribute("aria-label", if (tooltip.length > 0) { tooltip } else { text });
+    if (tooltip.length > 0) {
+      this.label.title = tooltip;
+    }
+    toggleClass(this.element, "has-command", command.length > 0);
+    toggleClass(this.label, "disabled", command.length == 0);
+  }
+  void setVisible(bool visible) {
+    this.visible = visible;
+    layoutEntries();
+  }
+}
+
+// "$(git-branch) main" → <span class="codicon codicon-git-branch"></span> main
+export void renderLabel(HTMLElement target, string text) {
+  target.innerHTML = "";
+  int i = 0;
+  string buf = "";
+  while (i < text.length) {
+    if (text.charAt(i) == "$" && i + 1 < text.length && text.charAt(i + 1) == "(") {
+      int close = text.indexOf(")", i);
+      if (close > 0) {
+        if (buf.length > 0) {
+          append(target, document_text(buf));
+          buf = "";
+        }
+        string name = text.slice(i + 2, close);
+        string cls = "codicon codicon-" + name.replace("~spin", "");
+        if (name.endsWith("~spin")) {
+          cls = cls + " codicon-modifier-spin";
+        }
+        append(target, el("span", cls));
+        i = close + 1;
+        continue;
+      }
+    }
+    buf = buf + text.charAt(i);
+    i = i + 1;
+  }
+  if (buf.length > 0) {
+    append(target, document_text(buf));
+  }
+}
+
+HTMLElement document_text(string text) {
+  return document.createTextNode(text) as JsValue as HTMLElement;
+}
+
+HTMLElement leftItems = div(statusbarPart.element, "left-items items-container");
+HTMLElement rightItems = div(statusbarPart.element, "right-items items-container");
+StatusEntry[] entries = [];
+
+export StatusEntry addStatusEntry(string id, string alignment, float priority, string text, string tooltip, string command) {
+  StatusEntry e = new StatusEntry(id, alignment, priority);
+  e.update(text, tooltip, command);
+  entries.push(e);
+  layoutEntries();
+  return e;
+}
+
+export void removeStatusEntry(StatusEntry e) {
+  int i = entries.indexOf(e);
+  if (i >= 0) {
+    entries.splice(i, 1);
+  }
+  e.element.remove();
+  layoutEntries();
+}
+
+// Higher priority first: leftmost on the left side, rightmost on the right side.
+void layoutEntries() {
+  StatusEntry[] sorted = sortBy(entries, (StatusEntry a, StatusEntry b) => comparePriority(a, b));
+  StatusEntry[] left = [];
+  StatusEntry[] right = [];
+  for (StatusEntry e of sorted) {
+    e.element.style.display = if (e.visible) { "" } else { "none" };
+    if (e.alignment == "left") {
+      left.push(e);
+    } else {
+      right.push(e);
+    }
+  }
+  placeAll(leftItems, left);
+  StatusEntry[] rightOrdered = [];
+  for (int i = right.length - 1; i >= 0; i--) {
+    rightOrdered.push(right[i]);
+  }
+  placeAll(rightItems, rightOrdered);
+}
+
+void placeAll(HTMLElement container, StatusEntry[] list) {
+  StatusEntry? firstVisible = null;
+  StatusEntry? lastVisible = null;
+  for (StatusEntry e of list) {
+    container.appendChild(e.element);
+    e.element.classList.remove("first-visible-item");
+    e.element.classList.remove("last-visible-item");
+    if (e.visible) {
+      if (firstVisible == null) {
+        firstVisible = e;
+      }
+      lastVisible = e;
+    }
+  }
+  if (firstVisible != null) {
+    firstVisible.element.classList.add("first-visible-item");
+  }
+  if (lastVisible != null) {
+    lastVisible.element.classList.add("last-visible-item");
+  }
+}
+
+int comparePriority(StatusEntry a, StatusEntry b) {
+  if (b.priority > a.priority) {
+    return 1;
+  }
+  if (b.priority < a.priority) {
+    return -1;
+  }
+  return 0;
+}

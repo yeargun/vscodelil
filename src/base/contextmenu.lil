@@ -1,0 +1,22 @@
+// Native context menus: VS Code on macOS shows native menus (window.menuStyle "native"), so
+// the renderer describes the menu, the main process pops it up and returns the chosen id.
+// Installed as vscode-base's context menu provider.
+
+import { invoke } from "./host";
+import { MenuEntry, describeMenu, setContextMenuProvider } from "vscode-base/src/browser/ui/contextmenu";
+
+async void showNative(MenuEntry[] items, int x, int y) {
+  Map<string, MenuEntry> byId = new Map();
+  JsValue template = describeMenu(items, byId);
+  JsValue chosen = await invoke("menu.popup", object { items: template, x: x, y: y });
+  if (chosen is string) {
+    MenuEntry? m = byId.get(chosen);
+    if (m != null) {
+      m.run();
+    }
+  }
+}
+
+export void installNativeContextMenu() {
+  setContextMenuProvider((MenuEntry[] items, int x, int y) => { showNative(items, x, y); });
+}

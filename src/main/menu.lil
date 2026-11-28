@@ -1,0 +1,319 @@
+// The native macOS menu bar (vs/platform/menubar/electron-main/menubar.ts). Each item sends
+// its command id to the focused window, where the workbench runs it.
+
+import { Menu, app, ipcMain, BrowserWindow, setTimeout } from "./node";
+
+extern JsValue globalThis;
+
+class Item {
+  string label;
+  string command;      // "" = separator; "role:xyz" = Electron role
+  string accelerator;
+  Item[] submenu;
+  init(string label, string command, string accelerator) {
+    this.label = label;
+    this.command = command;
+    this.accelerator = accelerator;
+    this.submenu = [];
+  }
+}
+
+Item sep() {
+  return new Item("", "", "");
+}
+
+Item cmd(string label, string command, string accel) {
+  return new Item(label, command, accel);
+}
+
+Item role(string label, string r, string accel) {
+  return new Item(label, "role:" + r, accel);
+}
+
+Item sub(string label, Item[] items) {
+  Item i = new Item(label, "submenu", "");
+  i.submenu = items;
+  return i;
+}
+
+JsValue toTemplate(Item[] items, func(string)->void send) {
+  JsValue[] out = [];
+  for (Item it of items) {
+    if (it.command == "") {
+      out.push(object { type: "separator" });
+    } else if (it.command == "submenu") {
+      out.push(object { label: it.label, submenu: toTemplate(it.submenu, send) });
+    } else if (it.command.startsWith("role:")) {
+      if (it.label.length > 0) {
+        out.push(object { label: it.label, role: it.command.slice(5) });
+      } else {
+        out.push(object { role: it.command.slice(5) });
+      }
+    } else {
+      string c = it.command;
+      if (it.accelerator.length > 0) {
+        out.push(object { label: it.label, accelerator: it.accelerator, click: () => { send(c); } });
+      } else {
+        out.push(object { label: it.label, click: () => { send(c); } });
+      }
+    }
+  }
+  return out as JsValue;
+}
+
+export void buildMenu(func(string)->void send) {
+  string name = app.getName();
+  Item[] bar = [
+    sub(name, [
+      cmd("About " + name, "workbench.action.showAboutDialog", ""),
+      sep(),
+      sub("Settings", [
+        cmd("Profiles", "workbench.profiles.actions.manageProfiles", ""),
+        cmd("Settings", "workbench.action.openSettings", "Cmd+,"),
+        cmd("Extensions", "workbench.view.extensions", "Cmd+Shift+X"),
+        cmd("Keyboard Shortcuts", "workbench.action.openGlobalKeybindings", ""),
+        cmd("Configure Snippets", "workbench.action.openSnippets", ""),
+        cmd("Tasks", "workbench.action.tasks.openUserTasks", ""),
+        sub("Themes", [
+          cmd("Color Theme", "workbench.action.selectTheme", ""),
+          cmd("File Icon Theme", "workbench.action.selectIconTheme", ""),
+          cmd("Product Icon Theme", "workbench.action.selectProductIconTheme", "")
+        ])
+      ]),
+      sep(),
+      role("Services", "services", ""),
+      sep(),
+      role("Hide " + name, "hide", ""),
+      role("", "hideOthers", ""),
+      role("", "unhide", ""),
+      sep(),
+      cmd("Quit " + name, "workbench.action.quit", "Cmd+Q")
+    ]),
+    sub("File", [
+      cmd("New Text File", "workbench.action.files.newUntitledFile", "Cmd+N"),
+      cmd("New File...", "welcome.showNewFileEntries", "Ctrl+Alt+Cmd+N"),
+      cmd("New Window", "workbench.action.newWindow", "Shift+Cmd+N"),
+      sep(),
+      cmd("Open...", "workbench.action.files.openFileFolder", "Cmd+O"),
+      cmd("Open Folder...", "workbench.action.files.openFolder", ""),
+      cmd("Open Workspace from File...", "workbench.action.openWorkspace", ""),
+      sub("Open Recent", [
+        cmd("Reopen Closed Editor", "workbench.action.reopenClosedEditor", "Shift+Cmd+T"),
+        sep(),
+        cmd("More...", "workbench.action.openRecent", "Ctrl+R")
+      ]),
+      sep(),
+      cmd("Add Folder to Workspace...", "workbench.action.addRootFolder", ""),
+      cmd("Save Workspace As...", "workbench.action.saveWorkspaceAs", ""),
+      cmd("Duplicate Workspace", "workbench.action.duplicateWorkspaceInNewWindow", ""),
+      sep(),
+      cmd("Save", "workbench.action.files.save", "Cmd+S"),
+      cmd("Save As...", "workbench.action.files.saveAs", "Shift+Cmd+S"),
+      cmd("Save All", "workbench.action.files.saveAll", "Alt+Cmd+S"),
+      sep(),
+      sub("Share", [cmd("Export Profile...", "workbench.profiles.actions.exportProfile", "")]),
+      sep(),
+      cmd("Auto Save", "workbench.action.toggleAutoSave", ""),
+      sep(),
+      cmd("Revert File", "workbench.action.files.revert", ""),
+      cmd("Close Editor", "workbench.action.closeActiveEditor", "Cmd+W"),
+      cmd("Close Folder", "workbench.action.closeFolder", ""),
+      cmd("Close Window", "workbench.action.closeWindow", "Shift+Cmd+W")
+    ]),
+    sub("Edit", [
+      cmd("Undo", "undo", "Cmd+Z"),
+      cmd("Redo", "redo", "Shift+Cmd+Z"),
+      sep(),
+      role("Cut", "cut", "Cmd+X"),
+      role("Copy", "copy", "Cmd+C"),
+      role("Paste", "paste", "Cmd+V"),
+      sep(),
+      cmd("Find", "actions.find", "Cmd+F"),
+      cmd("Replace", "editor.action.startFindReplaceAction", "Alt+Cmd+F"),
+      sep(),
+      cmd("Find in Files", "workbench.action.findInFiles", "Shift+Cmd+F"),
+      cmd("Replace in Files", "workbench.action.replaceInFiles", "Shift+Cmd+H"),
+      sep(),
+      cmd("Toggle Line Comment", "editor.action.commentLine", "Cmd+/"),
+      cmd("Toggle Block Comment", "editor.action.blockComment", "Shift+Alt+A"),
+      cmd("Emmet: Expand Abbreviation", "editor.emmet.action.expandAbbreviation", "")
+    ]),
+    sub("Selection", [
+      cmd("Select All", "editor.action.selectAll", "Cmd+A"),
+      cmd("Expand Selection", "editor.action.smartSelect.expand", "Ctrl+Shift+Cmd+Right"),
+      cmd("Shrink Selection", "editor.action.smartSelect.shrink", "Ctrl+Shift+Cmd+Left"),
+      sep(),
+      cmd("Copy Line Up", "editor.action.copyLinesUpAction", "Shift+Alt+Up"),
+      cmd("Copy Line Down", "editor.action.copyLinesDownAction", "Shift+Alt+Down"),
+      cmd("Move Line Up", "editor.action.moveLinesUpAction", "Alt+Up"),
+      cmd("Move Line Down", "editor.action.moveLinesDownAction", "Alt+Down"),
+      cmd("Duplicate Selection", "editor.action.duplicateSelection", ""),
+      sep(),
+      cmd("Add Cursor Above", "editor.action.insertCursorAbove", "Alt+Cmd+Up"),
+      cmd("Add Cursor Below", "editor.action.insertCursorBelow", "Alt+Cmd+Down"),
+      cmd("Add Cursors to Line Ends", "editor.action.insertCursorAtEndOfEachLineSelected", "Shift+Alt+I"),
+      cmd("Add Next Occurrence", "editor.action.addSelectionToNextFindMatch", "Cmd+D"),
+      cmd("Add Previous Occurrence", "editor.action.addSelectionToPreviousFindMatch", ""),
+      cmd("Select All Occurrences", "editor.action.selectHighlights", "Shift+Cmd+L"),
+      sep(),
+      cmd("Switch to Cmd+Click for Multi-Cursor", "workbench.action.toggleMultiCursorModifier", ""),
+      cmd("Column Selection Mode", "editor.action.toggleColumnSelection", "")
+    ]),
+    sub("View", [
+      cmd("Command Palette...", "workbench.action.showCommands", "Shift+Cmd+P"),
+      cmd("Open View...", "workbench.action.openView", ""),
+      sep(),
+      sub("Appearance", [
+        cmd("Full Screen", "workbench.action.toggleFullScreen", "Ctrl+Cmd+F"),
+        cmd("Zen Mode", "workbench.action.toggleZenMode", ""),
+        cmd("Centered Layout", "workbench.action.toggleCenteredLayout", ""),
+        sep(),
+        cmd("Menu Bar", "workbench.action.toggleMenuBar", ""),
+        cmd("Primary Side Bar", "workbench.action.toggleSidebarVisibility", "Cmd+B"),
+        cmd("Secondary Side Bar", "workbench.action.toggleAuxiliaryBar", "Alt+Cmd+B"),
+        cmd("Status Bar", "workbench.action.toggleStatusbarVisibility", ""),
+        cmd("Panel", "workbench.action.togglePanel", "Cmd+J"),
+        sep(),
+        cmd("Move Primary Side Bar Right", "workbench.action.toggleSidebarPosition", ""),
+        sep(),
+        cmd("Zoom In", "workbench.action.zoomIn", "Cmd+="),
+        cmd("Zoom Out", "workbench.action.zoomOut", "Cmd+-"),
+        cmd("Reset Zoom", "workbench.action.zoomReset", "")
+      ]),
+      sub("Editor Layout", [
+        cmd("Split Up", "workbench.action.splitEditorUp", ""),
+        cmd("Split Down", "workbench.action.splitEditorDown", ""),
+        cmd("Split Left", "workbench.action.splitEditorLeft", ""),
+        cmd("Split Right", "workbench.action.splitEditorRight", ""),
+        sep(),
+        cmd("Single", "workbench.action.editorLayoutSingle", ""),
+        cmd("Two Columns", "workbench.action.editorLayoutTwoColumns", "")
+      ]),
+      sep(),
+      cmd("Explorer", "workbench.view.explorer", "Shift+Cmd+E"),
+      cmd("Search", "workbench.view.search", "Shift+Cmd+F"),
+      cmd("Source Control", "workbench.view.scm", "Ctrl+Shift+G"),
+      cmd("Run", "workbench.view.debug", "Shift+Cmd+D"),
+      cmd("Extensions", "workbench.view.extensions", "Shift+Cmd+X"),
+      sep(),
+      cmd("Problems", "workbench.actions.view.problems", "Shift+Cmd+M"),
+      cmd("Output", "workbench.action.output.toggleOutput", "Shift+Cmd+U"),
+      cmd("Debug Console", "workbench.debug.action.toggleRepl", "Shift+Cmd+Y"),
+      cmd("Terminal", "workbench.action.terminal.toggleTerminal", "Ctrl+`"),
+      sep(),
+      cmd("Word Wrap", "editor.action.toggleWordWrap", "Alt+Z")
+    ]),
+    sub("Go", [
+      cmd("Back", "workbench.action.navigateBack", "Ctrl+-"),
+      cmd("Forward", "workbench.action.navigateForward", "Ctrl+Shift+-"),
+      cmd("Last Edit Location", "workbench.action.navigateToLastEditLocation", ""),
+      sep(),
+      sub("Switch Editor", [
+        cmd("Next Editor", "workbench.action.nextEditor", "Alt+Cmd+Right"),
+        cmd("Previous Editor", "workbench.action.previousEditor", "Alt+Cmd+Left")
+      ]),
+      sep(),
+      cmd("Go to File...", "workbench.action.quickOpen", "Cmd+P"),
+      cmd("Go to Symbol in Workspace...", "workbench.action.showAllSymbols", "Cmd+T"),
+      sep(),
+      cmd("Go to Symbol in Editor...", "workbench.action.gotoSymbol", "Shift+Cmd+O"),
+      cmd("Go to Definition", "editor.action.revealDefinition", "F12"),
+      cmd("Go to References", "editor.action.goToReferences", "Shift+F12"),
+      sep(),
+      cmd("Go to Line/Column...", "workbench.action.gotoLine", "Ctrl+G"),
+      cmd("Go to Bracket", "editor.action.jumpToBracket", "Shift+Cmd+\\"),
+      sep(),
+      cmd("Next Problem", "editor.action.marker.nextInFiles", "F8"),
+      cmd("Previous Problem", "editor.action.marker.prevInFiles", "Shift+F8")
+    ]),
+    sub("Run", [
+      cmd("Start Debugging", "workbench.action.debug.start", "F5"),
+      cmd("Run Without Debugging", "workbench.action.debug.run", "Ctrl+F5"),
+      cmd("Stop Debugging", "workbench.action.debug.stop", "Shift+F5"),
+      cmd("Restart Debugging", "workbench.action.debug.restart", "Shift+Cmd+F5"),
+      sep(),
+      cmd("Open Configurations", "workbench.action.debug.configure", ""),
+      cmd("Add Configuration...", "debug.addConfiguration", ""),
+      sep(),
+      cmd("Toggle Breakpoint", "editor.debug.action.toggleBreakpoint", "F9")
+    ]),
+    sub("Terminal", [
+      cmd("New Terminal", "workbench.action.terminal.new", "Ctrl+Shift+`"),
+      cmd("Split Terminal", "workbench.action.terminal.split", "Cmd+\\"),
+      sep(),
+      cmd("Run Task...", "workbench.action.tasks.runTask", ""),
+      cmd("Run Build Task...", "workbench.action.tasks.build", "Shift+Cmd+B"),
+      cmd("Run Active File", "workbench.action.terminal.runActiveFile", ""),
+      cmd("Run Selected Text", "workbench.action.terminal.runSelectedText", ""),
+      sep(),
+      cmd("Configure Tasks...", "workbench.action.tasks.configureTaskRunner", "")
+    ]),
+    sub("Window", [
+      role("Minimize", "minimize", "Cmd+M"),
+      role("Zoom", "zoom", ""),
+      sep(),
+      role("Bring All to Front", "front", "")
+    ]),
+    sub("Help", [
+      cmd("Welcome", "workbench.action.openWalkthrough", ""),
+      cmd("Show All Commands", "workbench.action.showCommands", "Shift+Cmd+P"),
+      cmd("Documentation", "workbench.action.openDocumentationUrl", ""),
+      cmd("Show Release Notes", "update.showCurrentReleaseNotes", ""),
+      sep(),
+      cmd("Keyboard Shortcuts Reference", "workbench.action.keybindingsReference", "Cmd+K Cmd+R"),
+      sep(),
+      cmd("Toggle Developer Tools", "workbench.action.toggleDevTools", "Alt+Cmd+I"),
+      cmd("Open Process Explorer", "workbench.action.openProcessExplorer", "")
+    ])
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(toTemplate(bar, send)));
+}
+
+// Native context menus for the renderer (menu.popup): resolves with the chosen item id, or
+// null when the menu closes without a choice.
+JsValue withClicks(JsValue items, func(string)->void choose) {
+  JsValue[] out = [];
+  int n = items.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue it = items[i];
+    JsValue copy = globalThis.Object.assign(object {}, it);
+    if (it.submenu.truthy()) {
+      globalThis.Reflect.set(copy, "submenu", withClicks(it.submenu, choose));
+    } else if (it.id is string) {
+      string id = it.id as string;
+      globalThis.Reflect.set(copy, "click", () => { choose(id); });
+    }
+    out.push(copy);
+  }
+  return out as JsValue;
+}
+
+export void registerContextMenu() {
+  ipcMain.handle("menu.popup", (JsValue event, JsValue arg) => {
+    JsValue win = BrowserWindow.fromWebContents(event.sender);
+    JsValue P = globalThis.Promise;
+    return new P((JsValue resolve, JsValue reject) => {
+      bool done = false;
+      JsValue template = withClicks(arg.items, (string id) => {
+        if (!done) {
+          done = true;
+          resolve(id);
+        }
+      });
+      JsValue menu = Menu.buildFromTemplate(template);
+      menu.popup(object {
+        window: win,
+        x: arg.x,
+        y: arg.y,
+        callback: () => {
+          setTimeout(() => {
+            if (!done) {
+              done = true;
+              resolve(null as JsValue);
+            }
+          }, 30);
+        }
+      });
+    });
+  });
+}

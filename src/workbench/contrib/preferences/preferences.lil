@@ -1,0 +1,5 @@
+// Settings and Keyboard Shortcuts editors (vs/workbench/contrib/preferences).
+// Placeholder until its owner implements it.
+
+export void registerPreferences() {
+}

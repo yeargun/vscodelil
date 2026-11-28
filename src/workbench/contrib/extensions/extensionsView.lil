@@ -1,0 +1,5 @@
+// Extensions view (vs/workbench/contrib/extensions).
+// Placeholder until its owner implements it.
+
+export void registerExtensions() {
+}

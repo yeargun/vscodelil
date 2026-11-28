@@ -1,0 +1,5 @@
+// Source Control view (vs/workbench/contrib/scm + extensions/git).
+// Placeholder until its owner implements it.
+
+export void registerScm() {
+}

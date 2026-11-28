@@ -1,0 +1,42 @@
+{
+ "Dark 2026": {
+  "file": "defaults-themes-2026-dark-json.css",
+  "themeClass": "vscode-theme-defaults-themes-2026-dark-json"
+ },
+ "Light 2026": {
+  "file": "defaults-themes-2026-light-json.css",
+  "themeClass": "vscode-theme-defaults-themes-2026-light-json"
+ },
+ "Dark Modern": {
+  "file": "defaults-themes-dark_modern-json.css",
+  "themeClass": "vscode-theme-defaults-themes-dark_modern-json"
+ },
+ "Light Modern": {
+  "file": "defaults-themes-light_modern-json.css",
+  "themeClass": "vscode-theme-defaults-themes-light_modern-json"
+ },
+ "Dark+": {
+  "file": "defaults-themes-dark_plus-json.css",
+  "themeClass": "vscode-theme-defaults-themes-dark_plus-json"
+ },
+ "Light+": {
+  "file": "defaults-themes-light_plus-json.css",
+  "themeClass": "vscode-theme-defaults-themes-light_plus-json"
+ },
+ "Visual Studio Dark": {
+  "file": "defaults-themes-dark_vs-json.css",
+  "themeClass": "vscode-theme-defaults-themes-dark_vs-json"
+ },
+ "Visual Studio Light": {
+  "file": "defaults-themes-light_vs-json.css",
+  "themeClass": "vscode-theme-defaults-themes-light_vs-json"
+ },
+ "Default High Contrast": {
+  "file": "defaults-themes-hc_black-json.css",
+  "themeClass": "vscode-theme-defaults-themes-hc_black-json"
+ },
+ "Default High Contrast Light": {
+  "file": "defaults-themes-hc_light-json.css",
+  "themeClass": "vscode-theme-defaults-themes-hc_light-json"
+ }
+}

@@ -1,0 +1,5 @@
+// Explorer view container: Explorer, Outline, Timeline (vs/workbench/contrib/files).
+// Placeholder until its owner implements it.
+
+export void registerExplorer() {
+}

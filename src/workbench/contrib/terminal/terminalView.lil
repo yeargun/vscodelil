@@ -1,0 +1,5 @@
+// Terminal panel (vs/workbench/contrib/terminal).
+// Placeholder until its owner implements it.
+
+export void registerTerminal() {
+}

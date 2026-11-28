@@ -1,0 +1,112 @@
+// The renderer's channel to the main process. The preload script (src/main/preload.lil)
+// exposes `window.vscodeHost` through contextBridge; every native operation goes through it.
+
+extern class Host {
+  Task<JsValue> invoke(string channel, JsValue arg);
+  void on(string channel, func(JsValue)->void cb);
+  void send(string channel, JsValue arg);
+  string platform;
+  string homeDir;
+  JsValue argv;
+}
+extern Host vscodeHost;
+
+export Task<JsValue> invoke(string channel, JsValue arg) {
+  return vscodeHost.invoke(channel, arg);
+}
+
+export void onHost(string channel, func(JsValue)->void cb) {
+  vscodeHost.on(channel, cb);
+}
+
+export void sendHost(string channel, JsValue arg) {
+  vscodeHost.send(channel, arg);
+}
+
+export string homeDir() {
+  return vscodeHost.homeDir;
+}
+
+export string hostPlatform() {
+  return vscodeHost.platform;
+}
+
+export bool isMac() {
+  return vscodeHost.platform == "darwin";
+}
+
+// ---- typed file system ---------------------------------------------------------------
+
+export class FileStat {
+  string name;
+  string path;
+  bool isDirectory;
+  bool isSymlink;
+  float size;
+  float mtime;
+  init(string name, string path, bool isDirectory, bool isSymlink, float size, float mtime) {
+    this.name = name;
+    this.path = path;
+    this.isDirectory = isDirectory;
+    this.isSymlink = isSymlink;
+    this.size = size;
+    this.mtime = mtime;
+  }
+}
+
+FileStat statFrom(JsValue v) {
+  return new FileStat(v.name as string, v.path as string, v.isDirectory as bool, v.isSymlink as bool, v.size as float, v.mtime as float);
+}
+
+export async FileStat[] readDir(string path) {
+  JsValue r = await invoke("fs.readDir", path);
+  FileStat[] out = [];
+  int n = r.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    out.push(statFrom(r[i]));
+  }
+  return out;
+}
+
+export async FileStat? stat(string path) {
+  JsValue r = await invoke("fs.stat", path);
+  if (!r.truthy()) {
+    return null;
+  }
+  return statFrom(r);
+}
+
+export async string readFile(string path) {
+  JsValue r = await invoke("fs.readFile", path);
+  return r as string;
+}
+
+export async bool writeFile(string path, string content) {
+  JsValue r = await invoke("fs.writeFile", object { path: path, content: content });
+  return r.truthy();
+}
+
+export async bool mkdir(string path) {
+  JsValue r = await invoke("fs.mkdir", path);
+  return r.truthy();
+}
+
+export async bool rename(string from, string to) {
+  JsValue r = await invoke("fs.rename", object { from: from, to: to });
+  return r.truthy();
+}
+
+export async bool trash(string path) {
+  JsValue r = await invoke("fs.trash", path);
+  return r.truthy();
+}
+
+export async bool copyPath(string from, string to) {
+  JsValue r = await invoke("fs.copy", object { from: from, to: to });
+  return r.truthy();
+}
+
+// Watches a folder tree; the main process sends "fs.changed" with { path, kind }.
+export void watchFolder(string path) {
+  sendHost("fs.watch", path);
+}

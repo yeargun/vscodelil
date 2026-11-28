@@ -1,0 +1,62 @@
+// Marker service (vs/platform/markers): problems per owner and file. The editor feeds
+// monaco's diagnostics in; the Problems view and the status bar read them.
+
+import { Signal } from "vscode-base/src/common/event";
+
+export class Marker {
+  string resource;          // absolute path
+  string owner;             // e.g. "typescript", "json"
+  int severity;             // 8 error, 4 warning, 2 info, 1 hint (monaco MarkerSeverity)
+  string message;
+  string source = "";
+  string code = "";
+  int line;
+  int column;
+  int endLine;
+  int endColumn;
+  init(string resource, string owner, int severity, string message, int line, int column, int endLine, int endColumn) {
+    this.resource = resource;
+    this.owner = owner;
+    this.severity = severity;
+    this.message = message;
+    this.line = line;
+    this.column = column;
+    this.endLine = endLine;
+    this.endColumn = endColumn;
+  }
+}
+
+Map<string, Marker[]> byKey = new Map();    // owner + "\n" + resource
+export Signal onDidChangeMarkers = new Signal();
+
+export void setMarkers(string owner, string resource, Marker[] markers) {
+  string key = owner + "\n" + resource;
+  if (markers.length == 0) {
+    byKey.delete(key);
+  } else {
+    byKey.set(key, markers);
+  }
+  onDidChangeMarkers.fire();
+}
+
+export Marker[] allMarkers() {
+  Marker[] out = [];
+  for (string mk, Marker[] list of byKey) {
+    for (Marker m of list) {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+export int countSeverity(int severity) {
+  int n = 0;
+  for (string mk, Marker[] list of byKey) {
+    for (Marker m of list) {
+      if (m.severity == severity) {
+        n = n + 1;
+      }
+    }
+  }
+  return n;
+}

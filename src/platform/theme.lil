@@ -1,0 +1,101 @@
+// Colour themes (vs/workbench/services/themes). Each theme is the stylesheet VS Code
+// generates for it (workbench colours as --vscode-* variables plus theming rules), a
+// workbench class, and the editor's token theme.
+
+import { HTMLElement, document } from "vscode-base/src/browser/dom";
+import { Emitter } from "vscode-base/src/common/event";
+import { getMonaco, themeTable } from "../lib/monaco";
+
+
+export class ColorTheme {
+  string label;
+  string file;
+  string themeClass;
+  string base;          // "vs-dark" | "vs" | "hc-black" | "hc-light"
+  JsValue editorTheme;
+  init(string label, string file, string themeClass, string base, JsValue editorTheme) {
+    this.label = label;
+    this.file = file;
+    this.themeClass = themeClass;
+    this.base = base;
+    this.editorTheme = editorTheme;
+  }
+  bool isDark() {
+    return this.base == "vs-dark" || this.base == "hc-black";
+  }
+  string monacoName() {
+    return "vscode-" + this.themeClass;
+  }
+}
+
+export ColorTheme[] colorThemes = loadThemes();
+ColorTheme current = colorThemes[0];
+HTMLElement? workbenchRoot = null;
+bool editorThemesDefined = false;
+export Emitter<ColorTheme> onDidColorThemeChange = new Emitter();
+
+ColorTheme[] loadThemes() {
+  ColorTheme[] list = [];
+  JsValue themes = themeTable();
+  int n = themes.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue t = themes[i];
+    list.push(new ColorTheme(t.label as string, t.file as string, t.themeClass as string, t.base as string, t.editorTheme));
+  }
+  return list;
+}
+
+export ColorTheme currentTheme() {
+  return current;
+}
+
+export ColorTheme? findTheme(string label) {
+  for (ColorTheme t of colorThemes) {
+    if (t.label == label) {
+      return t;
+    }
+  }
+  return null;
+}
+
+export void attachWorkbench(HTMLElement root) {
+  workbenchRoot = root;
+}
+
+// Defines every theme in the editor runtime once it is ready.
+export void defineEditorThemes() {
+  for (ColorTheme t of colorThemes) {
+    if (t.editorTheme.truthy()) {
+      getMonaco().editor.defineTheme(t.monacoName(), t.editorTheme);
+    }
+  }
+  editorThemesDefined = true;
+  getMonaco().editor.setTheme(current.monacoName());
+}
+
+export void applyTheme(ColorTheme theme) {
+  ColorTheme previous = current;
+  current = theme;
+  HTMLElement? link = document.getElementById("vscode-theme-css");
+  if (link != null) {
+    link.setAttribute("href", "themes/" + theme.file);
+  }
+  HTMLElement? root = workbenchRoot;
+  if (root != null) {
+    root.classList.remove(previous.base);
+    root.classList.remove(previous.themeClass);
+    root.classList.add(theme.base);
+    root.classList.add(theme.themeClass);
+  }
+  document.body.classList.remove(previous.base);
+  document.body.classList.add(theme.base);
+  if (editorThemesDefined) {
+    getMonaco().editor.setTheme(theme.monacoName());
+  }
+  onDidColorThemeChange.fire(theme);
+}
+
+// Theme as a CSS colour variable reference, e.g. color("sideBar.background").
+export string color(string id) {
+  return "var(--vscode-" + id.replace(new Regex("\\.", "g"), "-") + ")";
+}

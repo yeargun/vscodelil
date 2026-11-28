@@ -1,0 +1,3 @@
+# Code - LilScript: the app. Libraries it shares with other programs are packages of their own.
+[dependencies]
+vscode-base = { path = "../vscode-baselil", version = "^1.149", abi = 1 }

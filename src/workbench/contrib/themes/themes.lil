@@ -1,0 +1,5 @@
+// Color theme picker and theme commands (vs/workbench/contrib/themes).
+// Placeholder until its owner implements it.
+
+export void registerThemes() {
+}

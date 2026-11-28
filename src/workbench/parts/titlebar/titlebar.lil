@@ -1,0 +1,5 @@
+// Title bar: command center, navigation, layout controls (vs/workbench/browser/parts/titlebar).
+// Placeholder until its owner implements it.
+
+export void createTitlebar() {
+}

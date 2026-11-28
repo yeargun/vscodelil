@@ -1,0 +1,36 @@
+// The open workspace (vs/platform/workspace): one folder or none, plus app paths.
+
+import { invoke } from "../../base/host";
+import { basename } from "vscode-base/src/common/strings";
+import { Signal } from "vscode-base/src/common/event";
+import { setContext, setContextBool } from "../../platform/commands";
+
+export class Workspace {
+  string folder = "";
+  string name = "";
+  string home = "";
+  string appRoot = "";
+  string userData = "";
+  string version = "1.149.0";
+}
+
+export Workspace workspace = new Workspace();
+export Signal onDidChangeWorkspace = new Signal();
+
+export async bool loadWorkspace() {
+  JsValue w = await invoke("workspace.get", null as JsValue);
+  workspace.folder = w.folder as string;
+  workspace.home = w.home as string;
+  workspace.appRoot = w.appRoot as string;
+  workspace.userData = w.userData as string;
+  workspace.version = w.version as string;
+  workspace.name = if (workspace.folder.length > 0) { basename(workspace.folder) } else { "" };
+  setContextBool("workspaceFolderCount", workspace.folder.length > 0);
+  setContext("workbenchState", if (workspace.folder.length > 0) { "folder" } else { "empty" });
+  onDidChangeWorkspace.fire();
+  return true;
+}
+
+export bool hasFolder() {
+  return workspace.folder.length > 0;
+}

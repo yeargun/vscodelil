@@ -1,0 +1,19 @@
+{
+  "name": "vscodelil",
+  "productName": "Code - LilScript",
+  "version": "1.149.0",
+  "description": "Visual Studio Code re-implemented in LilScript",
+  "private": true,
+  "main": "out/main.js",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/build.mjs && electron .",
+    "test:e2e": "node test/e2e.mjs",
+    "package": "node scripts/package.mjs"
+  },
+  "devDependencies": {
+    "electron": "43.8.12",
+    "@vscode/codicons": "0.0.46-51"
+  }
+}

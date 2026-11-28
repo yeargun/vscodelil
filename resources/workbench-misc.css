@@ -1,0 +1,262 @@
+
+
+
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion {
+		animation: none;
+		box-shadow: none;
+		overflow: visible;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion > .monaco-scrollable-element {
+		animation: context-view-menu-motion-open 250ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+		box-shadow: var(--vscode-context-view-menu-motion-shadow);
+		transform-origin: top left;
+		will-change: opacity;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.right > .monaco-scrollable-element {
+		transform-origin: top right;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.top > .monaco-scrollable-element {
+		transform-origin: bottom left;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.top.right > .monaco-scrollable-element {
+		transform-origin: bottom right;
+	}
+
+	.modern-ui.monaco-enable-motion .context-view.context-view-menu-motion.context-view-menu-motion-closing > .monaco-scrollable-element {
+		animation: context-view-menu-motion-close var(--vscode-context-view-close-animation-duration) cubic-bezier(0.22, 1, 0.36, 1) both;
+		pointer-events: none;
+	}
+
+	@keyframes context-view-menu-motion-open {
+		from, to {
+			--vscode-context-view-menu-motion-backdrop-opacity: 100%;
+		}
+
+		0% {
+			opacity: 0;
+			transform: scale(0.97);
+		}
+
+		100% {
+			opacity: 1;
+			transform: scale(1);
+		}
+	}
+
+	@keyframes context-view-menu-motion-close {
+		from, to {
+			--vscode-context-view-menu-motion-backdrop-opacity: 100%;
+		}
+
+		0% {
+			opacity: var(--vscode-context-view-menu-motion-close-start-opacity, 1);
+			transform: var(--vscode-context-view-menu-motion-close-start-transform, scale(1));
+		}
+
+		100% {
+			opacity: 0;
+			transform: scale(0.99);
+		}
+	}
+.monaco-workbench .terminal-tab.codicon-terminal::before
+							{content: '\ea85' !important; font-family: 'codicon' !important;}.monaco-workbench .show-file-icons .file-icon.terminal-tab::before { color: #292929; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiBlack::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiBlack::before{ color: #292929 !important; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiRed::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiRed::before{ color: #cd3131 !important; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiGreen::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiGreen::before{ color: #136c13 !important; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiYellow::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiYellow::before{ color: #949800 !important; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiBlue::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiBlue::before{ color: #0451a5 !important; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiMagenta::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiMagenta::before{ color: #bc05bc !important; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiCyan::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiCyan::before{ color: #0598bc !important; }.monaco-workbench .show-file-icons .predefined-file-icon.terminal-tab.terminal-icon-terminal_ansiWhite::before,.monaco-workbench .show-file-icons .file-icon.terminal-tab.terminal-icon-terminal_ansiWhite::before{ color: #555555 !important; }
+
+			.monaco-workbench {
+				--vscode-sash-size: 4px;
+				--vscode-sash-hover-size: 4px;
+			}
+		
+
+			.monaco-editor .dirty-diff-added,
+			.monaco-editor .dirty-diff-modified {
+				border-left-width:3px;
+			}
+			.monaco-editor .dirty-diff-added.pattern,
+			.monaco-editor .dirty-diff-added.pattern:before,
+			.monaco-editor .dirty-diff-modified.pattern,
+			.monaco-editor .dirty-diff-modified.pattern:before {
+				background-size: 3px 3px;
+			}
+			.monaco-editor .dirty-diff-added,
+			.monaco-editor .dirty-diff-modified,
+			.monaco-editor .dirty-diff-deleted {
+				opacity: 1;
+			}
+		
+
+
+				.monaco-editor .dirty-diff-glyph {
+					cursor: pointer;
+				}
+
+				.monaco-editor .margin-view-overlays .dirty-diff-glyph:hover::before {
+					height: 100%;
+					width: 6px;
+					left: -6px;
+				}
+
+				.monaco-editor .margin-view-overlays .dirty-diff-deleted:hover::after {
+					bottom: 0;
+					border-top-width: 0;
+					border-bottom-width: 0;
+				}
+			
+
+.monaco-editor .ghost-text-decoration,
+.monaco-editor .ghost-text-decoration-preview,
+.monaco-editor .ghost-text {
+	font-family: default;
+}
+
+.monaco-editor .ghost-text-decoration,
+.monaco-editor .ghost-text-decoration-preview,
+.monaco-editor .ghost-text {
+	font-family: default;
+}
+.monaco-list.list_id_14 .monaco-list-rows { background: var(--vscode-editor-background); }
+.monaco-list.list_id_14:focus .monaco-list-row.focused { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_14:focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_14:focus .monaco-list-row.focused { color: var(--vscode-settings-settingsHeaderHoverForeground); }
+.monaco-list.list_id_14:focus .monaco-list-row.selected { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_14:focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_14:focus .monaco-list-row.selected { color: var(--vscode-settings-headerForeground); }
+.monaco-list.list_id_14:focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }
+
+				.monaco-drag-image.list_id_14,
+				.monaco-list.list_id_14:focus .monaco-list-row.selected.focused { background-color: var(--vscode-editor-background); }
+			
+
+				.monaco-drag-image.list_id_14,
+				.monaco-list.list_id_14:focus .monaco-list-row.selected.focused { color: var(--vscode-settings-headerForeground); }
+			
+.monaco-list.list_id_14 .monaco-list-row.focused .codicon { color:  var(--vscode-list-inactiveSelectionIconForeground); }
+.monaco-list.list_id_14 .monaco-list-row.focused { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_14 .monaco-list-row.focused:is(:hover, .hovered) { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_14 .monaco-list-row.selected { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_14 .monaco-list-row.selected:is(:hover, .hovered) { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_14 .monaco-list-row.selected { color: var(--vscode-settings-headerForeground); }
+.monaco-list.list_id_14:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_14:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { color:  var(--vscode-settings-settingsHeaderHoverForeground); }
+.monaco-list.list_id_14:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-focusBorder))); outline-offset: -1px;}
+
+				.monaco-drag-image.list_id_14,
+				.monaco-list.list_id_14:focus .monaco-list-row.focused,
+				.context-menu-visible .monaco-list.list_id_14.last-focused .monaco-list-row.focused { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+			
+.monaco-list.list_id_14 .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-editor-background)); outline-offset: -1px; }
+.monaco-list.list_id_14 .monaco-list-row.selected { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+.monaco-list.list_id_14 .monaco-list-row.focused { outline: 1px dotted var(--vscode-editor-background); outline-offset: -1px; }
+.monaco-list.list_id_14 .monaco-list-row:is(:hover, .hovered) { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+
+				.monaco-list.list_id_14.drop-target,
+				.monaco-list.list_id_14 .monaco-list-rows.drop-target,
+				.monaco-list.list_id_14 .monaco-list-row.drop-target { background-color: var(--vscode-list-dropBackground) !important; color: inherit !important; }
+			
+
+			.monaco-list.list_id_14 .monaco-list-rows.drop-target-before .monaco-list-row:first-child::before,
+			.monaco-list.list_id_14 .monaco-list-row.drop-target-before::before {
+				content: ""; position: absolute; top: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+			.monaco-list.list_id_14 .monaco-list-rows.drop-target-after .monaco-list-row:last-child::after,
+			.monaco-list.list_id_14 .monaco-list-row.drop-target-after::after {
+				content: ""; position: absolute; bottom: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+				.monaco-table > .monaco-split-view2,
+				.monaco-table > .monaco-split-view2 .monaco-sash.vertical::before,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: var(--vscode-tree-tableColumnsBorder);
+				}
+
+				.monaco-enable-motion .monaco-table > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: transparent;
+				}
+			
+
+				.monaco-table .monaco-list-row[data-parity=odd]:not(.focused):not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(:focus) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(.focused) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr {
+					background-color: var(--vscode-tree-tableOddRowsBackground);
+				}
+			
+.monaco-list.list_id_15 .monaco-list-rows { background: var(--vscode-editor-background); }
+.monaco-list.list_id_15:focus .monaco-list-row.focused { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_15:focus .monaco-list-row.focused:is(:hover, .hovered) { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_15:focus .monaco-list-row.focused { color: var(--vscode-foreground); }
+.monaco-list.list_id_15:focus .monaco-list-row.selected { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_15:focus .monaco-list-row.selected:is(:hover, .hovered) { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_15:focus .monaco-list-row.selected { color: var(--vscode-foreground); }
+.monaco-list.list_id_15:focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }
+
+				.monaco-drag-image.list_id_15,
+				.monaco-list.list_id_15:focus .monaco-list-row.selected.focused { background-color: var(--vscode-editor-background); }
+			
+
+				.monaco-drag-image.list_id_15,
+				.monaco-list.list_id_15:focus .monaco-list-row.selected.focused { color: var(--vscode-foreground); }
+			
+.monaco-list.list_id_15 .monaco-list-row.focused .codicon { color:  var(--vscode-list-inactiveSelectionIconForeground); }
+.monaco-list.list_id_15 .monaco-list-row.focused { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_15 .monaco-list-row.focused:is(:hover, .hovered) { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_15 .monaco-list-row.selected { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_15 .monaco-list-row.selected:is(:hover, .hovered) { background-color:  var(--vscode-editor-background); }
+.monaco-list.list_id_15 .monaco-list-row.selected { color: var(--vscode-foreground); }
+.monaco-list.list_id_15:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { background-color: var(--vscode-editor-background); }
+.monaco-list.list_id_15:not(.drop-target):not(.dragging) .monaco-list-row:is(:hover, .hovered):not(.selected):not(.focused) { color:  var(--vscode-foreground); }
+.monaco-list.list_id_15:focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-editor-background))); outline-offset: -1px;}
+
+				.monaco-drag-image.list_id_15,
+				.monaco-list.list_id_15:focus .monaco-list-row.focused,
+				.context-menu-visible .monaco-list.list_id_15.last-focused .monaco-list-row.focused { outline: 1px solid var(--vscode-editor-background); outline-offset: -1px; }
+			
+.monaco-list.list_id_15 .monaco-list-row.focused.selected { outline: 1px dotted var(--vscode-contrastActiveBorder, var(--vscode-editor-background)); outline-offset: -1px; }
+.monaco-list.list_id_15 .monaco-list-row.selected { outline: 1px dotted var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+.monaco-list.list_id_15 .monaco-list-row.focused { outline: 1px dotted var(--vscode-editor-background); outline-offset: -1px; }
+.monaco-list.list_id_15 .monaco-list-row:is(:hover, .hovered) { outline: 1px dashed var(--vscode-editor-background); outline-offset: -1px; }
+
+				.monaco-list.list_id_15.drop-target,
+				.monaco-list.list_id_15 .monaco-list-rows.drop-target,
+				.monaco-list.list_id_15 .monaco-list-row.drop-target { background-color: var(--vscode-list-dropBackground) !important; color: inherit !important; }
+			
+
+			.monaco-list.list_id_15 .monaco-list-rows.drop-target-before .monaco-list-row:first-child::before,
+			.monaco-list.list_id_15 .monaco-list-row.drop-target-before::before {
+				content: ""; position: absolute; top: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+			.monaco-list.list_id_15 .monaco-list-rows.drop-target-after .monaco-list-row:last-child::after,
+			.monaco-list.list_id_15 .monaco-list-row.drop-target-after::after {
+				content: ""; position: absolute; bottom: 0px; left: 0px; width: 100%; height: 1px;
+				background-color: var(--vscode-list-dropBetweenBackground);
+			}
+
+				.monaco-table > .monaco-split-view2,
+				.monaco-table > .monaco-split-view2 .monaco-sash.vertical::before,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table:hover > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: var(--vscode-tree-tableColumnsBorder);
+				}
+
+				.monaco-enable-motion .monaco-table > .monaco-split-view2,
+				.monaco-enable-motion .monaco-table > .monaco-split-view2 .monaco-sash.vertical::before {
+					border-color: transparent;
+				}
+			
+
+				.monaco-table .monaco-list-row[data-parity=odd]:not(.focused):not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(:focus) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr,
+				.monaco-table .monaco-list:not(.focused) .monaco-list-row[data-parity=odd].focused:not(.selected):not(:hover) .monaco-table-tr {
+					background-color: var(--vscode-tree-tableOddRowsBackground);
+				}
+			
