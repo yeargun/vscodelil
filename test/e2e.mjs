@@ -348,7 +348,46 @@ try {
     assert.equal(res.list3.some((e) => e.id === "itslil.e2e-sample"), false, "extension removed after uninstall");
   });
 
-  await test("15. Zen Mode toggle & clean restore + zero console errors", async () => {
+  await test("15. TextMate + Oniguruma WASM syntax highlighting & Markdown Preview", async () => {
+    await c.eval(`vscodelilCommand("vscode.open", { resource: ${JSON.stringify(join(ws, "src/math.ts"))}, preview: false })`);
+    await c.waitFor(`!!document.getElementById("vscodelil-tm-colors")`, 8000);
+    await c.waitFor(`document.querySelectorAll(".part.editor .view-line span[class*='mtk']").length >= 5`, 8000);
+    const tmInfo = await c.eval(`(() => {
+      const styleLen = document.getElementById("vscodelil-tm-colors")?.textContent?.length ?? 0;
+      const spans = [...document.querySelectorAll(".part.editor .view-line span")];
+      const numericMtk = spans.filter(s => /\\bmtk\\d+\\b/.test(s.className)).length;
+      return { styleLen, totalSpans: spans.length, numericMtk, hasFastPaint: typeof globalThis.__vscodelilPaintEditor === "function" };
+    })()`);
+    assert.equal(tmInfo.hasFastPaint, true, "fastPaint hook installed");
+    assert.ok(tmInfo.styleLen > 100, `TextMate theme CSS rules injected (${tmInfo.styleLen} chars)`);
+    assert.ok(tmInfo.numericMtk >= 3, `TextMate .mtk<N> tokens rendered (${tmInfo.numericMtk} spans)`);
+    await c.eval(`vscodelilCommand("vscode.open", { resource: ${JSON.stringify(join(ws, "README.md"))}, preview: false })`);
+    await c.waitFor(`document.querySelector(".tabs-container .tab.active")?.textContent?.includes("README.md")`, 5000);
+    await c.eval(`vscodelilCommand("markdown.showPreviewToSide", null)`);
+    await c.waitFor(`!!document.querySelector(".vscodelil-markdown-preview h1, .vscodelil-markdown-preview p")`, 8000);
+    const mdHtml = await c.eval(`document.querySelector(".vscodelil-markdown-preview")?.innerHTML ?? ""`);
+    assert.ok(mdHtml.length > 10, `Markdown preview rendered HTML (${mdHtml.length} chars)`);
+    await c.eval(`vscodelilCommand("workbench.action.editorLayoutSingle", null)`);
+    await c.eval(`vscodelilCommand("workbench.action.closeActiveEditor", null)`);
+  });
+
+  await test("16. Real Extension Host + plain JS require('vscode') extension (command, statusbar, diagnostics, webview)", async () => {
+    await c.waitFor(`(async () => { const s = await vscodeHost.invoke("extHost.status", null); return !!(s && s.running); })()`, 8000);
+    const status = await c.eval(`vscodeHost.invoke("extHost.status", null)`);
+    assert.equal(status.running, true, "Extension Host child process running");
+    await c.eval(`vscodelilCommand("lilscript.hello", null)`);
+    await c.waitFor(`document.querySelector(".part.statusbar")?.textContent?.includes("LilScript JS")`, 8000);
+    await c.eval(`vscodelilCommand("lilscript.diagnose", null)`);
+    await c.waitFor(`document.getElementById("status.problems")?.textContent?.includes("1")`, 8000);
+    await c.eval(`vscodelilCommand("workbench.panel.markers", null)`);
+    await c.waitFor(`document.querySelector("#workbench\\\\.panel\\\\.markers")?.textContent?.includes("Sample Warning")`, 6000);
+    await c.eval(`vscodelilCommand("workbench.action.closePanel", null)`);
+    await c.eval(`vscodelilCommand("lilscript.webviewDemo", null)`);
+    await c.waitFor(`!!document.querySelector("iframe[sandbox*='allow-scripts']")`, 8000);
+    await c.eval(`vscodelilCommand("workbench.action.closeActiveEditor", null)`);
+  });
+
+  await test("17. Zen Mode toggle & clean restore + zero console errors", async () => {
     await c.eval(`vscodelilCommand("workbench.action.toggleZenMode", null)`);
     await c.waitFor(`document.querySelector(".monaco-workbench")?.classList.contains("zen-mode")`);
     await c.eval(`vscodelilCommand("workbench.action.toggleZenMode", null)`);

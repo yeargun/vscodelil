@@ -1,0 +1,92 @@
+// Dynamic browser/Electron loader for @itslil/vscode-textmate and @itslil/vscode-oniguruma
+// (plus onig.wasm). Delivered under lib/textmate/ and lib/oniguruma/ next to workbench.js,
+// loaded lazily via native ES dynamic import so bundling does not reorder top-level imports
+// and both Electron (vscode-file://) and Browser (http://) resolve assets identically.
+
+import { document } from "vscode-base/src/browser/dom";
+
+extern JsValue globalThis;
+
+class TextMateRuntimeState {
+  JsValue tmMod = null as JsValue;
+  JsValue onigMod = null as JsValue;
+  bool loaded = false;
+  Task<JsValue>? pending = null;
+}
+
+TextMateRuntimeState runtimeState = new TextMateRuntimeState();
+
+JsValue dynamicImport(string url) {
+  JsValue fn = JS.construct(globalThis.Function, "u", "return import(u)");
+  return fn(url);
+}
+
+string resolveAssetUrl(string relativePath) {
+  JsValue base = (document as JsValue).baseURI;
+  JsValue u = JS.construct(globalThis.URL, relativePath, base);
+  return u.href as string;
+}
+
+JsValue fetchWasmBuffer(string relativePath) {
+  string url = resolveAssetUrl(relativePath);
+  return globalThis.fetch(url).then((JsValue resp) => {
+    if (!resp.ok.truthy()) {
+      throw JS.construct(globalThis.Error, "Failed to fetch " + relativePath + " (" + (resp.status as JsValue as string) + ")");
+    }
+    return resp.arrayBuffer();
+  });
+}
+
+export Task<JsValue> loadTextMateRuntime() {
+  if (runtimeState.loaded) {
+    return globalThis.Promise.resolve(object {
+      tm: runtimeState.tmMod,
+      onig: runtimeState.onigMod
+    }) as JsValue as Task<JsValue>;
+  }
+  Task<JsValue>? existing = runtimeState.pending;
+  if (existing != null) {
+    return existing;
+  }
+
+  TextMateRuntimeState st = runtimeState;
+  string tmUrl = resolveAssetUrl("lib/textmate/vscode-textmate.js");
+  string onigUrl = resolveAssetUrl("lib/oniguruma/vscode-oniguruma.js");
+
+  JsValue all = globalThis.Promise.all([
+    dynamicImport(tmUrl),
+    dynamicImport(onigUrl),
+    fetchWasmBuffer("lib/oniguruma/onig.wasm")
+  ] as JsValue);
+
+  JsValue prom = all.then((JsValue vals) => {
+    JsValue tm = vals[0];
+    JsValue onig = vals[1];
+    JsValue wasmBuf = vals[2];
+    return onig.loadWASM(wasmBuf).then((JsValue ignored) => {
+      st.tmMod = tm;
+      st.onigMod = onig;
+      st.loaded = true;
+      return object { tm: tm, onig: onig };
+    });
+  }, (JsValue err) => {
+    st.pending = null;
+    throw err;
+  });
+
+  Task<JsValue> task = prom as JsValue as Task<JsValue>;
+  st.pending = task;
+  return task;
+}
+
+export bool isTextMateLoaded() {
+  return runtimeState.loaded;
+}
+
+export JsValue getTmModule() {
+  return runtimeState.tmMod;
+}
+
+export JsValue getOnigModule() {
+  return runtimeState.onigMod;
+}

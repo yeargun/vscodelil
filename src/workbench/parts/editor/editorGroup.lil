@@ -109,6 +109,7 @@ export class EditorGroupView {
   int openToken = 0;
   DocSymbol[] symbols = [];
   string symbolsKey = "";
+  bool symbolsDeferred = false;
   int lastCursorLine = 1;
 
   init(GroupHost host) {
@@ -1270,7 +1271,13 @@ export class EditorGroupView {
         TextModel model = m as JsValue as TextModel;
         string key = path + "@" + `${modelVersion(model)}`;
         if (key != this.symbolsKey) {
-          this.symbols = scanSymbols(model.getValue(), model.getLanguageId());
+          if (model.getLineCount() > 5000) {
+            this.symbols = [];
+            this.symbolsDeferred = true;
+          } else {
+            this.symbols = scanSymbols(model.getValue(), model.getLanguageId());
+            this.symbolsDeferred = false;
+          }
           this.symbolsKey = key;
         }
         DocSymbol[] chain = symbolPathAt(this.symbols, this.lastCursorLine);
@@ -1334,11 +1341,35 @@ export class EditorGroupView {
     item.addEventListener("click", (Event e) => {
       CodeEditor? ce = this.codeEditor;
       if (ce != null && input.kind == EditorKind.File) {
-        this.pickSymbol(this.symbols, ce as JsValue as CodeEditor, item);
+        CodeEditor editor = ce as JsValue as CodeEditor;
+        if (this.symbolsDeferred) {
+          TextModel? m = editor.getModel();
+          if (m != null) {
+            this.symbols = this.scanModelSymbolsCapped(m as JsValue as TextModel, 5000, 250000);
+          }
+          this.symbolsDeferred = false;
+        }
+        this.pickSymbol(this.symbols, editor, item);
       } else {
         this.pickInFolder(dirname(input.path), item);
       }
     });
+  }
+
+  DocSymbol[] scanModelSymbolsCapped(TextModel model, int maxLines, int maxChars) {
+    int total = model.getLineCount();
+    int limit = if (total < maxLines) { total } else { maxLines };
+    string[] chunks = [];
+    int chars = 0;
+    for (int i = 1; i <= limit; i++) {
+      string line = model.getLineContent(i);
+      chunks.push(line);
+      chars = chars + line.length + 1;
+      if (chars >= maxChars) {
+        break;
+      }
+    }
+    return scanSymbols(chunks.join("\n"), model.getLanguageId());
   }
 
   void symbolItem(DocSymbol s, CodeEditor editor) {

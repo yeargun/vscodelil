@@ -6,26 +6,64 @@ import { readFile, writeFile, sendHost } from "../../../base/host";
 import { Emitter } from "vscode-base/src/common/event";
 import { onDidChangeDirty } from "../../services/editorService";
 
+int LARGE_FILE_BYTES = 200000;
+
+int modelAltVersion(TextModel m) {
+  JsValue j = m as JsValue;
+  if (j.getAlternativeVersionId.truthy()) {
+    return m.getAlternativeVersionId();
+  }
+  return 0;
+}
+
 export class TextFile {
   string path;
   TextModel model;
-  int savedVersion;
+  int savedVersion = 0;
+  int savedAltVersion = 0;
   string savedText = "";
+  bool largeFile = false;
   bool dirty = false;
-  init(string path, TextModel model) {
+  init(string path, TextModel model, bool deferMarkSaved) {
     this.path = path;
     this.model = model;
-    this.markSaved();
+    if (!deferMarkSaved) {
+      this.markSaved();
+    }
+  }
+  void markSavedWithText(string text) {
+    this.savedVersion = modelVersion(this.model);
+    this.savedAltVersion = modelAltVersion(this.model);
+    this.largeFile = text.length > LARGE_FILE_BYTES;
+    this.savedText = if (this.largeFile) { "" } else { text };
   }
   void markSaved() {
     this.savedVersion = modelVersion(this.model);
-    this.savedText = this.model.getValue();
+    this.savedAltVersion = modelAltVersion(this.model);
+    if (this.largeFile) {
+      this.savedText = "";
+    } else {
+      string val = this.model.getValue();
+      if (val.length > LARGE_FILE_BYTES) {
+        this.largeFile = true;
+        this.savedText = "";
+      } else {
+        this.savedText = val;
+      }
+    }
   }
-  // Same version: clean. Otherwise compare text, so undoing back to the saved text is clean
-  // even when the editor has no alternative version id.
+  // Same version or alternativeVersion: clean. For large files avoid pinning/reading
+  // a second full-file string copy; for small files compare text so undo back to saved
+  // text is clean even when the editor has no alternative version id.
   bool isDirty() {
     if (modelVersion(this.model) == this.savedVersion) {
       return false;
+    }
+    if (this.savedAltVersion > 0 && modelAltVersion(this.model) == this.savedAltVersion) {
+      return false;
+    }
+    if (this.largeFile) {
+      return true;
     }
     return this.model.getValue() != this.savedText;
   }
@@ -73,10 +111,13 @@ TextFile createTextFile(string path, string text) {
   JsValue uri = getMonaco().Uri.file(path);
   TextModel? existing = getMonaco().editor.getModel(uri);
   TextModel model = if (existing != null) { existing as JsValue as TextModel } else { getMonaco().editor.createModel(text, languageForPath(path), uri) };
-  if (existing != null && model.getValue() != text) {
-    model.setValue(text);
+  if (existing != null) {
+    if (text.length > LARGE_FILE_BYTES || model.getValue() != text) {
+      model.setValue(text);
+    }
   }
-  TextFile tf = new TextFile(path, model);
+  TextFile tf = new TextFile(path, model, true);
+  tf.markSavedWithText(text);
   files.set(path, tf);
   model.onDidChangeContent((JsValue e) => { updateDirty(tf); });
   return tf;
@@ -103,11 +144,14 @@ export async bool saveTextFile(string path) {
   }
   TextFile tf = hit as JsValue as TextFile;
   int version = modelVersion(tf.model);
+  int altVersion = modelAltVersion(tf.model);
   string text = tf.model.getValue();
   bool ok = await writeFile(path, text);
   if (ok) {
     tf.savedVersion = version;
-    tf.savedText = text;
+    tf.savedAltVersion = altVersion;
+    tf.largeFile = text.length > LARGE_FILE_BYTES;
+    tf.savedText = if (tf.largeFile) { "" } else { text };
     updateDirty(tf);
   }
   return ok;
@@ -129,7 +173,7 @@ export async TextFile? saveTextFileAs(string path, string target) {
   if (t != null) {
     TextFile tt = t as JsValue as TextFile;
     tt.model.setValue(text);
-    tt.markSaved();
+    tt.markSavedWithText(text);
     updateDirty(tt);
     return tt;
   }
@@ -143,10 +187,10 @@ export async bool revertTextFile(string path) {
   }
   TextFile tf = hit as JsValue as TextFile;
   string text = await readFile(path);
-  if (text != tf.model.getValue()) {
+  if (tf.largeFile || text != tf.model.getValue()) {
     tf.model.setValue(text);
   }
-  tf.markSaved();
+  tf.markSavedWithText(text);
   updateDirty(tf);
   return true;
 }
@@ -165,9 +209,9 @@ export async bool reloadTextFile(string path) {
   if (tf.dirty) {
     return false;
   }
-  if (text != tf.model.getValue()) {
+  if (tf.largeFile || text != tf.model.getValue()) {
     tf.model.setValue(text);
-    tf.markSaved();
+    tf.markSavedWithText(text);
     updateDirty(tf);
   }
   return true;

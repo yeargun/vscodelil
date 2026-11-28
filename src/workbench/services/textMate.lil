@@ -1,0 +1,950 @@
+// TextMate + Oniguruma syntax highlighting service (vs/workbench/services/textMate).
+// Loads VS Code's official .tmLanguage.json grammars on demand, builds .mtk* theme styles
+// from the active workbench ColorTheme, and exposes fast checkpointed tokenization for
+// the editor paint path via globalThis.__vscodelilTextMateTokenize.
+
+import { ColorTheme, ThemeKind, currentTheme, onDidColorThemeChange } from "../../platform/theme";
+import { HTMLElement, el, document, console } from "vscode-base/src/browser/dom";
+import { loadTextMateRuntime, isTextMateLoaded, getTmModule, getOnigModule } from "../../lib/textmate";
+
+extern JsValue globalThis;
+
+int CHECKPOINT_INTERVAL = 64;
+int MAX_LINE_LEN = 20000;
+int JUMP_BUDGET = 256;
+int WARMUP_LINES = 8;
+int HTML_CACHE_BUCKET_LIMIT = 1000;
+int MAX_DOC_STATES = 64;
+int TOKENIZE_TIME_LIMIT_MS = 50;
+
+class TabCursor {
+  int col = 0;
+}
+
+class DocTokenState {
+  string langId;
+  int versionId;
+  int themeGen;
+  JsValue[] checkpoints;
+  int farthestLine;
+  int lastLineIdx;
+  JsValue lastEndStack;
+  bool lastStackExact;
+
+  init(string langId, int versionId, int themeGen, JsValue initialStack) {
+    this.langId = langId;
+    this.versionId = versionId;
+    this.themeGen = themeGen;
+    this.checkpoints = [initialStack];
+    this.farthestLine = 0;
+    this.lastLineIdx = -1;
+    this.lastEndStack = null as JsValue;
+    this.lastStackExact = false;
+  }
+
+  void reset(string langId, int versionId, int themeGen, JsValue initialStack) {
+    this.langId = langId;
+    this.versionId = versionId;
+    this.themeGen = themeGen;
+    this.checkpoints = [initialStack];
+    this.farthestLine = 0;
+    this.lastLineIdx = -1;
+    this.lastEndStack = null as JsValue;
+    this.lastStackExact = false;
+  }
+}
+
+class TextMateServiceState {
+  bool initialized = false;
+  bool runtimeBooting = false;
+  JsValue registry = null as JsValue;
+  JsValue initialStack = null as JsValue;
+  int themeGen = 1;
+  HTMLElement? styleEl = null;
+
+  Map<string, JsValue> grammarsByScope = new Map();
+  Map<string, bool> loadingScopes = new Map();
+  Map<string, bool> failedScopes = new Map();
+  string[] pendingLangs = [];
+
+  Map<int, DocTokenState> docStates = new Map();
+  Map<string, string> htmlCacheCur = new Map();
+  Map<string, string> htmlCachePrev = new Map();
+}
+
+TextMateServiceState tmState = new TextMateServiceState();
+
+// ---- language <-> scope <-> grammar file tables --------------------------------------
+
+export string scopeForLanguage(string langId) {
+  string id = langId.toLowerCase();
+  if (id == "typescript" || id == "ts") { return "source.ts"; }
+  if (id == "typescriptreact" || id == "tsx") { return "source.tsx"; }
+  if (id == "javascript" || id == "js") { return "source.js"; }
+  if (id == "javascriptreact" || id == "jsx") { return "source.js.jsx"; }
+  if (id == "json") { return "source.json"; }
+  if (id == "jsonc") { return "source.json.comments"; }
+  if (id == "html" || id == "htm") { return "text.html.basic"; }
+  if (id == "css") { return "source.css"; }
+  if (id == "scss") { return "source.css.scss"; }
+  if (id == "markdown" || id == "md") { return "text.html.markdown"; }
+  if (id == "python" || id == "py") { return "source.python"; }
+  if (id == "rust" || id == "rs") { return "source.rust"; }
+  if (id == "go") { return "source.go"; }
+  if (id == "c") { return "source.c"; }
+  if (id == "cpp" || id == "c++") { return "source.cpp"; }
+  if (id == "java") { return "source.java"; }
+  if (id == "shellscript" || id == "shell" || id == "sh" || id == "bash" || id == "zsh") { return "source.shell"; }
+  if (id == "yaml" || id == "yml" || id == "dockercompose") { return "source.yaml"; }
+  if (id == "xml" || id == "svg") { return "text.xml"; }
+  if (id == "diff" || id == "patch") { return "source.diff"; }
+  return "";
+}
+
+export string grammarFileForScope(string scopeName) {
+  if (scopeName == "source.ts") { return "TypeScript.tmLanguage.json"; }
+  if (scopeName == "source.tsx") { return "TypeScriptReact.tmLanguage.json"; }
+  if (scopeName == "source.js") { return "JavaScript.tmLanguage.json"; }
+  if (scopeName == "source.js.jsx") { return "JavaScriptReact.tmLanguage.json"; }
+  if (scopeName == "source.json") { return "JSON.tmLanguage.json"; }
+  if (scopeName == "source.json.comments") { return "JSONC.tmLanguage.json"; }
+  if (scopeName == "text.html.basic") { return "html.tmLanguage.json"; }
+  if (scopeName == "source.css") { return "css.tmLanguage.json"; }
+  if (scopeName == "source.css.scss") { return "scss.tmLanguage.json"; }
+  if (scopeName == "text.html.markdown") { return "markdown.tmLanguage.json"; }
+  if (scopeName == "source.python") { return "MagicPython.tmLanguage.json"; }
+  if (scopeName == "source.rust") { return "rust.tmLanguage.json"; }
+  if (scopeName == "source.go") { return "go.tmLanguage.json"; }
+  if (scopeName == "source.c") { return "c.tmLanguage.json"; }
+  if (scopeName == "source.cpp") { return "cpp.tmLanguage.json"; }
+  if (scopeName == "source.java") { return "java.tmLanguage.json"; }
+  if (scopeName == "source.shell") { return "shell-unix-bash.tmLanguage.json"; }
+  if (scopeName == "source.yaml") { return "yaml.tmLanguage.json"; }
+  if (scopeName == "text.xml") { return "xml.tmLanguage.json"; }
+  if (scopeName == "source.diff") { return "diff.tmLanguage.json"; }
+  // Embedded helper grammars referenced by yaml, cpp, scss, and python
+  if (scopeName == "source.yaml.1.2") { return "yaml-1.2.tmLanguage.json"; }
+  if (scopeName == "source.yaml.embedded") { return "yaml-embedded.tmLanguage.json"; }
+  if (scopeName == "source.yaml.1.1") { return "yaml-1.1.tmLanguage.json"; }
+  if (scopeName == "source.yaml.1.0") { return "yaml-1.0.tmLanguage.json"; }
+  if (scopeName == "source.yaml.1.3") { return "yaml-1.3.tmLanguage.json"; }
+  if (scopeName == "source.cpp.embedded.macro") { return "cpp.embedded.macro.tmLanguage.json"; }
+  if (scopeName == "source.sassdoc") { return "sassdoc.tmLanguage.json"; }
+  if (scopeName == "source.regexp.python") { return "MagicRegExp.tmLanguage.json"; }
+  return "";
+}
+
+string resolveGrammarUrl(string filename) {
+  JsValue base = (document as JsValue).baseURI;
+  JsValue u = JS.construct(globalThis.URL, "grammars/" + filename, base);
+  return u.href as string;
+}
+
+// ---- TextMate IRawTheme construction & .mtk* stylesheet ------------------------------
+
+JsValue tmRule(JsValue scope, string fg, string fontStyle) {
+  JsValue settings = if (fg.length > 0 && fontStyle.length > 0) {
+    object { foreground: fg, fontStyle: fontStyle }
+  } else {
+    if (fg.length > 0) {
+      object { foreground: fg }
+    } else {
+      object { fontStyle: fontStyle }
+    }
+  };
+  return object { scope: scope, settings: settings };
+}
+
+string normalizeHexColor(string raw) {
+  string s = raw.trim();
+  if (s.length == 0) {
+    return "";
+  }
+  if (!s.startsWith("#")) {
+    s = "#" + s;
+  }
+  int len = s.length;
+  if (len == 4 || len == 5 || len == 7 || len == 9) {
+    return s;
+  }
+  return "";
+}
+
+void appendDarkPlusRules(JsValue[] out) {
+  out.push(tmRule(["meta.embedded", "source.groovy.embedded", "string meta.image.inline.markdown", "variable.legacy.builtin.python"] as JsValue, "#D4D4D4", ""));
+  out.push(tmRule("emphasis" as JsValue, "", "italic"));
+  out.push(tmRule("strong" as JsValue, "", "bold"));
+  out.push(tmRule("header" as JsValue, "#000080", ""));
+  out.push(tmRule("comment" as JsValue, "#6A9955", ""));
+  out.push(tmRule("constant.language" as JsValue, "#569CD6", ""));
+  out.push(tmRule(["constant.numeric", "variable.other.enummember", "keyword.operator.plus.exponent", "keyword.operator.minus.exponent"] as JsValue, "#B5CEA8", ""));
+  out.push(tmRule("constant.regexp" as JsValue, "#646695", ""));
+  out.push(tmRule("entity.name.tag" as JsValue, "#569CD6", ""));
+  out.push(tmRule(["entity.name.tag.css", "entity.name.tag.less"] as JsValue, "#D7BA7D", ""));
+  out.push(tmRule("entity.other.attribute-name" as JsValue, "#9CDCFE", ""));
+  out.push(tmRule(["entity.other.attribute-name.class.css", "source.css entity.other.attribute-name.class", "entity.other.attribute-name.id.css", "entity.other.attribute-name.parent-selector.css", "source.css entity.other.attribute-name.pseudo-class", "entity.other.attribute-name.pseudo-element.css", "entity.other.attribute-name.scss"] as JsValue, "#D7BA7D", ""));
+  out.push(tmRule("invalid" as JsValue, "#F44747", ""));
+  out.push(tmRule("markup.underline" as JsValue, "", "underline"));
+  out.push(tmRule("markup.bold" as JsValue, "#569CD6", "bold"));
+  out.push(tmRule("markup.heading" as JsValue, "#569CD6", "bold"));
+  out.push(tmRule("markup.italic" as JsValue, "#C586C0", "italic"));
+  out.push(tmRule("markup.strikethrough" as JsValue, "", "strikethrough"));
+  out.push(tmRule("markup.inserted" as JsValue, "#B5CEA8", ""));
+  out.push(tmRule("markup.deleted" as JsValue, "#CE9178", ""));
+  out.push(tmRule("markup.changed" as JsValue, "#569CD6", ""));
+  out.push(tmRule("punctuation.definition.quote.begin.markdown" as JsValue, "#6A9955", ""));
+  out.push(tmRule("punctuation.definition.list.begin.markdown" as JsValue, "#6796E6", ""));
+  out.push(tmRule("markup.inline.raw" as JsValue, "#CE9178", ""));
+  out.push(tmRule("punctuation.definition.tag" as JsValue, "#808080", ""));
+  out.push(tmRule(["meta.preprocessor", "entity.name.function.preprocessor"] as JsValue, "#569CD6", ""));
+  out.push(tmRule("meta.preprocessor.string" as JsValue, "#CE9178", ""));
+  out.push(tmRule("meta.preprocessor.numeric" as JsValue, "#B5CEA8", ""));
+  out.push(tmRule("meta.structure.dictionary.key.python" as JsValue, "#9CDCFE", ""));
+  out.push(tmRule("meta.diff.header" as JsValue, "#569CD6", ""));
+  out.push(tmRule("storage" as JsValue, "#569CD6", ""));
+  out.push(tmRule("storage.type" as JsValue, "#569CD6", ""));
+  out.push(tmRule(["storage.modifier", "keyword.operator.noexcept"] as JsValue, "#569CD6", ""));
+  out.push(tmRule(["string", "meta.embedded.assembly", "string.tag", "string.value"] as JsValue, "#CE9178", ""));
+  out.push(tmRule("string.regexp" as JsValue, "#D16969", ""));
+  out.push(tmRule(["punctuation.definition.template-expression.begin", "punctuation.definition.template-expression.end", "punctuation.section.embedded"] as JsValue, "#569CD6", ""));
+  out.push(tmRule("meta.template.expression" as JsValue, "#D4D4D4", ""));
+  out.push(tmRule(["support.type.vendored.property-name", "support.type.property-name", "source.css variable", "source.coffee.embedded"] as JsValue, "#9CDCFE", ""));
+  out.push(tmRule("keyword" as JsValue, "#569CD6", ""));
+  out.push(tmRule("keyword.operator" as JsValue, "#D4D4D4", ""));
+  out.push(tmRule(["keyword.operator.new", "keyword.operator.expression", "keyword.operator.cast", "keyword.operator.sizeof", "keyword.operator.alignof", "keyword.operator.typeid", "keyword.operator.alignas", "keyword.operator.instanceof", "keyword.operator.logical.python", "keyword.operator.wordlike"] as JsValue, "#569CD6", ""));
+  out.push(tmRule("keyword.other.unit" as JsValue, "#B5CEA8", ""));
+  out.push(tmRule(["storage.modifier.import.java", "variable.language.wildcard.java", "storage.modifier.package.java"] as JsValue, "#D4D4D4", ""));
+  out.push(tmRule("variable.language" as JsValue, "#569CD6", ""));
+  // Dark+ semantic/richer layer
+  out.push(tmRule(["entity.name.function", "support.function", "support.constant.handlebars", "entity.name.operator.custom-literal"] as JsValue, "#DCDCAA", ""));
+  out.push(tmRule(["support.class", "support.type", "entity.name.type", "entity.name.namespace", "entity.other.attribute", "entity.name.scope-resolution", "entity.name.class", "storage.type.numeric.go", "storage.type.byte.go", "storage.type.boolean.go", "storage.type.string.go", "storage.type.uintptr.go", "storage.type.error.go", "storage.type.rune.go", "storage.type.java", "storage.type.primitive.java", "storage.type.generic.java", "storage.type.annotation.java", "meta.type.cast.expr", "meta.type.new.expr", "support.constant.math", "support.constant.dom", "support.constant.json", "entity.other.inherited-class"] as JsValue, "#4EC9B0", ""));
+  out.push(tmRule(["keyword.control", "source.cpp keyword.operator.new", "keyword.operator.delete", "keyword.other.using", "keyword.other.directive.using", "keyword.other.operator", "entity.name.operator"] as JsValue, "#C586C0", ""));
+  out.push(tmRule(["variable", "meta.definition.variable.name", "support.variable", "entity.name.variable", "constant.other.placeholder"] as JsValue, "#9CDCFE", ""));
+  out.push(tmRule(["variable.other.constant", "variable.other.enummember"] as JsValue, "#4FC1FF", ""));
+  out.push(tmRule("meta.object-literal.key" as JsValue, "#9CDCFE", ""));
+  out.push(tmRule(["support.constant.property-value", "support.constant.font-name", "support.constant.media-type", "support.constant.media", "constant.other.color.rgb-value", "constant.other.rgb-value", "support.constant.color"] as JsValue, "#CE9178", ""));
+  out.push(tmRule(["punctuation.definition.group.regexp", "punctuation.definition.group.assertion.regexp", "punctuation.definition.character-class.regexp", "punctuation.character.set.begin.regexp", "punctuation.character.set.end.regexp", "keyword.operator.negation.regexp", "support.other.parenthesis.regexp"] as JsValue, "#CE9178", ""));
+  out.push(tmRule(["constant.character.character-class.regexp", "constant.other.character-class.set.regexp", "constant.other.character-class.regexp", "constant.character.set.regexp"] as JsValue, "#D16969", ""));
+  out.push(tmRule(["keyword.operator.or.regexp", "keyword.control.anchor.regexp"] as JsValue, "#DCDCAA", ""));
+  out.push(tmRule("keyword.operator.quantifier.regexp" as JsValue, "#D7BA7D", ""));
+  out.push(tmRule(["constant.character", "constant.other.option"] as JsValue, "#569CD6", ""));
+  out.push(tmRule("constant.character.escape" as JsValue, "#D7BA7D", ""));
+  out.push(tmRule("entity.name.label" as JsValue, "#C8C8C8", ""));
+}
+
+void appendLightPlusRules(JsValue[] out) {
+  out.push(tmRule(["meta.embedded", "source.groovy.embedded", "string meta.image.inline.markdown", "variable.legacy.builtin.python"] as JsValue, "#000000", ""));
+  out.push(tmRule("emphasis" as JsValue, "", "italic"));
+  out.push(tmRule("strong" as JsValue, "", "bold"));
+  out.push(tmRule("meta.diff.header" as JsValue, "#000080", ""));
+  out.push(tmRule("comment" as JsValue, "#008000", ""));
+  out.push(tmRule("constant.language" as JsValue, "#0000FF", ""));
+  out.push(tmRule(["constant.numeric", "variable.other.enummember", "keyword.operator.plus.exponent", "keyword.operator.minus.exponent"] as JsValue, "#098658", ""));
+  out.push(tmRule("constant.regexp" as JsValue, "#811F3F", ""));
+  out.push(tmRule(["entity.name.tag", "entity.name.selector"] as JsValue, "#800000", ""));
+  out.push(tmRule("entity.other.attribute-name" as JsValue, "#E50000", ""));
+  out.push(tmRule(["entity.other.attribute-name.class.css", "source.css entity.other.attribute-name.class", "entity.other.attribute-name.id.css", "entity.other.attribute-name.parent-selector.css", "source.css entity.other.attribute-name.pseudo-class", "entity.other.attribute-name.pseudo-element.css", "entity.other.attribute-name.scss"] as JsValue, "#800000", ""));
+  out.push(tmRule("invalid" as JsValue, "#CD3131", ""));
+  out.push(tmRule("markup.underline" as JsValue, "", "underline"));
+  out.push(tmRule("markup.bold" as JsValue, "#000080", "bold"));
+  out.push(tmRule("markup.heading" as JsValue, "#800000", "bold"));
+  out.push(tmRule("markup.italic" as JsValue, "#800080", "italic"));
+  out.push(tmRule("markup.strikethrough" as JsValue, "", "strikethrough"));
+  out.push(tmRule("markup.inserted" as JsValue, "#098658", ""));
+  out.push(tmRule("markup.deleted" as JsValue, "#A31515", ""));
+  out.push(tmRule("markup.changed" as JsValue, "#0451A5", ""));
+  out.push(tmRule(["punctuation.definition.quote.begin.markdown", "punctuation.definition.list.begin.markdown"] as JsValue, "#0451A5", ""));
+  out.push(tmRule("markup.inline.raw" as JsValue, "#800000", ""));
+  out.push(tmRule("punctuation.definition.tag" as JsValue, "#800000", ""));
+  out.push(tmRule(["meta.preprocessor", "entity.name.function.preprocessor"] as JsValue, "#0000FF", ""));
+  out.push(tmRule("meta.preprocessor.string" as JsValue, "#A31515", ""));
+  out.push(tmRule("meta.preprocessor.numeric" as JsValue, "#098658", ""));
+  out.push(tmRule("meta.structure.dictionary.key.python" as JsValue, "#0451A5", ""));
+  out.push(tmRule(["storage", "storage.type", "storage.modifier", "keyword.operator.noexcept"] as JsValue, "#0000FF", ""));
+  out.push(tmRule(["string", "meta.embedded.assembly"] as JsValue, "#A31515", ""));
+  out.push(tmRule(["string.unquoted.plain.in.yaml", "string.unquoted.plain.out.yaml", "string.unquoted.block.yaml", "string.quoted.single.yaml", "string.quoted.double.xml", "string.quoted.single.xml", "string.quoted.double.html", "string.quoted.single.html"] as JsValue, "#0000FF", ""));
+  out.push(tmRule("string.regexp" as JsValue, "#811F3F", ""));
+  out.push(tmRule(["punctuation.definition.template-expression.begin", "punctuation.definition.template-expression.end", "punctuation.section.embedded"] as JsValue, "#0000FF", ""));
+  out.push(tmRule("meta.template.expression" as JsValue, "#000000", ""));
+  out.push(tmRule(["support.constant.property-value", "support.constant.font-name", "support.constant.media-type", "support.constant.media", "constant.other.color.rgb-value", "constant.other.rgb-value", "support.constant.color"] as JsValue, "#0451A5", ""));
+  out.push(tmRule(["support.type.vendored.property-name", "support.type.property-name", "source.css variable"] as JsValue, "#E50000", ""));
+  out.push(tmRule("support.type.property-name.json" as JsValue, "#0451A5", ""));
+  out.push(tmRule("keyword" as JsValue, "#0000FF", ""));
+  out.push(tmRule("keyword.operator" as JsValue, "#000000", ""));
+  out.push(tmRule(["keyword.operator.new", "keyword.operator.expression", "keyword.operator.cast", "keyword.operator.sizeof", "keyword.operator.alignof", "keyword.operator.typeid", "keyword.operator.alignas", "keyword.operator.instanceof", "keyword.operator.logical.python", "keyword.operator.wordlike"] as JsValue, "#0000FF", ""));
+  out.push(tmRule("keyword.other.unit" as JsValue, "#098658", ""));
+  out.push(tmRule(["storage.modifier.import.java", "variable.language.wildcard.java", "storage.modifier.package.java"] as JsValue, "#000000", ""));
+  out.push(tmRule("variable.language" as JsValue, "#0000FF", ""));
+  // Light+ semantic/richer layer
+  out.push(tmRule(["entity.name.function", "support.function", "support.constant.handlebars", "entity.name.operator.custom-literal"] as JsValue, "#795E26", ""));
+  out.push(tmRule(["support.class", "support.type", "entity.name.type", "entity.name.namespace", "entity.other.attribute", "entity.name.scope-resolution", "entity.name.class", "storage.type.numeric.go", "storage.type.byte.go", "storage.type.boolean.go", "storage.type.string.go", "storage.type.uintptr.go", "storage.type.error.go", "storage.type.rune.go", "storage.type.java", "storage.type.primitive.java", "storage.type.generic.java", "storage.type.annotation.java", "meta.type.cast.expr", "meta.type.new.expr", "support.constant.math", "support.constant.dom", "support.constant.json", "entity.other.inherited-class"] as JsValue, "#267F99", ""));
+  out.push(tmRule(["keyword.control", "source.cpp keyword.operator.new", "source.cpp keyword.operator.delete", "keyword.other.using", "keyword.other.directive.using", "keyword.other.operator", "entity.name.operator"] as JsValue, "#AF00DB", ""));
+  out.push(tmRule(["variable", "meta.definition.variable.name", "support.variable", "entity.name.variable", "constant.other.placeholder"] as JsValue, "#001080", ""));
+  out.push(tmRule(["variable.other.constant", "variable.other.enummember"] as JsValue, "#0070C1", ""));
+  out.push(tmRule("meta.object-literal.key" as JsValue, "#001080", ""));
+  out.push(tmRule(["punctuation.definition.group.regexp", "punctuation.definition.group.assertion.regexp", "punctuation.definition.character-class.regexp", "punctuation.character.set.begin.regexp", "punctuation.character.set.end.regexp", "keyword.operator.negation.regexp", "support.other.parenthesis.regexp"] as JsValue, "#D16969", ""));
+  out.push(tmRule(["constant.character.character-class.regexp", "constant.other.character-class.set.regexp", "constant.other.character-class.regexp", "constant.character.set.regexp"] as JsValue, "#811F3F", ""));
+  out.push(tmRule(["keyword.operator.or.regexp", "keyword.control.anchor.regexp"] as JsValue, "#EE0000", ""));
+  out.push(tmRule("keyword.operator.quantifier.regexp" as JsValue, "#000000", ""));
+  out.push(tmRule(["constant.character", "constant.other.option"] as JsValue, "#0000FF", ""));
+  out.push(tmRule("constant.character.escape" as JsValue, "#EE0000", ""));
+  out.push(tmRule("entity.name.label" as JsValue, "#000000", ""));
+}
+
+void appendHcDarkOverrides(JsValue[] out) {
+  out.push(tmRule("comment" as JsValue, "#7CA668", ""));
+  out.push(tmRule("constant.regexp" as JsValue, "#B46695", ""));
+  out.push(tmRule("invalid" as JsValue, "#F44747", ""));
+}
+
+void appendHcLightOverrides(JsValue[] out) {
+  out.push(tmRule("comment" as JsValue, "#515151", ""));
+  out.push(tmRule(["constant.language", "keyword", "storage", "storage.type", "storage.modifier", "entity.name.tag", "punctuation.definition.tag"] as JsValue, "#0F4A85", ""));
+  out.push(tmRule("constant.numeric" as JsValue, "#096D48", ""));
+  out.push(tmRule("entity.other.attribute-name" as JsValue, "#264F78", ""));
+  out.push(tmRule("keyword.control" as JsValue, "#B5200D", ""));
+  out.push(tmRule("entity.name.function" as JsValue, "#5E2CBC", ""));
+  out.push(tmRule(["entity.name.type", "entity.name.class", "support.type", "support.class"] as JsValue, "#185E73", ""));
+  out.push(tmRule("invalid" as JsValue, "#B5200D", ""));
+}
+
+void applyEditorThemeOverrides(JsValue[] out, JsValue editorTheme) {
+  if (!editorTheme.truthy()) {
+    return;
+  }
+  // If a raw TextMate tokenColors array is attached directly, append it verbatim.
+  JsValue rawTc = editorTheme.tokenColors;
+  if (rawTc.truthy() && rawTc.isArray()) {
+    int n = rawTc.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      out.push(rawTc[i]);
+    }
+    return;
+  }
+  // Map Monaco token rule overrides (from scripts/build.mjs theme table) onto TextMate scopes.
+  JsValue rules = editorTheme.rules;
+  if (!rules.truthy() || !rules.isArray()) {
+    return;
+  }
+  int len = rules.length as JsValue as int;
+  for (int i = 0; i < len; i++) {
+    JsValue r = rules[i];
+    if (!r.truthy() || typeof r.token != "string") {
+      continue;
+    }
+    string tok = r.token as string;
+    string fg = if (typeof r.foreground == "string") { normalizeHexColor(r.foreground as string) } else { "" };
+    string fs = if (typeof r.fontStyle == "string") { r.fontStyle as string } else { "" };
+    if (fg.length == 0 && fs.length == 0) {
+      continue;
+    }
+    if (tok == "comment") {
+      out.push(tmRule("comment" as JsValue, fg, fs));
+    } else if (tok == "string") {
+      out.push(tmRule("string" as JsValue, fg, fs));
+    } else if (tok == "regexp") {
+      out.push(tmRule("string.regexp" as JsValue, fg, fs));
+    } else if (tok == "number") {
+      out.push(tmRule("constant.numeric" as JsValue, fg, fs));
+    } else if (tok == "keyword.control") {
+      out.push(tmRule("keyword.control" as JsValue, fg, fs));
+    } else if (tok == "keyword") {
+      out.push(tmRule(["keyword", "storage", "storage.type", "storage.modifier", "constant.language"] as JsValue, fg, fs));
+    } else if (tok == "type") {
+      out.push(tmRule(["entity.name.type", "entity.name.class", "support.type", "support.class"] as JsValue, fg, fs));
+    } else if (tok == "function") {
+      out.push(tmRule(["entity.name.function", "support.function"] as JsValue, fg, fs));
+    } else if (tok == "tag") {
+      out.push(tmRule("entity.name.tag" as JsValue, fg, fs));
+    } else if (tok == "attribute.name") {
+      out.push(tmRule("entity.other.attribute-name" as JsValue, fg, fs));
+    } else if (tok == "string.key.json") {
+      out.push(tmRule("support.type.property-name.json" as JsValue, fg, fs));
+    } else if (tok == "key") {
+      out.push(tmRule("meta.object-literal.key" as JsValue, fg, fs));
+    } else if (tok == "variable") {
+      out.push(tmRule(["variable", "variable.parameter", "support.variable"] as JsValue, fg, fs));
+    } else if (tok == "string.escape") {
+      out.push(tmRule("constant.character.escape" as JsValue, fg, fs));
+    } else if (tok == "keyword.md") {
+      out.push(tmRule("markup.heading" as JsValue, fg, fs));
+    } else if (tok == "strong") {
+      out.push(tmRule("markup.bold" as JsValue, fg, fs));
+    } else if (tok == "emphasis") {
+      out.push(tmRule("markup.italic" as JsValue, fg, fs));
+    } else if (tok == "variable.source") {
+      out.push(tmRule("markup.inline.raw" as JsValue, fg, fs));
+    }
+  }
+}
+
+JsValue buildRawTheme(ColorTheme theme) {
+  string defaultFg = if (theme.kind == ThemeKind.HcDark) {
+    "#FFFFFF"
+  } else {
+    if (theme.kind == ThemeKind.HcLight) {
+      "#292929"
+    } else {
+      if (theme.kind == ThemeKind.Light) { "#000000" } else { "#D4D4D4" }
+    }
+  };
+  string defaultBg = if (theme.kind == ThemeKind.HcDark) {
+    "#000000"
+  } else {
+    if (theme.kind == ThemeKind.Light || theme.kind == ThemeKind.HcLight) { "#FFFFFF" } else { "#1E1E1E" }
+  };
+
+  JsValue et = theme.editorTheme;
+  if (et.truthy() && et.colors.truthy()) {
+    JsValue cFg = JS.get(et.colors, "editor.foreground");
+    if (typeof cFg == "string") {
+      string normFg = normalizeHexColor(cFg as string);
+      if (normFg.length > 0) {
+        defaultFg = normFg;
+      }
+    }
+    JsValue cBg = JS.get(et.colors, "editor.background");
+    if (typeof cBg == "string") {
+      string normBg = normalizeHexColor(cBg as string);
+      if (normBg.length > 0) {
+        defaultBg = normBg;
+      }
+    }
+  }
+
+  JsValue[] settings = [];
+  settings.push(object {
+    settings: object {
+      foreground: defaultFg,
+      background: defaultBg
+    }
+  });
+
+  if (theme.kind == ThemeKind.Light || theme.kind == ThemeKind.HcLight) {
+    appendLightPlusRules(settings);
+    if (theme.kind == ThemeKind.HcLight) {
+      appendHcLightOverrides(settings);
+    }
+  } else {
+    appendDarkPlusRules(settings);
+    if (theme.kind == ThemeKind.HcDark) {
+      appendHcDarkOverrides(settings);
+    }
+  }
+  applyEditorThemeOverrides(settings, et);
+
+  return object {
+    name: theme.label,
+    settings: settings as JsValue
+  };
+}
+
+void injectColorMapStyles() {
+  if (!tmState.registry.truthy()) {
+    return;
+  }
+  JsValue colorMap = tmState.registry.getColorMap();
+  if (!colorMap.truthy()) {
+    return;
+  }
+  string css = ".mtki { font-style: italic; }\n"
+    + ".mtkb { font-weight: bold; }\n"
+    + ".mtku { text-decoration: underline; }\n"
+    + ".mtks { text-decoration: line-through; }\n"
+    + ".mtku.mtks { text-decoration: underline line-through; }\n";
+  int len = colorMap.length as JsValue as int;
+  for (int i = 1; i < len; i++) {
+    JsValue c = colorMap[i];
+    if (typeof c == "string") {
+      string col = c as string;
+      if (col.length > 0) {
+        css = css + `.monaco-editor .mtk${i}, .mtk${i} { color: ${col}; }\n`;
+      }
+    }
+  }
+
+  HTMLElement? existing = tmState.styleEl;
+  if (existing == null) {
+    HTMLElement? found = document.getElementById("vscodelil-tm-colors");
+    if (found != null) {
+      tmState.styleEl = found;
+      existing = found;
+    } else {
+      HTMLElement node = el("style", "");
+      node.id = "vscodelil-tm-colors";
+      node.setAttribute("type", "text/css");
+      document.head.appendChild(node);
+      tmState.styleEl = node;
+      existing = node;
+    }
+  }
+  HTMLElement styleNode = existing as JsValue as HTMLElement;
+  styleNode.textContent = css;
+}
+
+void clearAllCaches() {
+  tmState.docStates = new Map();
+  tmState.htmlCacheCur = new Map();
+  tmState.htmlCachePrev = new Map();
+}
+
+void triggerEditorRepaint(string langId) {
+  JsValue cb = globalThis.__vscodelilOnGrammarLoaded;
+  if (typeof cb == "function") {
+    try {
+      cb(langId);
+    } catch (auto e) {
+    }
+  }
+  // Nudge any mounted Monaco editors so visible lines immediately reflect new tokens/theme.
+  try {
+    JsValue monacoObj = globalThis.monaco;
+    if (monacoObj.truthy() && monacoObj.editor.truthy() && typeof monacoObj.editor.getEditors == "function") {
+      JsValue editors = monacoObj.editor.getEditors();
+      if (editors.truthy()) {
+        int n = editors.length as JsValue as int;
+        for (int i = 0; i < n; i++) {
+          JsValue ed = editors[i];
+          if (ed.truthy() && typeof ed.layout == "function") {
+            ed.layout();
+          }
+        }
+      }
+    }
+  } catch (auto e) {
+  }
+}
+
+void applyRegistryTheme(ColorTheme theme) {
+  tmState.themeGen = tmState.themeGen + 1;
+  clearAllCaches();
+  if (!tmState.registry.truthy()) {
+    return;
+  }
+  tmState.registry.setTheme(buildRawTheme(theme));
+  injectColorMapStyles();
+  triggerEditorRepaint("");
+}
+
+// ---- Registry & async grammar loading ------------------------------------------------
+
+JsValue fetchGrammarJson(string scopeName, string filename, bool allowJsonFallback) {
+  string url = resolveGrammarUrl(filename);
+  JsValue tm = getTmModule();
+  return globalThis.fetch(url).then((JsValue resp) => {
+    if (!resp.ok.truthy()) {
+      if (allowJsonFallback && scopeName == "source.json.comments") {
+        return fetchGrammarJson(scopeName, "JSON.tmLanguage.json", false);
+      }
+      return null as JsValue;
+    }
+    return resp.text().then((JsValue text) => {
+      JsValue parsed = tm.parseRawGrammar(text as string, filename);
+      if (parsed.truthy() && scopeName == "source.json.comments" && filename == "JSON.tmLanguage.json") {
+        parsed.scopeName = "source.json.comments" as JsValue;
+      }
+      return parsed;
+    });
+  }, (JsValue err) => {
+    if (allowJsonFallback && scopeName == "source.json.comments") {
+      return fetchGrammarJson(scopeName, "JSON.tmLanguage.json", false);
+    }
+    return null as JsValue;
+  });
+}
+
+void ensureRegistry() {
+  if (tmState.registry.truthy() || !isTextMateLoaded()) {
+    return;
+  }
+  JsValue tm = getTmModule();
+  JsValue onig = getOnigModule();
+  tmState.initialStack = tm.INITIAL;
+
+  JsValue onigLib = globalThis.Promise.resolve(object {
+    createOnigScanner: (JsValue patterns) => {
+      return JS.construct(onig.OnigScanner, patterns);
+    },
+    createOnigString: (JsValue str) => {
+      return JS.construct(onig.OnigString, str);
+    }
+  });
+
+  JsValue regOpts = object {
+    onigLib: onigLib,
+    theme: buildRawTheme(currentTheme()),
+    loadGrammar: (JsValue scopeVal) => {
+      string scope = scopeVal as string;
+      string file = grammarFileForScope(scope);
+      if (file.length == 0) {
+        return globalThis.Promise.resolve(null as JsValue);
+      }
+      return fetchGrammarJson(scope, file, true);
+    }
+  };
+
+  tmState.registry = JS.construct(tm.Registry, regOpts);
+  injectColorMapStyles();
+}
+
+void requestGrammarForLanguage(string langId) {
+  string scope = scopeForLanguage(langId);
+  if (scope.length == 0) {
+    return;
+  }
+  if (tmState.grammarsByScope.get(scope) != null) {
+    return;
+  }
+  if (tmState.loadingScopes.get(scope) != null || tmState.failedScopes.get(scope) != null) {
+    return;
+  }
+  if (!tmState.registry.truthy()) {
+    if (tmState.pendingLangs.indexOf(langId) < 0) {
+      tmState.pendingLangs.push(langId);
+    }
+    bootRuntime();
+    return;
+  }
+
+  tmState.loadingScopes.set(scope, true);
+  TextMateServiceState st = tmState;
+  string targetLang = langId;
+  string targetScope = scope;
+
+  st.registry.loadGrammar(targetScope).then((JsValue grammar) => {
+    st.loadingScopes.delete(targetScope);
+    if (grammar.truthy()) {
+      st.grammarsByScope.set(targetScope, grammar);
+      st.htmlCacheCur = new Map();
+      st.htmlCachePrev = new Map();
+      triggerEditorRepaint(targetLang);
+    } else {
+      st.failedScopes.set(targetScope, true);
+    }
+  }, (JsValue err) => {
+    st.loadingScopes.delete(targetScope);
+    st.failedScopes.set(targetScope, true);
+    console.warn("TextMate grammar load failed for " + targetScope);
+  });
+}
+
+void bootRuntime() {
+  if (tmState.runtimeBooting || tmState.registry.truthy()) {
+    return;
+  }
+  tmState.runtimeBooting = true;
+  TextMateServiceState st = tmState;
+  (loadTextMateRuntime() as JsValue).then((JsValue ignored) => {
+    st.runtimeBooting = false;
+    ensureRegistry();
+    string[] queued = st.pendingLangs.slice(0);
+    st.pendingLangs = [];
+    for (string lang of queued) {
+      requestGrammarForLanguage(lang);
+    }
+  }, (JsValue err) => {
+    st.runtimeBooting = false;
+    console.warn("TextMate runtime failed to initialize");
+  });
+}
+
+// ---- High-performance HTML formatting & checkpointed tokenization --------------------
+
+string repeatSpaces(int n) {
+  if (n == 1) { return " "; }
+  if (n == 2) { return "  "; }
+  if (n == 3) { return "   "; }
+  if (n == 4) { return "    "; }
+  string out = "";
+  for (int i = 0; i < n; i++) {
+    out = out + " ";
+  }
+  return out;
+}
+
+string escapeAndExpandSlice(string line, int start, int end, int tabSize, TabCursor cursor) {
+  int segStart = start;
+  string out = "";
+  bool dirty = false;
+  for (int i = start; i < end; i++) {
+    int ch = line.charCodeAt(i);
+    if (ch == 9) {
+      if (i > segStart) {
+        out = out + line.slice(segStart, i);
+      }
+      int n = tabSize - (cursor.col % tabSize);
+      out = out + repeatSpaces(n);
+      cursor.col = cursor.col + n;
+      segStart = i + 1;
+      dirty = true;
+    } else if (ch == 38) {
+      if (i > segStart) {
+        out = out + line.slice(segStart, i);
+      }
+      out = out + "&amp;";
+      cursor.col = cursor.col + 1;
+      segStart = i + 1;
+      dirty = true;
+    } else if (ch == 60) {
+      if (i > segStart) {
+        out = out + line.slice(segStart, i);
+      }
+      out = out + "&lt;";
+      cursor.col = cursor.col + 1;
+      segStart = i + 1;
+      dirty = true;
+    } else if (ch == 62) {
+      if (i > segStart) {
+        out = out + line.slice(segStart, i);
+      }
+      out = out + "&gt;";
+      cursor.col = cursor.col + 1;
+      segStart = i + 1;
+      dirty = true;
+    } else {
+      cursor.col = cursor.col + 1;
+    }
+  }
+  if (!dirty) {
+    return line.slice(start, end);
+  }
+  if (segStart < end) {
+    out = out + line.slice(segStart, end);
+  }
+  return out;
+}
+
+string plainFallbackSpan(string line, int tabSize) {
+  if (line.length == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  TabCursor cursor = new TabCursor();
+  return `<span class="mtk1">${escapeAndExpandSlice(line, 0, line.length, tabSize, cursor)}</span>`;
+}
+
+string renderBinaryTokens(string line, JsValue tokens, int tabSize) {
+  int lineLen = line.length;
+  if (lineLen == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  int tokLen = tokens.length as JsValue as int;
+  if (tokLen < 2) {
+    return plainFallbackSpan(line, tabSize);
+  }
+  TabCursor cursor = new TabCursor();
+  string html = "";
+  int i = 0;
+  while (i < tokLen) {
+    int start = (tokens[i] as JsValue as int) | 0;
+    int meta = (tokens[i + 1] as JsValue as int) | 0;
+    int end = if (i + 2 < tokLen) { (tokens[i + 2] as JsValue as int) | 0 } else { lineLen };
+    if (start < 0) { start = 0; }
+    if (end > lineLen) { end = lineLen; }
+    if (end > start) {
+      int fg = (meta >>> 15) & 511;
+      if (fg <= 0) {
+        fg = 1;
+      }
+      int fs = (meta >>> 11) & 15;
+      string cls = `mtk${fg}`;
+      if ((fs & 1) != 0) { cls = cls + " mtki"; }
+      if ((fs & 2) != 0) { cls = cls + " mtkb"; }
+      if ((fs & 4) != 0) { cls = cls + " mtku"; }
+      if ((fs & 8) != 0) { cls = cls + " mtks"; }
+      string text = escapeAndExpandSlice(line, start, end, tabSize, cursor);
+      html = html + `<span class="${cls}">${text}</span>`;
+    }
+    i = i + 2;
+  }
+  if (html.length == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  return html;
+}
+
+string readLineAt(JsValue rawLines, int idx) {
+  JsValue v = rawLines[idx];
+  if (typeof v != "string") {
+    return "";
+  }
+  string s = v as string;
+  if (s.endsWith("\r")) {
+    return s.slice(0, s.length - 1);
+  }
+  return s;
+}
+
+string? cacheGet(string key) {
+  string? hit = tmState.htmlCacheCur.get(key);
+  if (hit != null) {
+    return hit;
+  }
+  string? prev = tmState.htmlCachePrev.get(key);
+  if (prev != null) {
+    cachePut(key, prev);
+    return prev;
+  }
+  return null;
+}
+
+void cachePut(string key, string html) {
+  if (tmState.htmlCacheCur.size >= HTML_CACHE_BUCKET_LIMIT) {
+    tmState.htmlCachePrev = tmState.htmlCacheCur;
+    tmState.htmlCacheCur = new Map();
+  }
+  tmState.htmlCacheCur.set(key, html);
+}
+
+DocTokenState getDocState(int docId, string langId, int versionId) {
+  DocTokenState? hit = tmState.docStates.get(docId);
+  if (hit != null) {
+    DocTokenState st = hit;
+    if (st.langId != langId || st.versionId != versionId || st.themeGen != tmState.themeGen) {
+      st.reset(langId, versionId, tmState.themeGen, tmState.initialStack);
+    }
+    return st;
+  }
+  if (tmState.docStates.size >= MAX_DOC_STATES) {
+    tmState.docStates = new Map();
+  }
+  DocTokenState fresh = new DocTokenState(langId, versionId, tmState.themeGen, tmState.initialStack);
+  tmState.docStates.set(docId, fresh);
+  return fresh;
+}
+
+void saveCheckpoint(DocTokenState doc, int lineAfter, JsValue stack) {
+  if (lineAfter % CHECKPOINT_INTERVAL != 0) {
+    return;
+  }
+  int slot = lineAfter / CHECKPOINT_INTERVAL;
+  if (slot == doc.checkpoints.length) {
+    doc.checkpoints.push(stack);
+    doc.farthestLine = lineAfter;
+  } else if (slot >= 0 && slot < doc.checkpoints.length) {
+    doc.checkpoints[slot] = stack;
+  }
+}
+
+string? tokenizeLineHtmlInternal(string langId, int docId, int versionId, int lineIdx, JsValue rawLines, int tabSize) {
+  if (lineIdx < 0 || !rawLines.truthy()) {
+    return null;
+  }
+  int totalLines = rawLines.length as JsValue as int;
+  if (lineIdx >= totalLines) {
+    return null;
+  }
+  string scope = scopeForLanguage(langId);
+  if (scope.length == 0) {
+    return null;
+  }
+
+  JsValue? grammarOpt = tmState.grammarsByScope.get(scope);
+  if (grammarOpt == null) {
+    requestGrammarForLanguage(langId);
+    return null;
+  }
+  JsValue grammar = grammarOpt as JsValue;
+
+  int ts = tabSize | 0;
+  if (ts <= 0) {
+    ts = 4;
+  }
+
+  string cacheKey = `${docId}:${versionId}:${tmState.themeGen}:${ts}:${lineIdx}`;
+  string? cached = cacheGet(cacheKey);
+  if (cached != null) {
+    return cached;
+  }
+
+  string targetLine = readLineAt(rawLines, lineIdx);
+  if (targetLine.length > MAX_LINE_LEN) {
+    string plain = plainFallbackSpan(targetLine, ts);
+    cachePut(cacheKey, plain);
+    return plain;
+  }
+
+  DocTokenState doc = getDocState(docId, langId, versionId);
+  JsValue stack = tmState.initialStack;
+  int startLine = 0;
+  bool exact = true;
+
+  // Fast path: sequential viewport painting reuses the previous line's ruleStack in O(1).
+  if (doc.lastLineIdx == lineIdx - 1 && doc.lastEndStack.truthy()) {
+    stack = doc.lastEndStack;
+    startLine = lineIdx;
+    exact = doc.lastStackExact;
+  } else if (lineIdx > doc.farthestLine + JUMP_BUDGET) {
+    // Jump-scroll budget: never synchronously tokenize tens of thousands of lines on a jump.
+    startLine = lineIdx - WARMUP_LINES;
+    if (startLine < 0) {
+      startLine = 0;
+    }
+    stack = tmState.initialStack;
+    exact = false;
+  } else {
+    int slot = lineIdx / CHECKPOINT_INTERVAL;
+    if (slot >= doc.checkpoints.length) {
+      slot = doc.checkpoints.length - 1;
+    }
+    if (slot < 0) {
+      slot = 0;
+    }
+    stack = doc.checkpoints[slot];
+    startLine = slot * CHECKPOINT_INTERVAL;
+    exact = true;
+  }
+
+  // Advance state stack from startLine up to lineIdx - 1.
+  int cur = startLine;
+  while (cur < lineIdx) {
+    string prevLine = readLineAt(rawLines, cur);
+    if (prevLine.length <= MAX_LINE_LEN) {
+      JsValue prevRes = grammar.tokenizeLine2(prevLine, stack, TOKENIZE_TIME_LIMIT_MS);
+      stack = prevRes.ruleStack;
+    }
+    cur = cur + 1;
+    if (exact) {
+      saveCheckpoint(doc, cur, stack);
+    }
+  }
+
+  JsValue res = grammar.tokenizeLine2(targetLine, stack, TOKENIZE_TIME_LIMIT_MS);
+  JsValue endStack = res.ruleStack;
+  doc.lastLineIdx = lineIdx;
+  doc.lastEndStack = endStack;
+  doc.lastStackExact = exact;
+  if (exact) {
+    saveCheckpoint(doc, lineIdx + 1, endStack);
+  }
+
+  string html = renderBinaryTokens(targetLine, res.tokens, ts);
+  cachePut(cacheKey, html);
+  return html;
+}
+
+export string? tokenizeLineHtml(string langId, int docId, int versionId, int lineIdx, JsValue rawLines) {
+  return tokenizeLineHtmlInternal(langId, docId, versionId, lineIdx, rawLines, 4);
+}
+
+export void initTextMate() {
+  if (tmState.initialized) {
+    return;
+  }
+  tmState.initialized = true;
+
+  // Expose synchronous hook for editor fastPaint (returns HTML string or null if grammar pending).
+  globalThis.__vscodelilTextMateTokenize = (string langId, int docId, int versionId, int lineIdx, JsValue rawLines, int tabSize) => {
+    string? html = tokenizeLineHtmlInternal(langId, docId, versionId, lineIdx, rawLines, tabSize);
+    if (html == null) {
+      return null as JsValue;
+    }
+    return html as JsValue;
+  };
+
+  onDidColorThemeChange.event((ColorTheme nextTheme) => {
+    applyRegistryTheme(nextTheme);
+  });
+
+  // Warm up TextMate + Oniguruma WASM in the background so the first file highlights quickly.
+  bootRuntime();
+}

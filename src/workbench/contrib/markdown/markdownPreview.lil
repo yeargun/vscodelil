@@ -1,0 +1,439 @@
+// Built-in Markdown Preview (vs/workbench/contrib/markdown): renders Markdown files via
+// @itslil/marked + @itslil/dompurify inside a live-updating CustomEditorInput with
+// Open Preview (Cmd+Shift+V), Open Preview to the Side (Cmd+K V), and editor title action.
+
+import { Disposer, TextModel } from "../../../lib/monaco";
+import { HTMLElement, Event, div, document, eventTarget, setTimeout, clearTimeout, decodeURIComponent, console } from "vscode-base/src/browser/dom";
+import { basename, dirname } from "vscode-base/src/common/strings";
+import { invoke, readFile } from "../../../base/host";
+import { registerCommand, registerKeybinding, appendMenuItem } from "../../../platform/commands";
+import { CustomEditorInput, OpenOptions, pinnedOptions, openCustomEditor, openFile, activeFile, onDidActiveEditorChange } from "../../services/editorService";
+import { TextFile, getTextFile, resolveTextFile } from "../../parts/editor/textFiles";
+import { notifyInfo } from "../../services/notification";
+
+extern JsValue globalThis;
+
+class MarkdownRuntimeState {
+  JsValue markedMod = null as JsValue;
+  JsValue purify = null as JsValue;
+  bool loaded = false;
+  Task<JsValue>? pending = null;
+}
+
+MarkdownRuntimeState mdRuntime = new MarkdownRuntimeState();
+
+class MarkdownPreviewController {
+  string filePath;
+  HTMLElement hostEl;
+  HTMLElement previewEl;
+  TextModel? model = null;
+  Disposer? modelListener = null;
+  int debounceTimer = 0;
+  bool disposed = false;
+
+  init(string filePath, HTMLElement container) {
+    this.filePath = filePath;
+    this.hostEl = div(container, "vscodelil-markdown-preview-host");
+    this.hostEl.tabIndex = 0;
+    this.previewEl = div(this.hostEl, "vscodelil-markdown-preview");
+    this.previewEl.textContent = "Loading preview...";
+    this.installLinkHandler();
+    this.mount();
+  }
+
+  void installLinkHandler() {
+    MarkdownPreviewController self = this;
+    this.previewEl.addEventListener("click", (Event e) => {
+      HTMLElement? target = eventTarget(e);
+      if (target == null) {
+        return;
+      }
+      HTMLElement? anchor = target.closest("a");
+      if (anchor == null) {
+        return;
+      }
+      string? hrefOpt = anchor.getAttribute("href");
+      if (hrefOpt == null) {
+        return;
+      }
+      string href = hrefOpt.trim();
+      if (href.length == 0) {
+        return;
+      }
+      e.preventDefault();
+      self.handleLinkClick(href);
+    });
+  }
+
+  void handleLinkClick(string href) {
+    if (href.startsWith("http://") || href.startsWith("https://") || href.startsWith("mailto:")) {
+      invoke("shell.openExternal", href as JsValue);
+      return;
+    }
+    if (href.startsWith("#")) {
+      this.scrollToAnchor(href.slice(1));
+      return;
+    }
+    // Relative or absolute workspace file link (strip #hash and ?query).
+    string clean = href;
+    int hashIdx = clean.indexOf("#");
+    if (hashIdx >= 0) {
+      clean = clean.slice(0, hashIdx);
+    }
+    int qIdx = clean.indexOf("?");
+    if (qIdx >= 0) {
+      clean = clean.slice(0, qIdx);
+    }
+    try {
+      clean = decodeURIComponent(clean);
+    } catch (auto err) {
+    }
+    if (clean.length == 0) {
+      return;
+    }
+    string resolved = resolveRelativeFilePath(dirname(this.filePath), clean);
+    openFile(resolved, pinnedOptions());
+  }
+
+  void scrollToAnchor(string rawAnchor) {
+    string decoded = rawAnchor;
+    try {
+      decoded = decodeURIComponent(rawAnchor);
+    } catch (auto err) {
+    }
+    string targetSlug = slugifyHeading(decoded);
+    JsValue nodes = this.previewEl.querySelectorAll("[id], a[name]");
+    int n = nodes.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      HTMLElement node = nodes[i] as JsValue as HTMLElement;
+      string nid = node.id;
+      string nname = node.getAttribute("name") ?? "";
+      if (nid == decoded || nid == rawAnchor || nid == targetSlug || nname == decoded || nname == rawAnchor) {
+        node.scrollIntoView(object { behavior: "smooth", block: "start" });
+        return;
+      }
+    }
+  }
+
+  void attachModel(TextModel m) {
+    if (this.disposed) {
+      return;
+    }
+    TextModel? prevModel = this.model;
+    if (prevModel != null && prevModel == m) {
+      return;
+    }
+    Disposer? prevSub = this.modelListener;
+    if (prevSub != null) {
+      prevSub.dispose();
+      this.modelListener = null;
+    }
+    this.model = m;
+    MarkdownPreviewController self = this;
+    this.modelListener = m.onDidChangeContent((JsValue ev) => {
+      self.scheduleUpdate();
+    });
+  }
+
+  void ensureModelAttached() {
+    if (this.disposed) {
+      return;
+    }
+    TextModel? cur = this.model;
+    if (cur != null && !cur.isDisposed()) {
+      return;
+    }
+    TextFile? tf = getTextFile(this.filePath);
+    if (tf != null) {
+      this.attachModel(tf.model);
+      this.scheduleUpdate();
+    }
+  }
+
+  void scheduleUpdate() {
+    if (this.disposed) {
+      return;
+    }
+    if (this.debounceTimer != 0) {
+      clearTimeout(this.debounceTimer);
+    }
+    MarkdownPreviewController self = this;
+    this.debounceTimer = setTimeout(() => {
+      self.debounceTimer = 0;
+      if (self.disposed) {
+        return;
+      }
+      TextModel? m = self.model;
+      if (m != null && !m.isDisposed()) {
+        self.renderMarkdown(m.getValue());
+      }
+    }, 120);
+  }
+
+  async void mount() {
+    try {
+      await loadMarkdownRuntime();
+    } catch (auto err) {
+      if (!this.disposed) {
+        this.previewEl.textContent = "Failed to load Markdown renderer.";
+      }
+      console.warn("Markdown preview runtime failed to load");
+      return;
+    }
+    if (this.disposed) {
+      return;
+    }
+    string source = "";
+    try {
+      TextFile? existing = getTextFile(this.filePath);
+      if (existing != null) {
+        this.attachModel(existing.model);
+        source = existing.model.getValue();
+      } else {
+        TextFile resolved = await resolveTextFile(this.filePath);
+        if (this.disposed) {
+          return;
+        }
+        this.attachModel(resolved.model);
+        source = resolved.model.getValue();
+      }
+    } catch (auto err) {
+      try {
+        source = await readFile(this.filePath);
+      } catch (auto readErr) {
+        if (!this.disposed) {
+          this.previewEl.textContent = "Unable to read " + basename(this.filePath);
+        }
+        return;
+      }
+    }
+    if (!this.disposed) {
+      this.renderMarkdown(source);
+    }
+  }
+
+  void renderMarkdown(string source) {
+    if (this.disposed || !mdRuntime.loaded) {
+      return;
+    }
+    try {
+      string rawHtml = mdRuntime.markedMod.parse(source, object { gfm: true, breaks: false }) as string;
+      string cleanHtml = mdRuntime.purify.sanitize(rawHtml) as string;
+      this.previewEl.innerHTML = cleanHtml;
+      assignHeadingIds(this.previewEl);
+    } catch (auto err) {
+      this.previewEl.textContent = source;
+    }
+  }
+
+  void dispose() {
+    this.disposed = true;
+    if (this.debounceTimer != 0) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = 0;
+    }
+    Disposer? sub = this.modelListener;
+    if (sub != null) {
+      sub.dispose();
+      this.modelListener = null;
+    }
+    this.model = null;
+  }
+}
+
+class MarkdownRegistryState {
+  bool registered = false;
+  Map<string, MarkdownPreviewController> controllers = new Map();
+}
+
+MarkdownRegistryState mdRegistry = new MarkdownRegistryState();
+
+// ---- dynamic ESM loading (matches src/lib/xterm.lil) ---------------------------------
+
+JsValue dynamicImport(string url) {
+  JsValue fn = JS.construct(globalThis.Function, "u", "return import(u)");
+  return fn(url);
+}
+
+string resolveLibUrl(string relativePath) {
+  JsValue base = (document as JsValue).baseURI;
+  JsValue u = JS.construct(globalThis.URL, relativePath, base);
+  return u.href as string;
+}
+
+Task<JsValue> loadMarkdownRuntime() {
+  if (mdRuntime.loaded) {
+    return globalThis.Promise.resolve(object {
+      marked: mdRuntime.markedMod,
+      purify: mdRuntime.purify
+    }) as JsValue as Task<JsValue>;
+  }
+  Task<JsValue>? existing = mdRuntime.pending;
+  if (existing != null) {
+    return existing;
+  }
+
+  MarkdownRuntimeState rt = mdRuntime;
+  string markedUrl = resolveLibUrl("lib/marked/marked.esm.js");
+  string purifyUrl = resolveLibUrl("lib/dompurify/dompurify.js");
+
+  JsValue prom = globalThis.Promise.all([
+    dynamicImport(markedUrl),
+    dynamicImport(purifyUrl)
+  ] as JsValue).then((JsValue mods) => {
+    JsValue markedMod = mods[0];
+    JsValue purifyMod = mods[1];
+    JsValue defPurify = JS.get(purifyMod, "default");
+    JsValue purifier = if (defPurify.truthy() && typeof defPurify.sanitize == "function") {
+      defPurify
+    } else {
+      purifyMod.createDOMPurify(globalThis.window)
+    };
+    rt.markedMod = markedMod;
+    rt.purify = purifier;
+    rt.loaded = true;
+    return object { marked: markedMod, purify: purifier };
+  }, (JsValue err) => {
+    rt.pending = null;
+    throw err;
+  });
+
+  Task<JsValue> task = prom as JsValue as Task<JsValue>;
+  rt.pending = task;
+  return task;
+}
+
+// ---- path & heading slug helpers -----------------------------------------------------
+
+string resolveRelativeFilePath(string baseDir, string relPath) {
+  string raw = if (relPath.startsWith("/")) { relPath } else { baseDir + "/" + relPath };
+  string[] parts = raw.split("/");
+  string[] stack = [];
+  for (string part of parts) {
+    if (part.length == 0 || part == ".") {
+      continue;
+    }
+    if (part == "..") {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  return "/" + stack.join("/");
+}
+
+string slugifyHeading(string text) {
+  string s = text.trim().toLowerCase();
+  s = s.replace(new Regex("[^a-z0-9\\s_-]", "g"), "");
+  s = s.replace(new Regex("\\s+", "g"), "-");
+  return s;
+}
+
+void assignHeadingIds(HTMLElement root) {
+  JsValue headings = root.querySelectorAll("h1, h2, h3, h4, h5, h6");
+  int n = headings.length as JsValue as int;
+  Map<string, int> counts = new Map();
+  for (int i = 0; i < n; i++) {
+    HTMLElement h = headings[i] as JsValue as HTMLElement;
+    if (h.id.length > 0) {
+      continue;
+    }
+    string baseSlug = slugifyHeading(h.textContent);
+    if (baseSlug.length == 0) {
+      continue;
+    }
+    int? seen = counts.get(baseSlug);
+    if (seen == null) {
+      counts.set(baseSlug, 1);
+      h.id = baseSlug;
+    } else {
+      int next = seen;
+      counts.set(baseSlug, next + 1);
+      h.id = `${baseSlug}-${next}`;
+    }
+  }
+}
+
+// ---- preview opening & registration --------------------------------------------------
+
+string resolveTargetPath(JsValue arg) {
+  if (arg is string) {
+    string p = arg;
+    if (p.length > 0) {
+      return p;
+    }
+  }
+  return activeFile();
+}
+
+void openMarkdownPreview(JsValue arg, bool sideBySide) {
+  string path = resolveTargetPath(arg);
+  if (path.length == 0) {
+    notifyInfo("Open a Markdown file to preview it.");
+    return;
+  }
+
+  string previewPath = path;
+  CustomEditorInput input = new CustomEditorInput(
+    "workbench.editor.markdownPreview",
+    previewPath,
+    "Preview " + basename(previewPath),
+    (HTMLElement host) => {
+      MarkdownPreviewController? prev = mdRegistry.controllers.get(previewPath);
+      if (prev != null) {
+        prev.dispose();
+      }
+      MarkdownPreviewController ctrl = new MarkdownPreviewController(previewPath, host);
+      mdRegistry.controllers.set(previewPath, ctrl);
+    }
+  );
+  input.icon = "open-preview";
+  input.onDispose = () => {
+    MarkdownPreviewController? existing = mdRegistry.controllers.get(previewPath);
+    if (existing != null) {
+      existing.dispose();
+      mdRegistry.controllers.delete(previewPath);
+    }
+  };
+  input.onFocus = () => {
+    MarkdownPreviewController? existing = mdRegistry.controllers.get(previewPath);
+    if (existing != null) {
+      existing.hostEl.focus();
+    }
+  };
+
+  OpenOptions opts = pinnedOptions();
+  opts.sideBySide = sideBySide;
+  openCustomEditor(input, opts);
+}
+
+export void registerMarkdownPreview() {
+  if (mdRegistry.registered) {
+    return;
+  }
+  mdRegistry.registered = true;
+
+  string mdWhen = "editorLangId == 'markdown' || resourceExtname == '.md' || resourceExtname == '.markdown'";
+
+  registerCommand("markdown.showPreview", "Open Preview", "Markdown", (JsValue arg) => {
+    openMarkdownPreview(arg, false);
+  });
+  registerKeybinding("cmd+shift+v", "markdown.showPreview", mdWhen);
+
+  registerCommand("markdown.showPreviewToSide", "Open Preview to the Side", "Markdown", (JsValue arg) => {
+    openMarkdownPreview(arg, true);
+  });
+  registerKeybinding("cmd+k v", "markdown.showPreviewToSide", mdWhen);
+
+  appendMenuItem("editor/title", "markdown.showPreviewToSide", "Open Preview to the Side", "open-preview", "navigation", 10, mdWhen);
+  appendMenuItem("editor/title", "markdown.showPreview", "Open Preview", "", "1_markdown", 10, mdWhen);
+
+  // Re-attach live model listener if a source Markdown file is closed and reopened later.
+  onDidActiveEditorChange.on(() => {
+    for (string p, MarkdownPreviewController ctrl of mdRegistry.controllers) {
+      ctrl.ensureModelAttached();
+    }
+  });
+}

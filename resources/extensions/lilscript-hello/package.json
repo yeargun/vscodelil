@@ -1,0 +1,35 @@
+{
+  "name": "lilscript-hello",
+  "publisher": "itslil",
+  "version": "1.0.0",
+  "displayName": "LilScript JS Extension Demo",
+  "description": "Sample plain-JavaScript VS Code extension running natively inside Code - LilScript.",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onCommand:lilscript.hello",
+    "onCommand:lilscript.webviewDemo",
+    "onCommand:lilscript.diagnose"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "lilscript.hello",
+        "title": "LilScript: Hello from JS Extension"
+      },
+      {
+        "command": "lilscript.webviewDemo",
+        "title": "LilScript: Open JS Webview Panel"
+      },
+      {
+        "command": "lilscript.diagnose",
+        "title": "LilScript: Report Sample Diagnostic"
+      }
+    ]
+  }
+}

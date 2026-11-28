@@ -2,6 +2,7 @@
 // workspace and settings, builds the layout and starts every part and contribution.
 
 import { monacoReady } from "./lib/monaco";
+import { installFastPaint } from "./lib/fastPaint";
 import { document, console } from "vscode-base/src/browser/dom";
 import { onHost } from "./base/host";
 import { installNativeContextMenu } from "./base/contextmenu";
@@ -25,17 +26,21 @@ import { registerDebug } from "./workbench/contrib/debug/debugView";
 import { registerExtensions } from "./workbench/contrib/extensions/extensionsView";
 import { registerTerminal } from "./workbench/contrib/terminal/terminalView";
 import { registerProblems } from "./workbench/contrib/markers/problemsView";
-import { registerOutput } from "./workbench/contrib/output/outputView";
+import { registerOutput, handleExtensionOutput } from "./workbench/contrib/output/outputView";
 import { registerPorts } from "./workbench/contrib/remote/portsView";
 import { registerChat } from "./workbench/contrib/chat/chatView";
 import { registerPreferences } from "./workbench/contrib/preferences/preferences";
 import { registerThemes } from "./workbench/contrib/themes/themes";
 import { registerWelcome } from "./workbench/contrib/welcome/welcome";
+import { registerMarkdownPreview } from "./workbench/contrib/markdown/markdownPreview";
 import { registerStatusbarEntries } from "./workbench/contrib/statusbarEntries";
 import { registerApiCommands } from "./workbench/contrib/apiCommands";
 import { initScm } from "./workbench/services/scm";
+import { initTextMate } from "./workbench/services/textMate";
+import { initExtHostService, onExtensionOutput } from "./workbench/services/extHostService";
 
 async void main() {
+  installFastPaint();
   installNativeContextMenu();
   installKeyboardDispatcher();
   await loadWorkspace();
@@ -47,6 +52,7 @@ async void main() {
   if (theme != null) {
     applyTheme(theme);
   }
+  initTextMate();
   createLayout(document.body);
 
   registerContainers();
@@ -63,6 +69,7 @@ async void main() {
   registerCoreActions();
   registerPreferences();
   registerThemes();
+  registerMarkdownPreview();
   registerStatusbarEntries();
   registerApiCommands();
 
@@ -77,6 +84,14 @@ async void main() {
   auxiliarybar.open("workbench.panel.chat");
   registerWelcome();
   initScm();
+  onExtensionOutput.event((JsValue ev) => {
+    string ch = if (ev.channel is string) { ev.channel as string } else { "" };
+    string kd = if (ev.kind is string) { ev.kind as string } else { "append" };
+    string txt = if (ev.text is string) { ev.text as string } else { "" };
+    bool pf = ev.preserveFocus.truthy();
+    handleExtensionOutput(ch, kd, txt, pf);
+  });
+  initExtHostService();
 
   onHost("menu.command", (JsValue id) => { executeCommand(id as string, null as JsValue); });
   onHost("window.focus", (JsValue focused) => { setTitlebarActive(focused.truthy()); });

@@ -8,9 +8,11 @@
 //   node scripts/build.mjs [--profile dev|fast|balanced|max] [--only main|renderer|css] [--no-lock]
 import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 
+const require = createRequire(import.meta.url);
 const root = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const args = process.argv.slice(2);
 const flag = (name, fallback) => {
@@ -23,7 +25,15 @@ const writeLock = !args.includes("--no-lock");
 const lilscript = process.env.LILSCRIPT ?? join(process.env.HOME, "lilscript/target/release/lilscript");
 const monacolil = process.env.MONACOLIL ?? join(process.env.HOME, "monacolil/dist");
 const xtermlil = process.env.XTERMLIL ?? join(process.env.HOME, "xtermlil/dist");
-const ripgrepBin = process.env.RIPGREPLIL_BIN ?? join(process.env.HOME, "ripgreplil/bin/darwin-arm64/rg");
+const textmatelil = process.env.TEXTMATELIL ?? join(process.env.HOME, "vscode-textmatelil/dist");
+const onigurumalil = process.env.ONIGURUMALIL ?? join(process.env.HOME, "vscode-onigurumalil");
+const markedlil = process.env.MARKEDLIL ?? join(process.env.HOME, "markedlil/dist");
+const dompurifylil = process.env.DOMPURIFYLIL ?? join(process.env.HOME, "dompurifylil/dist");
+let officialRgBin = null;
+try {
+  officialRgBin = require("@vscode/ripgrep").rgPath;
+} catch {}
+const ripgrepBin = process.env.VSCODELIL_RG_BIN ?? (officialRgBin && existsSync(officialRgBin) ? officialRgBin : null) ?? process.env.RIPGREPLIL_BIN ?? join(process.env.HOME, "ripgreplil/bin/darwin-arm64/rg");
 const ptyHelperBin = process.env.NODE_PTY_HELPER ?? join(process.env.HOME, "node-ptylil/prebuilds/darwin-arm64/pty-helper");
 const vendor = join(root, "vendor/vscode");
 // VSCODELIL_OUT: a separate output directory (parallel sessions each build into their own).
@@ -43,26 +53,115 @@ function compile(entry, output, extra) {
   execFileSync(lilscript, [entry, ...extra, ...lockArgs, "--profile", profile, "-o", output], { cwd: root, stdio: "inherit" });
 }
 
+const GRAMMAR_FILES = [
+  ["typescript-basics/syntaxes/TypeScript.tmLanguage.json", "TypeScript.tmLanguage.json"],
+  ["typescript-basics/syntaxes/TypeScriptReact.tmLanguage.json", "TypeScriptReact.tmLanguage.json"],
+  ["javascript/syntaxes/JavaScript.tmLanguage.json", "JavaScript.tmLanguage.json"],
+  ["javascript/syntaxes/JavaScriptReact.tmLanguage.json", "JavaScriptReact.tmLanguage.json"],
+  ["json/syntaxes/JSON.tmLanguage.json", "JSON.tmLanguage.json"],
+  ["json/syntaxes/JSONC.tmLanguage.json", "JSONC.tmLanguage.json"],
+  ["html/syntaxes/html.tmLanguage.json", "html.tmLanguage.json"],
+  ["css/syntaxes/css.tmLanguage.json", "css.tmLanguage.json"],
+  ["scss/syntaxes/scss.tmLanguage.json", "scss.tmLanguage.json"],
+  ["markdown-basics/syntaxes/markdown.tmLanguage.json", "markdown.tmLanguage.json"],
+  ["python/syntaxes/MagicPython.tmLanguage.json", "MagicPython.tmLanguage.json"],
+  ["rust/syntaxes/rust.tmLanguage.json", "rust.tmLanguage.json"],
+  ["go/syntaxes/go.tmLanguage.json", "go.tmLanguage.json"],
+  ["cpp/syntaxes/c.tmLanguage.json", "c.tmLanguage.json"],
+  ["cpp/syntaxes/cpp.tmLanguage.json", "cpp.tmLanguage.json"],
+  ["java/syntaxes/java.tmLanguage.json", "java.tmLanguage.json"],
+  ["shellscript/syntaxes/shell-unix-bash.tmLanguage.json", "shell-unix-bash.tmLanguage.json"],
+  ["yaml/syntaxes/yaml.tmLanguage.json", "yaml.tmLanguage.json"],
+  ["xml/syntaxes/xml.tmLanguage.json", "xml.tmLanguage.json"],
+  ["diff/syntaxes/diff.tmLanguage.json", "diff.tmLanguage.json"],
+  ["yaml/syntaxes/yaml-1.2.tmLanguage.json", "yaml-1.2.tmLanguage.json"],
+  ["yaml/syntaxes/yaml-embedded.tmLanguage.json", "yaml-embedded.tmLanguage.json"],
+  ["yaml/syntaxes/yaml-1.1.tmLanguage.json", "yaml-1.1.tmLanguage.json"],
+  ["yaml/syntaxes/yaml-1.0.tmLanguage.json", "yaml-1.0.tmLanguage.json"],
+  ["yaml/syntaxes/yaml-1.3.tmLanguage.json", "yaml-1.3.tmLanguage.json"],
+  ["cpp/syntaxes/cpp.embedded.macro.tmLanguage.json", "cpp.embedded.macro.tmLanguage.json"],
+  ["scss/syntaxes/sassdoc.tmLanguage.json", "sassdoc.tmLanguage.json"],
+  ["python/syntaxes/MagicRegExp.tmLanguage.json", "MagicRegExp.tmLanguage.json"],
+];
+
+function patchMonacoPaintHook(src) {
+  let out = src;
+  out = out.replace(
+    'get "hostPaintEditor"(){return h0["hostPaintEditor"]}',
+    'get "hostPaintEditor"(){return function(){return (globalThis.__vscodelilPaintEditor||h0["hostPaintEditor"]).apply(this,arguments)}}',
+  );
+  out = out.replace(
+    'get "hostCoordsToPosition"(){return h0["hostCoordsToPosition"]}',
+    'get "hostCoordsToPosition"(){return function(){return (globalThis.__vscodelilCoordsToPosition||h0["hostCoordsToPosition"]).apply(this,arguments)}}',
+  );
+  if (!out.includes("__vscodelilPaintEditor")) {
+    throw new Error("patchMonacoPaintHook failed: hostPaintEditor getter not found in monaco.esm.js");
+  }
+  return out;
+}
+
 // Runtime files that LilScript modules import with `import extern` must exist next to the
 // source at compile time and next to the output at run time: src/lib/ mirrors out/renderer/lib/.
 function syncRuntimeLibs() {
   const libSrc = join(root, "src/lib");
   mkdirSync(join(libSrc, "monaco"), { recursive: true });
-  cpSync(join(monacolil, "monaco.esm.js"), join(libSrc, "monaco/monaco.esm.js"));
+  const monacoRaw = readFileSync(join(monacolil, "monaco.esm.js"), "utf8");
+  writeFileSync(join(libSrc, "monaco/monaco.esm.js"), patchMonacoPaintHook(monacoRaw), "utf8");
   cpSync(join(monacolil, "workers"), join(libSrc, "monaco/workers"), { recursive: true });
   const xtermJs = join(xtermlil, "xterm.js");
   if (existsSync(xtermJs)) {
     mkdirSync(join(libSrc, "xterm"), { recursive: true });
     cpSync(xtermJs, join(libSrc, "xterm/xterm.js"));
   }
+  const tmJs = join(textmatelil, "vscode-textmate.js");
+  if (existsSync(tmJs)) {
+    mkdirSync(join(libSrc, "textmate"), { recursive: true });
+    cpSync(tmJs, join(libSrc, "textmate/vscode-textmate.js"));
+  }
+  const onigJs = join(onigurumalil, "dist/vscode-oniguruma.js");
+  const onigWasm = join(onigurumalil, "release/onig.wasm");
+  if (existsSync(onigJs) && existsSync(onigWasm)) {
+    mkdirSync(join(libSrc, "oniguruma"), { recursive: true });
+    cpSync(onigJs, join(libSrc, "oniguruma/vscode-oniguruma.js"));
+    cpSync(onigWasm, join(libSrc, "oniguruma/onig.wasm"));
+  }
+  const markedJs = join(markedlil, "marked.esm.js");
+  if (existsSync(markedJs)) {
+    mkdirSync(join(libSrc, "marked"), { recursive: true });
+    cpSync(markedJs, join(libSrc, "marked/marked.esm.js"));
+  }
+  const dompurifyJs = join(dompurifylil, "dompurify.js");
+  if (existsSync(dompurifyJs)) {
+    mkdirSync(join(libSrc, "dompurify"), { recursive: true });
+    cpSync(dompurifyJs, join(libSrc, "dompurify/dompurify.js"));
+  }
   writeFileSync(join(libSrc, "themes.js"), themeModule());
-  cpSync(libSrc, join(rendererOut, "lib"), { recursive: true });
+  const outLib = join(rendererOut, "lib");
+  rmSync(outLib, { recursive: true, force: true });
+  cpSync(libSrc, outLib, {
+    recursive: true,
+    filter: (p) => !p.endsWith(".lil") && !p.endsWith(".manifest.json") && !p.endsWith(".DS_Store"),
+  });
+  const grammarsOut = join(rendererOut, "grammars");
+  mkdirSync(grammarsOut, { recursive: true });
+  for (const [relSrc, destName] of GRAMMAR_FILES) {
+    const fullSrc = join(vendor, "extensions", relSrc);
+    if (existsSync(fullSrc)) {
+      cpSync(fullSrc, join(grammarsOut, destName));
+    }
+  }
 }
 
 function copyMainAssets() {
   const productSrc = join(root, "resources/product.json");
   if (existsSync(productSrc)) {
     cpSync(productSrc, join(out, "product.json"));
+  }
+  const extSrc = join(root, "resources/extensions");
+  if (existsSync(extSrc)) {
+    const extOut = join(out, "extensions");
+    rmSync(extOut, { recursive: true, force: true });
+    cpSync(extSrc, extOut, { recursive: true });
   }
   const binOut = join(out, "bin");
   mkdirSync(binOut, { recursive: true });
@@ -207,10 +306,93 @@ function buildCss() {
   css += readFileSync(join(root, "resources/file-icon-theme.css"), "utf8").replace(/url\('vscode-file[^']*seti\\\.woff'\)/, "url('media/seti.woff')") + "\n";
   css += readFileSync(join(root, "resources/workbench-misc.css"), "utf8") + "\n";
   for (const extra of readdirSync(join(root, "src")).length ? collectPortCss() : []) css += extra;
-  writeFileSync(join(rendererOut, "workbench.css"), css);
-  mkdirSync(join(rendererOut, "themes"), { recursive: true });
-  cpSync(join(root, "resources/themes/css"), join(rendererOut, "themes"), { recursive: true });
-  console.log(`  css: ${files.length} VS Code stylesheets, ${(css.length / 1024) | 0} KiB`);
+  const minCss = minifyCss(css);
+  writeFileSync(join(rendererOut, "workbench.css"), minCss);
+  const themesOut = join(rendererOut, "themes");
+  mkdirSync(themesOut, { recursive: true });
+  for (const name of readdirSync(join(root, "resources/themes/css"))) {
+    const srcPath = join(root, "resources/themes/css", name);
+    const dstPath = join(themesOut, name);
+    if (name.endsWith(".css")) {
+      writeFileSync(dstPath, minifyCss(readFileSync(srcPath, "utf8")));
+    } else {
+      cpSync(srcPath, dstPath);
+    }
+  }
+  console.log(`  css: ${files.length} VS Code stylesheets, ${(minCss.length / 1024) | 0} KiB (minified from ${(css.length / 1024) | 0} KiB)`);
+}
+
+// Fast O(N) string-aware CSS minifier (preserves strings, url(), and calc() operator spacing).
+function minifyCss(src) {
+  const parts = [];
+  let i = 0;
+  const n = src.length;
+  let inQuote = "";
+  let parenDepth = 0;
+  let pendingSpace = false;
+  let lastChar = "";
+  let segStart = 0;
+  const flush = (end) => {
+    if (end > segStart) {
+      parts.push(src.slice(segStart, end));
+      lastChar = src[end - 1];
+    }
+  };
+  while (i < n) {
+    const c = src[i];
+    if (inQuote) {
+      if (c === "\\" && i + 1 < n) { i += 2; continue; }
+      if (c === inQuote) inQuote = "";
+      i++;
+      continue;
+    }
+    if (c === "/" && src[i + 1] === "*") {
+      flush(i);
+      i += 2;
+      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i += 2;
+      segStart = i;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      if (pendingSpace) {
+        if (lastChar && !"{}:;,>(".includes(lastChar)) { parts.push(" "); lastChar = " "; }
+        pendingSpace = false;
+      }
+      inQuote = c;
+      i++;
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f") {
+      flush(i);
+      pendingSpace = true;
+      while (i < n && (src[i] === " " || src[i] === "\t" || src[i] === "\n" || src[i] === "\r" || src[i] === "\f")) i++;
+      segStart = i;
+      continue;
+    }
+    if (c === "(") parenDepth++;
+    else if (c === ")" && parenDepth > 0) parenDepth--;
+    if (pendingSpace) {
+      const tightRight = parenDepth === 0 ? "{};,>~" : "{};,";
+      const tightLeft = parenDepth === 0 ? "{}:;,>~" : "{};,(";
+      if (lastChar && !tightLeft.includes(lastChar) && !tightRight.includes(c)) {
+        parts.push(" ");
+        lastChar = " ";
+      }
+      pendingSpace = false;
+    }
+    if (c === "}" && lastChar === ";") {
+      flush(i);
+      if (parts.length > 0) {
+        const lastPart = parts[parts.length - 1];
+        if (lastPart.endsWith(";")) parts[parts.length - 1] = lastPart.slice(0, -1);
+      }
+      segStart = i;
+    }
+    i++;
+  }
+  flush(n);
+  return parts.join("");
 }
 
 // Port-specific styles live next to their LilScript part as *.css.
@@ -235,7 +417,7 @@ function writeHtml() {
 <html>
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: blob: vscode-file:; media-src 'self' vscode-file:; script-src 'self' vscode-file: 'unsafe-eval' blob:; style-src 'self' vscode-file: 'unsafe-inline'; font-src 'self' vscode-file: data:; connect-src 'self' vscode-file:; worker-src 'self' vscode-file: blob:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: blob: vscode-file: https:; media-src 'self' vscode-file:; script-src 'self' vscode-file: 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' vscode-file: 'unsafe-inline'; font-src 'self' vscode-file: data:; connect-src 'self' vscode-file:; frame-src 'self' data: blob:; worker-src 'self' vscode-file: blob:">
 <link rel="stylesheet" href="workbench.css">
 <link rel="stylesheet" id="vscode-theme-css" href="themes/defaults-themes-2026-dark-json.css">
 </head>
@@ -259,6 +441,7 @@ if (!only || only === "renderer") {
 if (!only || only === "main") {
   step("main", () => compile("src/main/main.lil", join(out, "main.js"), ["--format", "cjs"]));
   step("preload", () => compile("src/main/preload.lil", join(out, "preload.js"), ["--format", "cjs"]));
+  step("extHost", () => compile("src/main/extHostProcess.lil", join(out, "extHost.js"), ["--format", "cjs"]));
   step("main assets", copyMainAssets);
 }
 console.log(`built in ${Date.now() - t0} ms`);

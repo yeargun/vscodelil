@@ -1,0 +1,287 @@
+// Extension host process manager (vs/workbench/services/extensions/electron-main):
+// Spawns and supervises the Node.js Extension Host child process (out/extHost.js)
+// with ELECTRON_RUN_AS_NODE=1 and bridges IPC between the renderer window and child.
+
+import { app, BrowserWindow, Window, ipcMain, spawn, existsSync, join, dirname, process, console, ChildProcess, __dirname } from "./node";
+import { toStr, toArray } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+
+enum HostState {
+  Stopped,
+  Running,
+  Disabled
+}
+
+class ExtHostManager {
+  HostState state = HostState.Stopped;
+  ChildProcess? child = null;
+  Window? win = null;
+  string folder = "";
+  bool disabled = false;
+  int pid = 0;
+  JsValue[] extensions = [];
+  JsValue[] pendingToChild = [];
+  bool ipcRegistered = false;
+}
+
+ExtHostManager mgr = new ExtHostManager();
+
+bool isWindowAlive(Window? win) {
+  if (win == null) {
+    return false;
+  }
+  Window w = win;
+  JsValue wc = w.webContents as JsValue;
+  if (!wc.truthy()) {
+    return false;
+  }
+  return !(wc.isDestroyed() as JsValue as bool);
+}
+
+void sendToRenderer(JsValue msg) {
+  Window? w = mgr.win;
+  if (!isWindowAlive(w)) {
+    return;
+  }
+  Window win = w as JsValue as Window;
+  try {
+    win.webContents.send("extHost.msg", msg);
+  } catch (auto e) {
+  }
+}
+
+void sendToChild(JsValue msg) {
+  ChildProcess? c = mgr.child;
+  if (c == null) {
+    if (!mgr.disabled && mgr.pendingToChild.length < 256) {
+      mgr.pendingToChild.push(msg);
+    }
+    return;
+  }
+  JsValue cj = c as JsValue;
+  if (cj.connected.truthy()) {
+    try {
+      cj.send(msg);
+    } catch (auto e) {
+    }
+  } else if (mgr.pendingToChild.length < 256) {
+    mgr.pendingToChild.push(msg);
+  }
+}
+
+void flushPendingToChild() {
+  ChildProcess? c = mgr.child;
+  if (c == null || mgr.pendingToChild.length == 0) {
+    return;
+  }
+  JsValue cj = c as JsValue;
+  if (!cj.connected.truthy()) {
+    return;
+  }
+  JsValue[] queued = mgr.pendingToChild;
+  mgr.pendingToChild = [];
+  for (JsValue msg of queued) {
+    try {
+      cj.send(msg);
+    } catch (auto e) {
+    }
+  }
+}
+
+void updateStatusFromMessage(JsValue msg) {
+  if (!msg.truthy() || !(msg.type is string)) {
+    return;
+  }
+  string kind = msg.type as string;
+  if (kind == "manifest" && msg.extensions.truthy()) {
+    mgr.extensions = toArray(msg.extensions);
+  } else if (kind == "extActivated" && msg.id is string) {
+    string id = msg.id as string;
+    for (JsValue ext of mgr.extensions) {
+      if (ext.truthy() && ext.id is string && (ext.id as string) == id) {
+        JS.set(ext, "isActive", true as JsValue);
+      }
+    }
+  }
+}
+
+JsValue statusSnapshot() {
+  return object {
+    running: mgr.state == HostState.Running,
+    pid: mgr.pid,
+    disabled: mgr.disabled,
+    extensions: mgr.extensions as JsValue
+  };
+}
+
+void forwardStreamLines(JsValue chunk, bool isErr) {
+  string raw = toStr(chunk);
+  string[] lines = raw.split("\n");
+  for (string line of lines) {
+    string trimmed = line.trim();
+    if (trimmed.length == 0) {
+      continue;
+    }
+    if (isErr) {
+      console.error("[extHost] " + trimmed);
+    } else {
+      console.log("[extHost] " + trimmed);
+    }
+  }
+}
+
+export void stopExtensionHost() {
+  ChildProcess? c = mgr.child;
+  mgr.child = null;
+  mgr.pid = 0;
+  mgr.pendingToChild = [];
+  if (mgr.state == HostState.Running) {
+    mgr.state = HostState.Stopped;
+  }
+  if (c != null) {
+    ChildProcess proc = c;
+    try {
+      proc.kill("SIGTERM");
+    } catch (auto e) {
+    }
+  }
+}
+
+export void startExtensionHost(Window win, string folder, bool disableExtensions) {
+  stopExtensionHost();
+  mgr.win = win;
+  mgr.folder = folder;
+  mgr.disabled = disableExtensions;
+  mgr.extensions = [];
+
+  if (disableExtensions) {
+    mgr.state = HostState.Disabled;
+    mgr.pid = 0;
+    console.log("[extHost] Extensions disabled; skipping Extension Host startup.");
+    return;
+  }
+
+  string script = join(__dirname, "extHost.js");
+  if (!existsSync(script)) {
+    mgr.state = HostState.Stopped;
+    console.error("[extHost] Extension Host entrypoint not found: " + script);
+    return;
+  }
+
+  string appRoot = dirname(__dirname);
+  string builtinDir = join(__dirname, "extensions");
+  string userDir = join(app.getPath("userData"), "extensions");
+
+  JsValue childEnv = globalThis.Object.assign(object {}, process.env);
+  JS.set(childEnv, "ELECTRON_RUN_AS_NODE", "1" as JsValue);
+  JS.set(childEnv, "VSCODELIL_EXT_APP_ROOT", appRoot as JsValue);
+  JS.set(childEnv, "VSCODELIL_EXT_BUILTIN_DIR", builtinDir as JsValue);
+  JS.set(childEnv, "VSCODELIL_EXT_USER_DIR", userDir as JsValue);
+  JS.set(childEnv, "VSCODELIL_EXT_FOLDER", folder as JsValue);
+
+  string execPath = (process as JsValue).execPath as string;
+  string[] args = [script];
+  JsValue stdio = ["ignore", "pipe", "pipe", "ipc"] as JsValue;
+  ChildProcess child = spawn(execPath, args as JsValue, object {
+    env: childEnv,
+    stdio: stdio,
+    windowsHide: true
+  });
+
+  mgr.child = child;
+  mgr.state = HostState.Running;
+  mgr.pid = child.pid;
+  console.log("[extHost] Spawned Extension Host (pid " + toStr(child.pid as JsValue) + ")");
+
+  JsValue childJs = child as JsValue;
+  if (child.stdout.truthy()) {
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (JsValue chunk) => {
+      forwardStreamLines(chunk, false);
+    });
+  }
+  if (child.stderr.truthy()) {
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (JsValue chunk) => {
+      forwardStreamLines(chunk, true);
+    });
+  }
+
+  childJs.on("message", (JsValue msg) => {
+    if (!JS.strictEqual(mgr.child as JsValue, child as JsValue)) {
+      return;
+    }
+    updateStatusFromMessage(msg);
+    sendToRenderer(msg);
+  });
+
+  childJs.on("error", (JsValue err) => {
+    console.error("[extHost] Process error: " + toStr(err));
+    if (JS.strictEqual(mgr.child as JsValue, child as JsValue)) {
+      mgr.child = null;
+      mgr.pid = 0;
+      mgr.state = HostState.Stopped;
+      sendToRenderer(object { type: "exited", code: 1, error: toStr(err) });
+    }
+  });
+
+  childJs.on("exit", (JsValue code, JsValue signal) => {
+    if (JS.strictEqual(mgr.child as JsValue, child as JsValue)) {
+      mgr.child = null;
+      mgr.pid = 0;
+      mgr.state = HostState.Stopped;
+      console.log("[extHost] Extension Host exited (code=" + toStr(code) + ", signal=" + toStr(signal) + ")");
+      sendToRenderer(object { type: "exited", code: code, signal: signal });
+    }
+  });
+
+  flushPendingToChild();
+}
+
+export void registerExtensionHostProcess() {
+  if (mgr.ipcRegistered) {
+    return;
+  }
+  mgr.ipcRegistered = true;
+
+  ipcMain.on("extHost.fromRenderer", (JsValue event, JsValue msg) => {
+    if (mgr.disabled) {
+      return;
+    }
+    if (mgr.win == null && event.truthy() && event.sender.truthy()) {
+      JsValue w = BrowserWindow.fromWebContents(event.sender);
+      if (w.truthy()) {
+        mgr.win = w as Window;
+      }
+    }
+    sendToChild(msg);
+  });
+
+  ipcMain.handle("extHost.status", (JsValue event, JsValue arg) => {
+    return statusSnapshot();
+  });
+
+  ipcMain.handle("extHost.restart", (JsValue event, JsValue arg) => {
+    Window? target = mgr.win;
+    if (event.truthy() && event.sender.truthy()) {
+      JsValue w = BrowserWindow.fromWebContents(event.sender);
+      if (w.truthy()) {
+        target = w as Window;
+      }
+    }
+    if (target == null) {
+      return object { running: false, pid: 0, disabled: mgr.disabled, extensions: [] as JsValue };
+    }
+    string nextFolder = mgr.folder;
+    if (arg.truthy() && arg.folder is string) {
+      nextFolder = arg.folder as string;
+    }
+    startExtensionHost(target as JsValue as Window, nextFolder, false);
+    return statusSnapshot();
+  });
+
+  app.on("before-quit", () => {
+    stopExtensionHost();
+  });
+}

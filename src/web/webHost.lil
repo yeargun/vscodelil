@@ -1,0 +1,1450 @@
+// Pure browser host adapter for Code - LilScript (out/web/).
+// Implements window.vscodeHost with zero Node/Electron imports: in-memory Virtual File System
+// (with optional pluggable JS fsProvider), in-browser text search & quick-open, localStorage
+// settings, browser extension registry, and an interactive VFS mini-shell for xtermlil.
+
+import { HTMLElement, document, setTimeout } from "vscode-base/src/browser/dom";
+import { jsonStringify, jsonPretty, jsonParse, newObject, setProp, deleteProp, objectKeys, isUndefined, toStr, toArray } from "vscode-base/src/common/js";
+import { basename, dirname, joinPath, relativePath, sortBy, compareStrings } from "vscode-base/src/common/strings";
+
+extern JsValue globalThis;
+
+string SETTINGS_STORAGE_KEY = "vscodelil.web.settings";
+string KEYBINDINGS_STORAGE_KEY = "vscodelil.web.keybindings";
+
+enum HostChannel {
+  FsReadDir,
+  FsStat,
+  FsReadFile,
+  FsWriteFile,
+  FsMkdir,
+  FsRename,
+  FsCopy,
+  FsDelete,
+  FsTrash,
+  FsWatch,
+  SearchStart,
+  SearchCancel,
+  QuickOpenFiles,
+  WorkspaceGet,
+  WorkspaceRecent,
+  SettingsRead,
+  SettingsUpdate,
+  SettingsReadAt,
+  SettingsUpdateAt,
+  SettingsPath,
+  SettingsKeybindingsPath,
+  KeybindingsRead,
+  KeybindingsWrite,
+  SettingsWatch,
+  GitRun,
+  GitWatch,
+  GitStatus,
+  GitLog,
+  GitDiff,
+  ExtensionsInstalled,
+  ExtensionsQuery,
+  ExtensionsIcon,
+  ExtensionsTips,
+  ExtensionsSetEnabled,
+  ExtensionsInstall,
+  ExtensionsInstallVsix,
+  ExtensionsUninstall,
+  TerminalProfiles,
+  TerminalCreate,
+  TerminalSpawn,
+  TerminalWrite,
+  TerminalResize,
+  TerminalKill,
+  LogMainSubscribe,
+  LogRecent,
+  ProcessInfo,
+  WindowOpenFolderDialog,
+  WindowOpenFileDialog,
+  WindowSaveDialog,
+  WindowMessageBox,
+  WindowOpenFolder,
+  WindowNewWindow,
+  WindowCommand,
+  WindowSetTitle,
+  WindowSetDocumentEdited,
+  WindowSetRepresentedFilename,
+  ShellReveal,
+  ShellOpenExternal,
+  MenuPopup,
+  ContextMenuShow,
+  ExtHost,
+  Unknown
+}
+
+HostChannel parseChannel(string ch) {
+  if (ch.startsWith("extHost.")) {
+    return HostChannel.ExtHost;
+  }
+  return match (ch) {
+    "fs.readDir" => HostChannel.FsReadDir,
+    "fs.stat" => HostChannel.FsStat,
+    "fs.readFile" => HostChannel.FsReadFile,
+    "fs.writeFile" => HostChannel.FsWriteFile,
+    "fs.mkdir" => HostChannel.FsMkdir,
+    "fs.rename" => HostChannel.FsRename,
+    "fs.copy" => HostChannel.FsCopy,
+    "fs.delete" => HostChannel.FsDelete,
+    "fs.trash" => HostChannel.FsTrash,
+    "fs.watch" => HostChannel.FsWatch,
+    "search.start" => HostChannel.SearchStart,
+    "search.cancel" => HostChannel.SearchCancel,
+    "quickOpen.files" => HostChannel.QuickOpenFiles,
+    "workspace.get" => HostChannel.WorkspaceGet,
+    "workspace.recent" => HostChannel.WorkspaceRecent,
+    "settings.read" => HostChannel.SettingsRead,
+    "settings.update" => HostChannel.SettingsUpdate,
+    "settings.readAt" => HostChannel.SettingsReadAt,
+    "settings.updateAt" => HostChannel.SettingsUpdateAt,
+    "settings.path" => HostChannel.SettingsPath,
+    "settings.keybindingsPath" => HostChannel.SettingsKeybindingsPath,
+    "keybindings.read" => HostChannel.KeybindingsRead,
+    "keybindings.write" => HostChannel.KeybindingsWrite,
+    "settings.watch" => HostChannel.SettingsWatch,
+    "git.run" => HostChannel.GitRun,
+    "git.watch" => HostChannel.GitWatch,
+    "git.status" => HostChannel.GitStatus,
+    "git.log" => HostChannel.GitLog,
+    "git.diff" => HostChannel.GitDiff,
+    "extensions.installed" => HostChannel.ExtensionsInstalled,
+    "extensions.query" => HostChannel.ExtensionsQuery,
+    "extensions.icon" => HostChannel.ExtensionsIcon,
+    "extensions.tips" => HostChannel.ExtensionsTips,
+    "extensions.setEnabled" => HostChannel.ExtensionsSetEnabled,
+    "extensions.install" => HostChannel.ExtensionsInstall,
+    "extensions.installVsix" => HostChannel.ExtensionsInstallVsix,
+    "extensions.uninstall" => HostChannel.ExtensionsUninstall,
+    "terminal.profiles" => HostChannel.TerminalProfiles,
+    "terminal.create" => HostChannel.TerminalCreate,
+    "terminal.spawn" => HostChannel.TerminalSpawn,
+    "terminal.write" => HostChannel.TerminalWrite,
+    "terminal.resize" => HostChannel.TerminalResize,
+    "terminal.kill" => HostChannel.TerminalKill,
+    "log.main.subscribe" => HostChannel.LogMainSubscribe,
+    "log.recent" => HostChannel.LogRecent,
+    "process.info" => HostChannel.ProcessInfo,
+    "window.openFolderDialog" => HostChannel.WindowOpenFolderDialog,
+    "window.openFileDialog" => HostChannel.WindowOpenFileDialog,
+    "window.saveDialog" => HostChannel.WindowSaveDialog,
+    "window.messageBox" => HostChannel.WindowMessageBox,
+    "window.openFolder" => HostChannel.WindowOpenFolder,
+    "window.newWindow" => HostChannel.WindowNewWindow,
+    "window.command" => HostChannel.WindowCommand,
+    "window.setTitle" => HostChannel.WindowSetTitle,
+    "window.setDocumentEdited" => HostChannel.WindowSetDocumentEdited,
+    "window.setRepresentedFilename" => HostChannel.WindowSetRepresentedFilename,
+    "shell.reveal" => HostChannel.ShellReveal,
+    "shell.openExternal" => HostChannel.ShellOpenExternal,
+    "menu.popup" => HostChannel.MenuPopup,
+    "contextmenu.show" => HostChannel.ContextMenuShow,
+    _ => HostChannel.Unknown
+  };
+}
+
+class MiniShell {
+  int id;
+  string cwd;
+  int cols;
+  int rows;
+  string inputBuf = "";
+  bool alive = true;
+
+  init(int id, string cwd, int cols, int rows) {
+    this.id = id;
+    this.cwd = cwd;
+    this.cols = cols;
+    this.rows = rows;
+  }
+}
+
+class WebHostState {
+  string folder = "/workspace";
+  string home = "/home/web";
+  string appRoot = "/";
+  string userData = "/userData";
+  string version = "1.149.0";
+  string platform = "web";
+  Map<string, string> vfsFiles = new Map();
+  Map<string, bool> vfsDirs = new Map();
+  Map<string, float> vfsMtime = new Map();
+  JsValue fsProvider = null as JsValue;
+  Map<string, (func(JsValue)->void)[]> listeners = new Map();
+  Map<string, bool> cancelledSearches = new Map();
+  JsValue[] webExtensions = [];
+  Map<string, bool> disabledExtensions = new Map();
+  Map<int, MiniShell> terminals = new Map();
+  int nextTermId = 1;
+  string[] logLines = [];
+  JsValue settingsObj = object {};
+  JsValue keybindingsArr = [] as JsValue;
+  bool hostInstalled = false;
+  bool workspaceSeeded = false;
+}
+
+WebHostState state = new WebHostState();
+
+float nowMs() {
+  return globalThis.Date.now() as JsValue as float;
+}
+
+string normalizePath(string raw) {
+  if (raw.length == 0) {
+    return "/";
+  }
+  string s = raw.split("\\").join("/");
+  while (s.indexOf("//") >= 0) {
+    s = s.split("//").join("/");
+  }
+  if (!s.startsWith("/")) {
+    s = "/" + s;
+  }
+  while (s.length > 1 && s.endsWith("/")) {
+    s = s.slice(0, s.length - 1);
+  }
+  return s;
+}
+
+string resolveAgainst(string baseDir, string target) {
+  if (target.length == 0) {
+    return normalizePath(baseDir);
+  }
+  string raw = if (target.startsWith("/")) { target } else { joinPath(baseDir, target) };
+  string[] parts = normalizePath(raw).split("/");
+  string[] stack = [];
+  for (string p of parts) {
+    if (p.length == 0 || p == ".") {
+      continue;
+    }
+    if (p == "..") {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+    } else {
+      stack.push(p);
+    }
+  }
+  if (stack.length == 0) {
+    return "/";
+  }
+  return "/" + stack.join("/");
+}
+
+void ensureDirInternal(string rawPath) {
+  string p = normalizePath(rawPath);
+  state.vfsDirs.set("/", true);
+  if (!state.vfsMtime.has("/")) {
+    state.vfsMtime.set("/", nowMs());
+  }
+  if (p == "/") {
+    return;
+  }
+  string[] segs = p.slice(1).split("/");
+  string cur = "";
+  float t = nowMs();
+  for (string seg of segs) {
+    if (seg.length == 0) {
+      continue;
+    }
+    cur = cur + "/" + seg;
+    if (!state.vfsDirs.has(cur)) {
+      state.vfsDirs.set(cur, true);
+      state.vfsMtime.set(cur, t);
+    }
+  }
+}
+
+void emitHost(string channel, JsValue payload) {
+  (func(JsValue)->void)[]? list = state.listeners.get(channel);
+  if (list == null) {
+    return;
+  }
+  (func(JsValue)->void)[] copy = list.slice(0);
+  for (func(JsValue)->void cb of copy) {
+    try {
+      cb(payload);
+    } catch (auto e) {
+    }
+  }
+}
+
+void addHostListener(string channel, func(JsValue)->void cb) {
+  (func(JsValue)->void)[]? existing = state.listeners.get(channel);
+  if (existing == null) {
+    (func(JsValue)->void)[] fresh = [cb];
+    state.listeners.set(channel, fresh);
+  } else {
+    existing.push(cb);
+  }
+}
+
+void writeVfsInternal(string rawPath, string content, bool emitChange) {
+  string p = normalizePath(rawPath);
+  bool existed = state.vfsFiles.has(p);
+  string parent = dirname(p);
+  ensureDirInternal(parent);
+  state.vfsFiles.set(p, content);
+  state.vfsMtime.set(p, nowMs());
+  if (emitChange) {
+    string kind = if (existed) { "update" } else { "create" };
+    emitHost("fs.changed", object { root: state.folder, path: p, kind: kind });
+  }
+}
+
+void seedDefaultWorkspace() {
+  string root = state.folder;
+  ensureDirInternal(root);
+  ensureDirInternal(state.userData + "/User");
+  writeVfsInternal(root + "/README.md", "# Code - LilScript Web Workbench\n\nRunning 100% in the browser — compiled from LilScript to standard ES Modules.\n\n## Features\n- Virtual File System (`webHost.lil`) with live Explorer, Search, and Quick Open\n- Bidirectional **JavaScript ESM <-> LilScript** extension interop\n- Full Monaco editor (`monacolil`) and integrated Web Shell (`xtermlil`)\n", false);
+  writeVfsInternal(root + "/package.json", "{\n  \"name\": \"vscodelil-web-demo\",\n  \"version\": \"1.0.0\",\n  \"type\": \"module\",\n  \"description\": \"Browser workspace for Code - LilScript\",\n  \"scripts\": {\n    \"start\": \"node src/app.ts\"\n  }\n}\n", false);
+  writeVfsInternal(root + "/src/app.ts", "// Code - LilScript Browser Demo\nexport interface Greeting {\n  target: string;\n  message: string;\n}\n\nexport function greet(name: string): Greeting {\n  return {\n    target: name,\n    message: `Hello, ${name} from LilScript Web Workbench!`\n  };\n}\n\nexport function add(a: number, b: number): number {\n  return a + b;\n}\n\nconst result = greet(\"Browser\");\nconsole.log(result.message, add(20, 22));\n", false);
+  writeVfsInternal(root + "/src/styles.css", ":root {\n  --accent: #007acc;\n  --surface: #1e1e1e;\n}\n\nbody {\n  font-family: system-ui, sans-serif;\n  color: var(--accent);\n}\n", false);
+  writeVfsInternal(root + "/.vscode/settings.json", "{\n  \"editor.tabSize\": 2\n}\n", false);
+  state.workspaceSeeded = true;
+}
+
+// ---- localStorage settings ---------------------------------------------------------------
+
+string settingsFilePath() {
+  return state.userData + "/User/settings.json";
+}
+
+string keybindingsFilePath() {
+  return state.userData + "/User/keybindings.json";
+}
+
+string stripSimpleComments(string raw) {
+  string[] lines = raw.split("\n");
+  string[] out = [];
+  for (string line of lines) {
+    string t = line.trim();
+    if (t.startsWith("//")) {
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+JsValue safeParseObject(string raw) {
+  if (raw.trim().length == 0) {
+    return object {};
+  }
+  try {
+    JsValue v = jsonParse(raw);
+    if (v.truthy() && typeof v == "object" && !v.isArray()) {
+      return v;
+    }
+  } catch (auto e) {
+    try {
+      JsValue v2 = jsonParse(stripSimpleComments(raw));
+      if (v2.truthy() && typeof v2 == "object" && !v2.isArray()) {
+        return v2;
+      }
+    } catch (auto e2) {
+    }
+  }
+  return object {};
+}
+
+JsValue safeParseArray(string raw) {
+  JsValue[] empty = [];
+  if (raw.trim().length == 0) {
+    return empty as JsValue;
+  }
+  try {
+    JsValue v = jsonParse(raw);
+    if (v.truthy() && v.isArray()) {
+      return v;
+    }
+  } catch (auto e) {
+  }
+  return empty as JsValue;
+}
+
+string readStorage(string key) {
+  try {
+    JsValue ls = globalThis.localStorage;
+    if (ls.truthy()) {
+      JsValue v = ls.getItem(key);
+      if (v is string) {
+        return v;
+      }
+    }
+  } catch (auto e) {
+  }
+  return "";
+}
+
+void writeStorage(string key, string value) {
+  try {
+    JsValue ls = globalThis.localStorage;
+    if (ls.truthy()) {
+      ls.setItem(key, value);
+    }
+  } catch (auto e) {
+  }
+}
+
+JsValue readUserSettingsObj() {
+  string raw = readStorage(SETTINGS_STORAGE_KEY);
+  if (raw.length > 0) {
+    state.settingsObj = safeParseObject(raw);
+  }
+  return state.settingsObj;
+}
+
+JsValue updateUserSetting(string key, JsValue val) {
+  JsValue cur = readUserSettingsObj();
+  bool remove = isUndefined(val) || JS.strictEqual(val, null as JsValue);
+  if (remove) {
+    deleteProp(cur, key);
+  } else {
+    setProp(cur, key, val);
+  }
+  state.settingsObj = cur;
+  string text = jsonPretty(cur) + "\n";
+  writeStorage(SETTINGS_STORAGE_KEY, text);
+  writeVfsInternal(settingsFilePath(), text, false);
+  return cur;
+}
+
+JsValue readSettingsAtPath(string p) {
+  string norm = normalizePath(p);
+  string? content = state.vfsFiles.get(norm);
+  if (content == null) {
+    return object {};
+  }
+  return safeParseObject(content);
+}
+
+JsValue updateSettingsAtPath(string p, string key, JsValue val) {
+  string norm = normalizePath(p);
+  JsValue cur = readSettingsAtPath(norm);
+  bool remove = isUndefined(val) || JS.strictEqual(val, null as JsValue);
+  if (remove) {
+    deleteProp(cur, key);
+  } else {
+    setProp(cur, key, val);
+  }
+  string text = jsonPretty(cur) + "\n";
+  writeVfsInternal(norm, text, true);
+  return cur;
+}
+
+// ---- VFS operations ----------------------------------------------------------------------
+
+JsValue makeStatObj(string name, string path, bool isDir, float size, float mtime) {
+  return object {
+    name: name,
+    path: path,
+    isDirectory: isDir,
+    isSymlink: false,
+    size: size,
+    mtime: mtime
+  };
+}
+
+JsValue vfsStat(string rawPath) {
+  string p = normalizePath(rawPath);
+  string? fileContent = state.vfsFiles.get(p);
+  if (fileContent != null) {
+    float mt = state.vfsMtime.get(p) ?? nowMs();
+    return makeStatObj(basename(p), p, false, fileContent.length as JsValue as float, mt);
+  }
+  if (state.vfsDirs.has(p)) {
+    float mt = state.vfsMtime.get(p) ?? nowMs();
+    string nm = if (p == "/") { "/" } else { basename(p) };
+    return makeStatObj(nm, p, true, 0.0, mt);
+  }
+  return null as JsValue;
+}
+
+JsValue vfsReadDir(string rawPath) {
+  string dir = normalizePath(rawPath);
+  string prefix = if (dir == "/") { "/" } else { dir + "/" };
+  Map<string, bool> seen = new Map();
+  string[] childNames = [];
+  Map<string, bool> childIsDir = new Map();
+
+  for (string d, bool ok of state.vfsDirs) {
+    if (d == dir || !d.startsWith(prefix)) {
+      continue;
+    }
+    string rest = d.slice(prefix.length);
+    if (rest.length == 0) {
+      continue;
+    }
+    int slash = rest.indexOf("/");
+    string name = if (slash >= 0) { rest.slice(0, slash) } else { rest };
+    if (!seen.has(name)) {
+      seen.set(name, true);
+      childNames.push(name);
+      childIsDir.set(name, true);
+    }
+  }
+
+  for (string f, string content of state.vfsFiles) {
+    if (!f.startsWith(prefix)) {
+      continue;
+    }
+    string rest = f.slice(prefix.length);
+    if (rest.length == 0) {
+      continue;
+    }
+    int slash = rest.indexOf("/");
+    if (slash >= 0) {
+      string dname = rest.slice(0, slash);
+      if (!seen.has(dname)) {
+        seen.set(dname, true);
+        childNames.push(dname);
+        childIsDir.set(dname, true);
+      }
+    } else {
+      if (!seen.has(rest)) {
+        seen.set(rest, true);
+        childNames.push(rest);
+        childIsDir.set(rest, false);
+      }
+    }
+  }
+
+  string[] sorted = sortBy(childNames, compareStrings);
+  JsValue[] out = [];
+  for (string name of sorted) {
+    string full = if (dir == "/") { "/" + name } else { dir + "/" + name };
+    bool isDir = childIsDir.get(name) ?? false;
+    float sz = 0.0;
+    if (!isDir) {
+      string? fc = state.vfsFiles.get(full);
+      if (fc != null) {
+        sz = fc.length as JsValue as float;
+      }
+    }
+    float mt = state.vfsMtime.get(full) ?? nowMs();
+    out.push(makeStatObj(name, full, isDir, sz, mt));
+  }
+  return out as JsValue;
+}
+
+bool vfsDeletePath(string rawPath) {
+  string p = normalizePath(rawPath);
+  string prefix = p + "/";
+  string[] filesToDel = [];
+  for (string f, string c of state.vfsFiles) {
+    if (f == p || f.startsWith(prefix)) {
+      filesToDel.push(f);
+    }
+  }
+  for (string f of filesToDel) {
+    state.vfsFiles.delete(f);
+    state.vfsMtime.delete(f);
+  }
+  string[] dirsToDel = [];
+  for (string d, bool v of state.vfsDirs) {
+    if (d == p || d.startsWith(prefix)) {
+      dirsToDel.push(d);
+    }
+  }
+  for (string d of dirsToDel) {
+    state.vfsDirs.delete(d);
+    state.vfsMtime.delete(d);
+  }
+  emitHost("fs.changed", object { root: state.folder, path: p, kind: "delete" });
+  return true;
+}
+
+bool vfsCopyOrMove(string rawFrom, string rawTo, bool move) {
+  string from = normalizePath(rawFrom);
+  string to = normalizePath(rawTo);
+  if (from == to) {
+    return true;
+  }
+  string? single = state.vfsFiles.get(from);
+  if (single != null) {
+    writeVfsInternal(to, single, false);
+    if (move) {
+      state.vfsFiles.delete(from);
+      state.vfsMtime.delete(from);
+    }
+    emitHost("fs.changed", object { root: state.folder, path: to, kind: "create" });
+    if (move) {
+      emitHost("fs.changed", object { root: state.folder, path: from, kind: "delete" });
+    }
+    return true;
+  }
+  if (state.vfsDirs.has(from)) {
+    string prefix = from + "/";
+    ensureDirInternal(to);
+    string[] dirMatches = [];
+    for (string d, bool ok of state.vfsDirs) {
+      if (d.startsWith(prefix)) {
+        dirMatches.push(d);
+      }
+    }
+    for (string d of dirMatches) {
+      string suffix = d.slice(from.length);
+      ensureDirInternal(to + suffix);
+      if (move) {
+        state.vfsDirs.delete(d);
+        state.vfsMtime.delete(d);
+      }
+    }
+    string[] fileKeys = [];
+    string[] fileVals = [];
+    for (string f, string c of state.vfsFiles) {
+      if (f.startsWith(prefix)) {
+        fileKeys.push(f);
+        fileVals.push(c);
+      }
+    }
+    for (int i = 0; i < fileKeys.length; i++) {
+      string suffix = fileKeys[i].slice(from.length);
+      writeVfsInternal(to + suffix, fileVals[i], false);
+      if (move) {
+        state.vfsFiles.delete(fileKeys[i]);
+        state.vfsMtime.delete(fileKeys[i]);
+      }
+    }
+    if (move) {
+      state.vfsDirs.delete(from);
+      state.vfsMtime.delete(from);
+    }
+    emitHost("fs.changed", object { root: state.folder, path: to, kind: "create" });
+    if (move) {
+      emitHost("fs.changed", object { root: state.folder, path: from, kind: "delete" });
+    }
+    return true;
+  }
+  return false;
+}
+
+// ---- In-browser search & quickOpen -------------------------------------------------------
+
+string escapeRegex(string s) {
+  Regex special = new Regex("[.*+?^${}()|[\\]\\\\]", "g");
+  return s.replace(special, "\\$&");
+}
+
+JsValue globToRegex(string rawGlob) {
+  string g = rawGlob.trim();
+  if (g.startsWith("./")) {
+    g = g.slice(2);
+  }
+  if (g.endsWith("/")) {
+    g = g.slice(0, g.length - 1);
+  }
+  string pat = "";
+  int i = 0;
+  int n = g.length;
+  while (i < n) {
+    string ch = g.charAt(i);
+    if (ch == "*" && i + 1 < n && g.charAt(i + 1) == "*") {
+      if (i + 2 < n && g.charAt(i + 2) == "/") {
+        pat = pat + "(?:.*/)?";
+        i = i + 3;
+      } else {
+        pat = pat + ".*";
+        i = i + 2;
+      }
+    } else if (ch == "*") {
+      pat = pat + "[^/]*";
+      i = i + 1;
+    } else if (ch == "?") {
+      pat = pat + "[^/]";
+      i = i + 1;
+    } else if (ch == "." || ch == "+" || ch == "^" || ch == "$" || ch == "(" || ch == ")" || ch == "[" || ch == "]" || ch == "{" || ch == "}" || ch == "|" || ch == "\\") {
+      pat = pat + "\\" + ch;
+      i = i + 1;
+    } else {
+      pat = pat + ch;
+      i = i + 1;
+    }
+  }
+  bool hasSlash = g.indexOf("/") >= 0;
+  string full = if (hasSlash) { "^" + pat + "(?:/.*)?$" } else { "(?:^|/)" + pat + "(?:/.*)?$" };
+  try {
+    return JS.construct(globalThis.RegExp, full, "i");
+  } catch (auto e) {
+    return null as JsValue;
+  }
+}
+
+bool matchesAnyGlob(string rel, string[] globs) {
+  for (string g of globs) {
+    if (g.trim().length == 0) {
+      continue;
+    }
+    JsValue re = globToRegex(g);
+    if (re.truthy() && (re.test(rel) as JsValue as bool)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+string[] readStringList(JsValue raw) {
+  string[] out = [];
+  if (!raw.truthy()) {
+    return out;
+  }
+  int n = raw.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue item = raw[i];
+    if (item is string) {
+      string s = item;
+      if (s.trim().length > 0) {
+        out.push(s.trim());
+      }
+    }
+  }
+  return out;
+}
+
+void runBrowserSearch(JsValue q) {
+  if (!q.truthy()) {
+    return;
+  }
+  string id = if (q.id is string) { q.id as string } else { "" };
+  if (id.length == 0) {
+    return;
+  }
+  state.cancelledSearches.delete(id);
+  string folder = if (q.folder is string) { normalizePath(q.folder as string) } else { state.folder };
+  string pattern = if (q.pattern is string) { q.pattern as string } else { "" };
+  bool isRegex = q.isRegex.truthy();
+  bool isCaseSensitive = q.isCaseSensitive.truthy();
+  bool isWordMatch = q.isWordMatch.truthy();
+  bool useIgnores = q.useIgnores.truthy();
+  int maxResults = if (q.maxResults is float) { q.maxResults as JsValue as int } else { 20000 };
+  string[] includes = readStringList(q.includes);
+  string[] excludes = readStringList(q.excludes);
+
+  setTimeout(() => {
+    if (state.cancelledSearches.has(id)) {
+      state.cancelledSearches.delete(id);
+      return;
+    }
+    if (pattern.length == 0) {
+      emitHost("search.done", object { id: id, limitHit: false, error: "" });
+      return;
+    }
+    string regexSource = if (isRegex) { pattern } else { escapeRegex(pattern) };
+    if (isWordMatch) {
+      regexSource = "\\b(?:" + regexSource + ")\\b";
+    }
+    string flags = if (isCaseSensitive) { "g" } else { "gi" };
+    JsValue re = null as JsValue;
+    try {
+      re = JS.construct(globalThis.RegExp, regexSource, flags);
+    } catch (auto e) {
+      emitHost("search.done", object { id: id, limitHit: false, error: "Regex parse error" });
+      return;
+    }
+
+    string prefix = if (folder == "/") { "/" } else { folder + "/" };
+    string[] keys = [];
+    for (string f, string content of state.vfsFiles) {
+      if (f.startsWith(prefix)) {
+        keys.push(f);
+      }
+    }
+    string[] sortedKeys = sortBy(keys, compareStrings);
+
+    JsValue[] batchFiles = [];
+    int totalMatches = 0;
+    bool limitHit = false;
+
+    for (string filePath of sortedKeys) {
+      if (limitHit) {
+        break;
+      }
+      string rel = filePath.slice(prefix.length);
+      if (useIgnores) {
+        if (rel.startsWith(".git/") || rel.indexOf("/.git/") >= 0 || rel.startsWith("node_modules/") || rel.indexOf("/node_modules/") >= 0) {
+          continue;
+        }
+      }
+      if (includes.length > 0 && !matchesAnyGlob(rel, includes)) {
+        continue;
+      }
+      if (excludes.length > 0 && matchesAnyGlob(rel, excludes)) {
+        continue;
+      }
+      string? maybeContent = state.vfsFiles.get(filePath);
+      if (maybeContent == null) {
+        continue;
+      }
+      string content = maybeContent as JsValue as string;
+      string[] lines = content.split("\n");
+      JsValue[] fileMatches = [];
+      for (int lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+        if (limitHit) {
+          break;
+        }
+        string lineText = lines[lineIdx];
+        if (lineText.endsWith("\r")) {
+          lineText = lineText.slice(0, lineText.length - 1);
+        }
+        JS.set(re, "lastIndex", 0 as JsValue);
+        JsValue found = re.exec(lineText);
+        while (found.truthy()) {
+          int start = found.index as JsValue as int;
+          string matchedStr = found[0] as string;
+          int end = start + matchedStr.length;
+          fileMatches.push(object { line: lineIdx, text: lineText, start: start, end: end });
+          totalMatches = totalMatches + 1;
+          if (totalMatches >= maxResults) {
+            limitHit = true;
+            break;
+          }
+          if (matchedStr.length == 0) {
+            JS.set(re, "lastIndex", (start + 1) as JsValue);
+          }
+          found = re.exec(lineText);
+        }
+      }
+      if (fileMatches.length > 0) {
+        batchFiles.push(object { path: filePath, matches: fileMatches as JsValue });
+      }
+    }
+
+    if (state.cancelledSearches.has(id)) {
+      state.cancelledSearches.delete(id);
+      return;
+    }
+    if (batchFiles.length > 0) {
+      emitHost("search.result", object { id: id, files: batchFiles as JsValue });
+    }
+    emitHost("search.done", object { id: id, limitHit: limitHit, error: "" });
+  }, 0);
+}
+
+JsValue listQuickOpenFiles(string rawFolder) {
+  string folder = if (rawFolder.length > 0) { normalizePath(rawFolder) } else { state.folder };
+  string prefix = if (folder == "/") { "/" } else { folder + "/" };
+  string[] rels = [];
+  for (string f, string content of state.vfsFiles) {
+    if (!f.startsWith(prefix)) {
+      continue;
+    }
+    string rel = f.slice(prefix.length);
+    if (rel.startsWith(".git/") || rel.indexOf("/.git/") >= 0 || rel.startsWith("node_modules/") || rel.indexOf("/node_modules/") >= 0) {
+      continue;
+    }
+    rels.push(rel);
+  }
+  string[] sorted = sortBy(rels, compareStrings);
+  return object { files: sorted as JsValue };
+}
+
+// ---- In-browser MiniShell for xtermlil ---------------------------------------------------
+
+string shellPrompt(MiniShell sh) {
+  return sh.cwd + " $ ";
+}
+
+void writeTerm(int id, string data) {
+  emitHost("terminal.data", object { id: id, data: data });
+}
+
+void executeShellLine(MiniShell sh, string rawLine) {
+  string line = rawLine.trim();
+  if (line.length == 0) {
+    writeTerm(sh.id, shellPrompt(sh));
+    return;
+  }
+  string[] parts = [];
+  for (string tok of line.split(" ")) {
+    if (tok.length > 0) {
+      parts.push(tok);
+    }
+  }
+  if (parts.length == 0) {
+    writeTerm(sh.id, shellPrompt(sh));
+    return;
+  }
+  string cmd = parts[0];
+  if (cmd == "help") {
+    writeTerm(sh.id, "Built-in websh commands: ls [dir], cat <file>, pwd, cd <dir>, echo <text>, clear, help, exit\r\n");
+  } else if (cmd == "pwd") {
+    writeTerm(sh.id, sh.cwd + "\r\n");
+  } else if (cmd == "clear") {
+    writeTerm(sh.id, "\x1b[2J\x1b[H");
+  } else if (cmd == "echo") {
+    string rest = if (line.length > 4) { line.slice(4).trim() } else { "" };
+    writeTerm(sh.id, rest + "\r\n");
+  } else if (cmd == "ls") {
+    string target = if (parts.length > 1) { resolveAgainst(sh.cwd, parts[1]) } else { sh.cwd };
+    JsValue entries = vfsReadDir(target);
+    int n = entries.length as JsValue as int;
+    if (n == 0) {
+      writeTerm(sh.id, "(empty)\r\n");
+    } else {
+      string[] names = [];
+      for (int i = 0; i < n; i++) {
+        JsValue e = entries[i];
+        string nm = e.name as string;
+        bool isDir = e.isDirectory as bool;
+        names.push(if (isDir) { nm + "/" } else { nm });
+      }
+      writeTerm(sh.id, names.join("  ") + "\r\n");
+    }
+  } else if (cmd == "cat") {
+    if (parts.length < 2) {
+      writeTerm(sh.id, "usage: cat <file>\r\n");
+    } else {
+      string target = resolveAgainst(sh.cwd, parts[1]);
+      string? maybeCat = state.vfsFiles.get(target);
+      if (maybeCat != null) {
+        string text = maybeCat;
+        string out = text.split("\n").join("\r\n");
+        if (!out.endsWith("\r\n")) {
+          out = out + "\r\n";
+        }
+        writeTerm(sh.id, out);
+      } else {
+        writeTerm(sh.id, "cat: " + parts[1] + ": No such file\r\n");
+      }
+    }
+  } else if (cmd == "cd") {
+    string target = if (parts.length > 1) { resolveAgainst(sh.cwd, parts[1]) } else { state.folder };
+    if (state.vfsDirs.has(target)) {
+      sh.cwd = target;
+    } else {
+      writeTerm(sh.id, "cd: " + target + ": No such directory\r\n");
+    }
+  } else if (cmd == "exit") {
+    sh.alive = false;
+    state.terminals.delete(sh.id);
+    emitHost("terminal.exit", object { id: sh.id, exitCode: 0, signal: 0 });
+    return;
+  } else {
+    writeTerm(sh.id, "websh: command not found: " + cmd + " (try 'help')\r\n");
+  }
+  writeTerm(sh.id, shellPrompt(sh));
+}
+
+JsValue createMiniShell(JsValue arg) {
+  int id = state.nextTermId;
+  if (arg.truthy() && typeof arg.id == "number") {
+    int reqId = (arg.id as float).floor().toInt();
+    if (reqId > 0 && !state.terminals.has(reqId)) {
+      id = reqId;
+    }
+  }
+  if (id >= state.nextTermId) {
+    state.nextTermId = id + 1;
+  }
+  string cwd = state.folder;
+  if (arg.truthy() && arg.cwd is string) {
+    string c = arg.cwd as string;
+    if (c.length > 0 && state.vfsDirs.has(normalizePath(c))) {
+      cwd = normalizePath(c);
+    }
+  }
+  int cols = if (arg.truthy() && typeof arg.cols == "number") { (arg.cols as float).floor().toInt() } else { 80 };
+  int rows = if (arg.truthy() && typeof arg.rows == "number") { (arg.rows as float).floor().toInt() } else { 24 };
+  MiniShell sh = new MiniShell(id, cwd, cols, rows);
+  state.terminals.set(id, sh);
+  setTimeout(() => {
+    if (sh.alive) {
+      writeTerm(sh.id, "Code - LilScript Web Shell (type 'help' for VFS commands)\r\n" + shellPrompt(sh));
+    }
+  }, 10);
+  return object { id: id, pid: 1000 + id, name: "websh", shell: "/bin/websh" };
+}
+
+void writeMiniShell(JsValue arg) {
+  if (!arg.truthy()) {
+    return;
+  }
+  int id = arg.id as JsValue as int;
+  MiniShell? maybe = state.terminals.get(id);
+  if (maybe == null) {
+    return;
+  }
+  MiniShell sh = maybe;
+  if (!sh.alive) {
+    return;
+  }
+  string data = toStr(arg.data);
+  for (int i = 0; i < data.length; i++) {
+    int code = data.charCodeAt(i);
+    string ch = data.charAt(i);
+    if (code == 13 || code == 10) {
+      writeTerm(sh.id, "\r\n");
+      string line = sh.inputBuf;
+      sh.inputBuf = "";
+      executeShellLine(sh, line);
+    } else if (code == 127 || code == 8) {
+      if (sh.inputBuf.length > 0) {
+        sh.inputBuf = sh.inputBuf.slice(0, sh.inputBuf.length - 1);
+        writeTerm(sh.id, "\b \b");
+      }
+    } else if (code == 3) {
+      sh.inputBuf = "";
+      writeTerm(sh.id, "^C\r\n" + shellPrompt(sh));
+    } else if (code >= 32) {
+      sh.inputBuf = sh.inputBuf + ch;
+      writeTerm(sh.id, ch);
+    }
+  }
+}
+
+// ---- Installed web extensions list -------------------------------------------------------
+
+JsValue listInstalledExtensions() {
+  JsValue[] out = [];
+  for (JsValue meta of state.webExtensions) {
+    string id = toStr(meta.id);
+    bool isDisabled = state.disabledExtensions.has(id.toLowerCase());
+    out.push(object {
+      id: id,
+      name: if (meta.name.truthy()) { toStr(meta.name) } else { id },
+      displayName: if (meta.displayName.truthy()) { toStr(meta.displayName) } else { id },
+      version: if (meta.version.truthy()) { toStr(meta.version) } else { "1.0.0" },
+      description: if (meta.description.truthy()) { toStr(meta.description) } else { "" },
+      publisher: if (meta.publisher.truthy()) { toStr(meta.publisher) } else { "web" },
+      enabled: !isDisabled,
+      iconData: if (meta.iconData is string) { meta.iconData as string } else { "" },
+      path: "/extensions/" + id
+    });
+  }
+  return out as JsValue;
+}
+
+// ---- Host IPC dispatcher -----------------------------------------------------------------
+
+async JsValue handleInvoke(string channel, JsValue arg) {
+  HostChannel ch = parseChannel(channel);
+  JsValue provider = state.fsProvider;
+
+  if (ch == HostChannel.FsReadDir) {
+    string p = toStr(arg);
+    if (provider.truthy() && typeof provider.readDir == "function") {
+      return await (provider.readDir(p) as Task<JsValue>);
+    }
+    return vfsReadDir(p);
+  }
+  if (ch == HostChannel.FsStat) {
+    string p = toStr(arg);
+    if (provider.truthy() && typeof provider.stat == "function") {
+      return await (provider.stat(p) as Task<JsValue>);
+    }
+    return vfsStat(p);
+  }
+  if (ch == HostChannel.FsReadFile) {
+    string p = toStr(arg);
+    if (provider.truthy() && typeof provider.readFile == "function") {
+      return await (provider.readFile(p) as Task<JsValue>);
+    }
+    string? content = state.vfsFiles.get(normalizePath(p));
+    return (content ?? "") as JsValue;
+  }
+  if (ch == HostChannel.FsWriteFile) {
+    string p = normalizePath(toStr(arg.path));
+    string content = toStr(arg.content);
+    if (provider.truthy() && typeof provider.writeFile == "function") {
+      await (provider.writeFile(p, content) as Task<JsValue>);
+    }
+    writeVfsInternal(p, content, true);
+    return true as JsValue;
+  }
+  if (ch == HostChannel.FsMkdir) {
+    string p = normalizePath(toStr(arg));
+    ensureDirInternal(p);
+    emitHost("fs.changed", object { root: state.folder, path: p, kind: "create" });
+    return true as JsValue;
+  }
+  if (ch == HostChannel.FsRename) {
+    return vfsCopyOrMove(toStr(arg.from), toStr(arg.to), true) as JsValue;
+  }
+  if (ch == HostChannel.FsCopy) {
+    return vfsCopyOrMove(toStr(arg.from), toStr(arg.to), false) as JsValue;
+  }
+  if (ch == HostChannel.FsDelete || ch == HostChannel.FsTrash) {
+    return vfsDeletePath(toStr(arg)) as JsValue;
+  }
+  if (ch == HostChannel.FsWatch) {
+    return true as JsValue;
+  }
+  if (ch == HostChannel.SearchStart) {
+    runBrowserSearch(arg);
+    return true as JsValue;
+  }
+  if (ch == HostChannel.SearchCancel) {
+    if (arg.truthy() && arg.id is string) {
+      state.cancelledSearches.set(arg.id as string, true);
+    }
+    return true as JsValue;
+  }
+  if (ch == HostChannel.QuickOpenFiles) {
+    string f = if (arg.truthy() && arg.folder is string) { arg.folder as string } else { state.folder };
+    return listQuickOpenFiles(f);
+  }
+  if (ch == HostChannel.WorkspaceGet) {
+    return object {
+      folder: state.folder,
+      home: state.home,
+      appRoot: state.appRoot,
+      userData: state.userData,
+      version: state.version
+    };
+  }
+  if (ch == HostChannel.WorkspaceRecent) {
+    string[] recent = if (state.folder.length > 0) { [state.folder] } else { [] };
+    return recent as JsValue;
+  }
+  if (ch == HostChannel.SettingsRead) {
+    return readUserSettingsObj();
+  }
+  if (ch == HostChannel.SettingsUpdate) {
+    return updateUserSetting(toStr(arg.key), arg.value);
+  }
+  if (ch == HostChannel.SettingsReadAt) {
+    return readSettingsAtPath(toStr(arg.path));
+  }
+  if (ch == HostChannel.SettingsUpdateAt) {
+    return updateSettingsAtPath(toStr(arg.path), toStr(arg.key), arg.value);
+  }
+  if (ch == HostChannel.SettingsPath) {
+    string p = settingsFilePath();
+    if (!state.vfsFiles.has(p)) {
+      writeVfsInternal(p, jsonPretty(readUserSettingsObj()) + "\n", false);
+    }
+    return p as JsValue;
+  }
+  if (ch == HostChannel.SettingsKeybindingsPath) {
+    string p = keybindingsFilePath();
+    if (!state.vfsFiles.has(p)) {
+      writeVfsInternal(p, "[\n]\n", false);
+    }
+    return p as JsValue;
+  }
+  if (ch == HostChannel.KeybindingsRead) {
+    string raw = readStorage(KEYBINDINGS_STORAGE_KEY);
+    if (raw.length > 0) {
+      state.keybindingsArr = safeParseArray(raw);
+    }
+    return state.keybindingsArr;
+  }
+  if (ch == HostChannel.KeybindingsWrite) {
+    if (arg.truthy() && arg.isArray()) {
+      state.keybindingsArr = arg;
+    } else if (arg.truthy() && arg.entries.truthy() && arg.entries.isArray()) {
+      state.keybindingsArr = arg.entries;
+    }
+    string text = jsonPretty(state.keybindingsArr) + "\n";
+    writeStorage(KEYBINDINGS_STORAGE_KEY, text);
+    writeVfsInternal(keybindingsFilePath(), text, false);
+    return state.keybindingsArr;
+  }
+  if (ch == HostChannel.GitRun) {
+    return object { code: 128, stdout: "", stderr: "not a git repository (browser VFS)" };
+  }
+  if (ch == HostChannel.GitWatch) {
+    return true as JsValue;
+  }
+  if (ch == HostChannel.GitStatus) {
+    JsValue[] emptyFiles = [];
+    return object { files: emptyFiles as JsValue, branch: "" };
+  }
+  if (ch == HostChannel.GitLog) {
+    JsValue[] emptyLog = [];
+    return emptyLog as JsValue;
+  }
+  if (ch == HostChannel.GitDiff) {
+    return "" as JsValue;
+  }
+  if (ch == HostChannel.ExtensionsInstalled) {
+    return listInstalledExtensions();
+  }
+  if (ch == HostChannel.ExtensionsQuery) {
+    JsValue[] emptyExts = [];
+    JsValue[] metaItems = [object { name: "TotalCount", count: 0 }];
+    JsValue[] resMeta = [object { metadataType: "ResultCount", metadataItems: metaItems as JsValue }];
+    JsValue[] results = [object { extensions: emptyExts as JsValue, resultMetadata: resMeta as JsValue }];
+    return object { results: results as JsValue };
+  }
+  if (ch == HostChannel.ExtensionsIcon) {
+    return "" as JsValue;
+  }
+  if (ch == HostChannel.ExtensionsTips) {
+    string[] emptyA = [];
+    string[] emptyB = [];
+    string[] emptyC = [];
+    return object { important: emptyA as JsValue, others: emptyB as JsValue, languageTips: emptyC as JsValue, extensionProperties: object {} };
+  }
+  if (ch == HostChannel.ExtensionsSetEnabled) {
+    string id = toStr(arg.id).toLowerCase();
+    bool enabled = arg.enabled.truthy();
+    if (enabled) {
+      state.disabledExtensions.delete(id);
+    } else {
+      state.disabledExtensions.set(id, true);
+    }
+    return object { ok: true, id: id, enabled: enabled };
+  }
+  if (ch == HostChannel.ExtensionsUninstall) {
+    string id = toStr(arg.id).toLowerCase();
+    JsValue[] kept = [];
+    for (JsValue m of state.webExtensions) {
+      if (toStr(m.id).toLowerCase() != id) {
+        kept.push(m);
+      }
+    }
+    state.webExtensions = kept;
+    state.disabledExtensions.delete(id);
+    return object { ok: true, id: id };
+  }
+  if (ch == HostChannel.ExtensionsInstall || ch == HostChannel.ExtensionsInstallVsix) {
+    return object { ok: false, error: "Extension package installation is not available in browser mode" };
+  }
+  if (ch == HostChannel.TerminalProfiles) {
+    string[] noArgs = [];
+    JsValue[] profiles = [object { name: "websh", path: "/bin/websh", args: noArgs as JsValue, isDefault: true }];
+    return profiles as JsValue;
+  }
+  if (ch == HostChannel.TerminalCreate || ch == HostChannel.TerminalSpawn) {
+    return createMiniShell(arg);
+  }
+  if (ch == HostChannel.LogMainSubscribe || ch == HostChannel.LogRecent) {
+    return state.logLines as JsValue;
+  }
+  if (ch == HostChannel.ProcessInfo) {
+    float heapUsed = 0.0;
+    float heapTotal = 0.0;
+    try {
+      JsValue perf = globalThis.performance;
+      if (perf.truthy() && perf.memory.truthy()) {
+        heapUsed = perf.memory.usedJSHeapSize as JsValue as float;
+        heapTotal = perf.memory.totalJSHeapSize as JsValue as float;
+      }
+    } catch (auto e) {
+    }
+    float memMb = heapUsed / 1048576.0;
+    JsValue[] procs = [object { name: "code-lilscript (Browser Renderer)", type: "Browser", pid: 1, cpu: 0.0, memoryMb: memMb }];
+    return object {
+      pid: 1,
+      memory: object { rss: heapTotal, heapUsed: heapUsed, heapTotal: heapTotal },
+      uptime: 0.0,
+      versions: object { chrome: "browser", node: "web", vscodelil: state.version },
+      platform: state.platform,
+      arch: "web",
+      windows: 1,
+      processes: procs as JsValue
+    };
+  }
+  if (ch == HostChannel.WindowOpenFolderDialog || ch == HostChannel.WindowOpenFileDialog || ch == HostChannel.WindowSaveDialog) {
+    return null as JsValue;
+  }
+  if (ch == HostChannel.WindowMessageBox) {
+    return 0 as JsValue;
+  }
+  if (ch == HostChannel.WindowOpenFolder) {
+    if (arg is string) {
+      string f = arg;
+      if (f.length > 0) {
+        setWebWorkspaceFolder(f);
+      }
+    }
+    return true as JsValue;
+  }
+  if (ch == HostChannel.WindowNewWindow) {
+    return true as JsValue;
+  }
+  if (ch == HostChannel.ShellOpenExternal) {
+    try {
+      if (arg is string) {
+        globalThis.window.open(arg, "_blank", "noopener");
+      }
+    } catch (auto e) {
+    }
+    return true as JsValue;
+  }
+  if (ch == HostChannel.ShellReveal) {
+    return true as JsValue;
+  }
+  if (ch == HostChannel.MenuPopup || ch == HostChannel.ContextMenuShow) {
+    return -1 as JsValue;
+  }
+  if (ch == HostChannel.ExtHost) {
+    return object { ok: true };
+  }
+  return null as JsValue;
+}
+
+void handleSend(string channel, JsValue arg) {
+  HostChannel ch = parseChannel(channel);
+  if (ch == HostChannel.SearchStart) {
+    runBrowserSearch(arg);
+    return;
+  }
+  if (ch == HostChannel.SearchCancel) {
+    if (arg.truthy() && arg.id is string) {
+      state.cancelledSearches.set(arg.id as string, true);
+    }
+    return;
+  }
+  if (ch == HostChannel.TerminalWrite) {
+    writeMiniShell(arg);
+    return;
+  }
+  if (ch == HostChannel.TerminalResize) {
+    if (arg.truthy()) {
+      int id = arg.id as JsValue as int;
+      MiniShell? maybe = state.terminals.get(id);
+      if (maybe != null) {
+        maybe.cols = arg.cols as JsValue as int;
+        maybe.rows = arg.rows as JsValue as int;
+      }
+    }
+    return;
+  }
+  if (ch == HostChannel.TerminalKill) {
+    if (arg.truthy()) {
+      int id = arg.id as JsValue as int;
+      MiniShell? maybe = state.terminals.get(id);
+      if (maybe != null) {
+        maybe.alive = false;
+      }
+      state.terminals.delete(id);
+    }
+    return;
+  }
+  if (ch == HostChannel.WindowSetTitle) {
+    if (arg is string) {
+      document.title = arg;
+    }
+    return;
+  }
+  if (ch == HostChannel.ShellOpenExternal) {
+    try {
+      if (arg is string) {
+        globalThis.window.open(arg, "_blank", "noopener");
+      }
+    } catch (auto e) {
+    }
+    return;
+  }
+  if (ch == HostChannel.WindowCommand) {
+    if (arg is string) {
+      if (arg == "reload") {
+        try {
+          globalThis.window.location.reload();
+        } catch (auto e) {
+        }
+      }
+    }
+    return;
+  }
+}
+
+void exposeGlobalHost() {
+  string[] argvList = [];
+  JsValue hostObj = object {
+    platform: state.platform,
+    homeDir: state.home,
+    argv: argvList as JsValue,
+    invoke: (string channel, JsValue arg) => handleInvoke(channel, arg) as JsValue,
+    send: (string channel, JsValue arg) => { handleSend(channel, arg); },
+    on: (string channel, func(JsValue)->void cb) => { addHostListener(channel, cb); }
+  };
+  JS.set(globalThis, "vscodeHost", hostObj);
+  state.hostInstalled = true;
+}
+
+// ---- Public API --------------------------------------------------------------------------
+
+export void setVfsFile(string path, string content) {
+  string target = if (path.startsWith("/")) { path } else { joinPath(state.folder, path) };
+  writeVfsInternal(target, content, true);
+}
+
+export string getVfsFile(string path) {
+  string target = if (path.startsWith("/")) { normalizePath(path) } else { normalizePath(joinPath(state.folder, path)) };
+  string? content = state.vfsFiles.get(target);
+  return content ?? "";
+}
+
+export string[] listVfsFiles() {
+  string[] out = [];
+  for (string f, string content of state.vfsFiles) {
+    out.push(f);
+  }
+  return sortBy(out, compareStrings);
+}
+
+export void setWebWorkspaceFolder(string folder) {
+  string norm = normalizePath(folder);
+  state.folder = norm;
+  ensureDirInternal(norm);
+}
+
+export void registerWebExtensionMeta(JsValue meta) {
+  if (!meta.truthy()) {
+    return;
+  }
+  string id = toStr(meta.id);
+  if (id.length == 0) {
+    return;
+  }
+  string lower = id.toLowerCase();
+  JsValue[] next = [];
+  for (JsValue existing of state.webExtensions) {
+    if (toStr(existing.id).toLowerCase() != lower) {
+      next.push(existing);
+    }
+  }
+  next.push(meta);
+  state.webExtensions = next;
+}
+
+export void installWebHost(JsValue options) {
+  if (state.logLines.length == 0) {
+    state.logLines.push("[info] Code - LilScript Web Host initialized");
+  }
+  if (options.truthy() && typeof options == "object") {
+    if (options.platform is string && (options.platform as string).length > 0) {
+      state.platform = options.platform as string;
+    }
+    if (options.folder is string && (options.folder as string).length > 0) {
+      state.folder = normalizePath(options.folder as string);
+    }
+    if (options.fsProvider.truthy() && typeof options.fsProvider == "object") {
+      state.fsProvider = options.fsProvider;
+    }
+    if (options.files.truthy() && typeof options.files == "object") {
+      if (!options.keepDefaults.truthy()) {
+        state.vfsFiles = new Map();
+        state.vfsDirs = new Map();
+        state.vfsMtime = new Map();
+      }
+      ensureDirInternal(state.folder);
+      ensureDirInternal(state.userData + "/User");
+      JsValue filesObj = options.files;
+      for (string k of objectKeys(filesObj)) {
+        string target = if (k.startsWith("/")) { k } else { joinPath(state.folder, k) };
+        writeVfsInternal(target, toStr(filesObj[k]), false);
+      }
+      state.workspaceSeeded = true;
+    }
+  }
+  if (!state.workspaceSeeded) {
+    seedDefaultWorkspace();
+  }
+  ensureDirInternal(state.folder);
+  ensureDirInternal(state.userData + "/User");
+  exposeGlobalHost();
+}
+
+// Install a safe default browser host on module evaluation if none is present yet,
+// ensuring any workbench module reading vscodeHost always sees a valid host object.
+if (!JS.get(globalThis, "vscodeHost").truthy()) {
+  exposeGlobalHost();
+}

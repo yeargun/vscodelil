@@ -1,0 +1,2277 @@
+// Fast O(visible) editor painter and coordinate mapper for monacolil.
+// Replaces js-host-paint.ts per-frame O(N) splitting, tab expansion, tokenization,
+// bracket matching, find scanning, and minimap drawing with cached O(visible) paths.
+
+extern JsValue globalThis;
+
+enum TokenKind {
+  Plain,
+  Comment,
+  String,
+  Regexp,
+  Number,
+  Keyword,
+  Type,
+  Function,
+  Tag,
+  Attr
+}
+
+enum LexMode {
+  Root,
+  BlockComment,
+  HtmlComment,
+  PyTripleDouble
+}
+
+enum LangKind {
+  Plain,
+  Js,
+  Ts,
+  Python,
+  Json,
+  Jsonc,
+  Html,
+  Css,
+  Markdown,
+  CLike
+}
+
+class LexState {
+  LexMode mode = LexMode.Root;
+}
+
+class BracketPos {
+  bool found = false;
+  int line = 0;
+  int col = 0;
+}
+
+class PaintArgs {
+  JsValue linesHost;
+  JsValue margin;
+  JsValue selectionHost;
+  JsValue cursorEl;
+  JsValue minimap;
+  JsValue textarea;
+  JsValue value;
+  JsValue languageId;
+  JsValue lineHeight;
+  JsValue width;
+  JsValue height;
+  JsValue scrollTop;
+  JsValue showLineNumbers;
+  JsValue showMinimap;
+  JsValue theme;
+  JsValue selStartLine;
+  JsValue selStartCol;
+  JsValue posLine;
+  JsValue posCol;
+  JsValue findQuery;
+  JsValue wordWrap;
+  JsValue tabSize;
+
+  init(
+    JsValue linesHost,
+    JsValue margin,
+    JsValue selectionHost,
+    JsValue cursorEl,
+    JsValue minimap,
+    JsValue textarea,
+    JsValue value,
+    JsValue languageId,
+    JsValue lineHeight,
+    JsValue width,
+    JsValue height,
+    JsValue scrollTop,
+    JsValue showLineNumbers,
+    JsValue showMinimap,
+    JsValue theme,
+    JsValue selStartLine,
+    JsValue selStartCol,
+    JsValue posLine,
+    JsValue posCol,
+    JsValue findQuery,
+    JsValue wordWrap,
+    JsValue tabSize
+  ) {
+    this.linesHost = linesHost;
+    this.margin = margin;
+    this.selectionHost = selectionHost;
+    this.cursorEl = cursorEl;
+    this.minimap = minimap;
+    this.textarea = textarea;
+    this.value = value;
+    this.languageId = languageId;
+    this.lineHeight = lineHeight;
+    this.width = width;
+    this.height = height;
+    this.scrollTop = scrollTop;
+    this.showLineNumbers = showLineNumbers;
+    this.showMinimap = showMinimap;
+    this.theme = theme;
+    this.selStartLine = selStartLine;
+    this.selStartCol = selStartCol;
+    this.posLine = posLine;
+    this.posCol = posCol;
+    this.findQuery = findQuery;
+    this.wordWrap = wordWrap;
+    this.tabSize = tabSize;
+  }
+}
+
+class PaintCache {
+  JsValue linesHost;
+  string lastValue = "";
+  int lastValueLen = -1;
+  bool hasLines = false;
+  int docId = 0;
+  int versionId = 0;
+  string[] rawLines = [];
+  float charWidth = 0.0;
+  int lineHeight = 19;
+  int tabSize = 4;
+  string lastLang = "";
+  JsValue cachedEditor;
+  JsValue cachedModel;
+  int lastModelVersion = -1;
+  int[] visualLines = [];
+  bool hasFolds = false;
+  JsValue minimapBitmap;
+  string minimapKey = "";
+  JsValue lastPaintArgs;
+  bool inRepaint = false;
+
+  init(JsValue linesHost, int docId) {
+    this.linesHost = linesHost;
+    this.docId = docId;
+    this.cachedEditor = null as JsValue;
+    this.cachedModel = null as JsValue;
+    this.minimapBitmap = null as JsValue;
+    this.lastPaintArgs = null as JsValue;
+  }
+}
+
+JsValue paintStateMap = new (globalThis.WeakMap)();
+JsValue modelDocIdMap = new (globalThis.WeakMap)();
+PaintCache[] activeCaches = [];
+int nextDocId = 1;
+bool cssInjected = false;
+
+// Keyword lookup maps initialized once.
+Map<string, bool> jsKeywords = buildKeywordMap("break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof let new null return super switch this throw true try typeof undefined var void while with yield async await of static get set constructor");
+Map<string, bool> tsKeywords = buildKeywordMap("break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof let new null return super switch this throw true try typeof undefined var void while with yield async await of static get set constructor type interface enum implements package private protected public readonly namespace abstract as asserts keyof infer never unknown any boolean number string unique satisfies");
+Map<string, bool> pyKeywords = buildKeywordMap("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case");
+Map<string, bool> clikeKeywords = buildKeywordMap("auto break case catch char class const continue default delete do double else enum extern false float for fn func go goto if impl import in init int interface let long match mut namespace new null pub public private protected return self short signed sizeof static struct super switch this throw trait true try type typedef union unsigned use var void volatile where while yield");
+
+Map<string, bool> buildKeywordMap(string raw) {
+  Map<string, bool> m = new Map();
+  string[] parts = raw.split(" ");
+  for (int i = 0; i < parts.length; i++) {
+    if (parts[i].length > 0) {
+      m.set(parts[i], true);
+    }
+  }
+  return m;
+}
+
+int maxInt(int a, int b) {
+  if (a > b) {
+    return a;
+  }
+  return b;
+}
+
+int minInt(int a, int b) {
+  if (a < b) {
+    return a;
+  }
+  return b;
+}
+
+float maxFloat(float a, float b) {
+  if (a > b) {
+    return a;
+  }
+  return b;
+}
+
+int toInt(JsValue v, int fallback) {
+  if (!v.truthy()) {
+    return fallback;
+  }
+  int n = globalThis.Math.trunc(globalThis.Number(v)) as JsValue as int;
+  if (globalThis.Number.isNaN(n).truthy()) {
+    return fallback;
+  }
+  return n;
+}
+
+int toIntZero(JsValue v) {
+  if (!v.truthy()) {
+    return 0;
+  }
+  int n = globalThis.Math.trunc(globalThis.Number(v)) as JsValue as int;
+  if (globalThis.Number.isNaN(n).truthy()) {
+    return 0;
+  }
+  return n;
+}
+
+float toFloat(JsValue v, float fallback) {
+  if (!v.truthy()) {
+    return fallback;
+  }
+  float n = globalThis.Number(v) as JsValue as float;
+  if (globalThis.Number.isNaN(n).truthy()) {
+    return fallback;
+  }
+  return n;
+}
+
+string toStr(JsValue v) {
+  if (!v.truthy()) {
+    return "";
+  }
+  return globalThis.String(v) as string;
+}
+
+float i2f(int x) {
+  return x as JsValue as float;
+}
+
+int floorDiv(int a, int b) {
+  if (b <= 0) {
+    return 0;
+  }
+  return globalThis.Math.floor(i2f(a) / i2f(b)) as JsValue as int;
+}
+
+int ceilDiv(int a, int b) {
+  if (b <= 0) {
+    return 0;
+  }
+  return globalThis.Math.ceil(i2f(a) / i2f(b)) as JsValue as int;
+}
+
+string tokenClassName(TokenKind kind) {
+  return match (kind) {
+    TokenKind.Comment => "mtk-comment",
+    TokenKind.String => "mtk-string",
+    TokenKind.Regexp => "mtk-regexp",
+    TokenKind.Number => "mtk-number",
+    TokenKind.Keyword => "mtk-keyword",
+    TokenKind.Type => "mtk-type",
+    TokenKind.Function => "mtk-function",
+    TokenKind.Tag => "mtk-tag",
+    TokenKind.Attr => "mtk-attr",
+    TokenKind.Plain => "mtk"
+  };
+}
+
+LangKind classifyLang(string id) {
+  if (id == "javascript" || id == "javascriptreact") {
+    return LangKind.Js;
+  }
+  if (id == "typescript" || id == "typescriptreact") {
+    return LangKind.Ts;
+  }
+  if (id == "python") {
+    return LangKind.Python;
+  }
+  if (id == "json") {
+    return LangKind.Json;
+  }
+  if (id == "jsonc") {
+    return LangKind.Jsonc;
+  }
+  if (id == "html" || id == "xml") {
+    return LangKind.Html;
+  }
+  if (id == "css" || id == "scss" || id == "less") {
+    return LangKind.Css;
+  }
+  if (id == "markdown") {
+    return LangKind.Markdown;
+  }
+  if (id == "c" || id == "cpp" || id == "csharp" || id == "java" || id == "go" || id == "rust" || id == "swift" || id == "kotlin" || id == "php" || id == "lilscript") {
+    return LangKind.CLike;
+  }
+  return LangKind.Plain;
+}
+
+string escapeHtml(string text) {
+  int n = text.length;
+  if (n == 0) {
+    return "";
+  }
+  if (text.indexOf("&") < 0 && text.indexOf("<") < 0 && text.indexOf(">") < 0) {
+    return text;
+  }
+  string out = "";
+  int start = 0;
+  for (int i = 0; i < n; i++) {
+    int c = text.charCodeAt(i);
+    if (c == 38 || c == 60 || c == 62) {
+      if (i > start) {
+        out = out + text.slice(start, i);
+      }
+      if (c == 38) {
+        out = out + "&amp;";
+      } else if (c == 60) {
+        out = out + "&lt;";
+      } else {
+        out = out + "&gt;";
+      }
+      start = i + 1;
+    }
+  }
+  if (start < n) {
+    out = out + text.slice(start, n);
+  }
+  return out;
+}
+
+string spanOf(TokenKind kind, string text) {
+  if (text.length == 0) {
+    return "";
+  }
+  return "<span class=\"" + tokenClassName(kind) + "\">" + escapeHtml(text) + "</span>";
+}
+
+string spacesOf(int count) {
+  if (count == 1) {
+    return " ";
+  }
+  if (count == 2) {
+    return "  ";
+  }
+  if (count == 3) {
+    return "   ";
+  }
+  if (count == 4) {
+    return "    ";
+  }
+  string s = "";
+  for (int i = 0; i < count; i++) {
+    s = s + " ";
+  }
+  return s;
+}
+
+string expandTabsFast(string line, int tabSize) {
+  if (line.indexOf("\t") < 0) {
+    return line;
+  }
+  int size = if (tabSize > 0) { tabSize } else { 4 };
+  string out = "";
+  int col = 0;
+  int start = 0;
+  int n = line.length;
+  for (int i = 0; i < n; i++) {
+    if (line.charCodeAt(i) == 9) {
+      if (i > start) {
+        out = out + line.slice(start, i);
+      }
+      int rem = col % size;
+      int pad = size - rem;
+      out = out + spacesOf(pad);
+      col = col + pad;
+      start = i + 1;
+    } else {
+      col = col + 1;
+    }
+  }
+  if (start < n) {
+    out = out + line.slice(start, n);
+  }
+  return out;
+}
+
+bool isDigit(int c) {
+  return c >= 48 && c <= 57;
+}
+
+bool isHexDigit(int c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+bool isUpper(int c) {
+  return c >= 65 && c <= 90;
+}
+
+bool isIdentStart(int c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
+}
+
+bool isIdentPart(int c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 36;
+}
+
+bool isSpace(int c) {
+  return c == 32 || c == 9 || c == 13;
+}
+
+bool isTagChar(int c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 58 || c == 45;
+}
+
+bool isCssWordStart(int c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45;
+}
+
+bool isCssWordPart(int c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45;
+}
+
+bool isRegexFlag(int c) {
+  return c == 103 || c == 105 || c == 109 || c == 115 || c == 117 || c == 121;
+}
+
+bool isRegexPrevDisallowed(int c) {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 41;
+}
+
+int scanNumberEnd(string line, int i, int n) {
+  int c = line.charCodeAt(i);
+  if (c == 48 && i + 2 < n && (line.charCodeAt(i + 1) == 120 || line.charCodeAt(i + 1) == 88) && isHexDigit(line.charCodeAt(i + 2))) {
+    int j = i + 2;
+    while (j < n && isHexDigit(line.charCodeAt(j))) {
+      j = j + 1;
+    }
+    return j;
+  }
+  int j = i;
+  while (j < n && isDigit(line.charCodeAt(j))) {
+    j = j + 1;
+  }
+  if (j + 1 < n && line.charCodeAt(j) == 46 && isDigit(line.charCodeAt(j + 1))) {
+    j = j + 1;
+    while (j < n && isDigit(line.charCodeAt(j))) {
+      j = j + 1;
+    }
+    if (j < n && (line.charCodeAt(j) == 101 || line.charCodeAt(j) == 69)) {
+      int k = j + 1;
+      if (k < n && (line.charCodeAt(k) == 43 || line.charCodeAt(k) == 45)) {
+        k = k + 1;
+      }
+      if (k < n && isDigit(line.charCodeAt(k))) {
+        j = k + 1;
+        while (j < n && isDigit(line.charCodeAt(j))) {
+          j = j + 1;
+        }
+      }
+    }
+  }
+  return j;
+}
+
+int findTwoChar(string s, int from, int c0, int c1) {
+  int limit = s.length - 1;
+  for (int i = from; i < limit; i++) {
+    if (s.charCodeAt(i) == c0 && s.charCodeAt(i + 1) == c1) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+int findThreeChar(string s, int from, int c0, int c1, int c2) {
+  int limit = s.length - 2;
+  for (int i = from; i < limit; i++) {
+    if (s.charCodeAt(i) == c0 && s.charCodeAt(i + 1) == c1 && s.charCodeAt(i + 2) == c2) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+int lastIndexTwoChar(string s, int c0, int c1) {
+  for (int i = s.length - 2; i >= 0; i--) {
+    if (s.charCodeAt(i) == c0 && s.charCodeAt(i + 1) == c1) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+int lastIndexHtmlOpen(string s) {
+  for (int i = s.length - 4; i >= 0; i--) {
+    if (s.charCodeAt(i) == 60 && s.charCodeAt(i + 1) == 33 && s.charCodeAt(i + 2) == 45 && s.charCodeAt(i + 3) == 45) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+int lastIndexHtmlClose(string s) {
+  for (int i = s.length - 3; i >= 0; i--) {
+    if (s.charCodeAt(i) == 45 && s.charCodeAt(i + 1) == 45 && s.charCodeAt(i + 2) == 62) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Infer multiline block-comment state at `firstLineIdx` by looking back at most 32 lines.
+// Never scans from line 0.
+LexMode inferInitialLexMode(LangKind lang, string[] rawLines, int firstLineIdx) {
+  if (firstLineIdx <= 0) {
+    return LexMode.Root;
+  }
+  int lookbackStart = maxInt(0, firstLineIdx - 32);
+  if (lang == LangKind.Js || lang == LangKind.Ts || lang == LangKind.CLike || lang == LangKind.Css || lang == LangKind.Jsonc) {
+    for (int j = firstLineIdx - 1; j >= lookbackStart; j--) {
+      string line = rawLines[j];
+      int openAt = lastIndexTwoChar(line, 47, 42);
+      int closeAt = lastIndexTwoChar(line, 42, 47);
+      if (openAt >= 0 || closeAt >= 0) {
+        if (openAt > closeAt) {
+          return LexMode.BlockComment;
+        }
+        return LexMode.Root;
+      }
+    }
+    return LexMode.Root;
+  }
+  if (lang == LangKind.Html) {
+    for (int j = firstLineIdx - 1; j >= lookbackStart; j--) {
+      string line = rawLines[j];
+      int openAt = lastIndexHtmlOpen(line);
+      int closeAt = lastIndexHtmlClose(line);
+      if (openAt >= 0 || closeAt >= 0) {
+        if (openAt > closeAt) {
+          return LexMode.HtmlComment;
+        }
+        return LexMode.Root;
+      }
+    }
+    return LexMode.Root;
+  }
+  if (lang == LangKind.Python) {
+    int count = 0;
+    for (int j = lookbackStart; j < firstLineIdx; j++) {
+      string line = rawLines[j];
+      int pos = 0;
+      while (pos <= line.length - 3) {
+        int hit = findThreeChar(line, pos, 34, 34, 34);
+        if (hit < 0) {
+          break;
+        }
+        count = count + 1;
+        pos = hit + 3;
+      }
+    }
+    if ((count % 2) == 1) {
+      return LexMode.PyTripleDouble;
+    }
+    return LexMode.Root;
+  }
+  return LexMode.Root;
+}
+
+string tokenizeCLikeHtml(string line, Map<string, bool> keywords, LexState state, bool allowHashComment) {
+  int n = line.length;
+  if (n == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  string html = "";
+  int i = 0;
+  int plainStart = -1;
+  while (i < n) {
+    if (state.mode == LexMode.BlockComment) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findTwoChar(line, i, 42, 47);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 2));
+      i = end + 2;
+      state.mode = LexMode.Root;
+      continue;
+    }
+    int c = line.charCodeAt(i);
+    // Line comment //
+    if (c == 47 && i + 1 < n && line.charCodeAt(i + 1) == 47) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+      break;
+    }
+    // Python inline # comment
+    if (allowHashComment && c == 35) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+      break;
+    }
+    // Block comment /* ... */
+    if (c == 47 && i + 1 < n && line.charCodeAt(i + 1) == 42) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findTwoChar(line, i + 2, 42, 47);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        state.mode = LexMode.BlockComment;
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 2));
+      i = end + 2;
+      continue;
+    }
+    // Strings: " ' `
+    if (c == 34 || c == 39 || c == 96) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = i + 1;
+      while (j < n) {
+        int ch = line.charCodeAt(j);
+        if (ch == 92) {
+          j = j + 2;
+          continue;
+        }
+        if (ch == c) {
+          j = j + 1;
+          break;
+        }
+        j = j + 1;
+      }
+      if (j > n) {
+        j = n;
+      }
+      html = html + spanOf(TokenKind.String, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    // Regex literal /.../flags
+    if (c == 47 && i + 1 < n) {
+      int nxt = line.charCodeAt(i + 1);
+      bool okPrev = if (i == 0) { true } else { !isRegexPrevDisallowed(line.charCodeAt(i - 1)) };
+      if (nxt != 47 && !isSpace(nxt) && okPrev) {
+        int j = i + 1;
+        while (j < n && line.charCodeAt(j) != 47) {
+          if (line.charCodeAt(j) == 92) {
+            j = j + 2;
+          } else {
+            j = j + 1;
+          }
+        }
+        if (j < n && line.charCodeAt(j) == 47) {
+          if (plainStart >= 0) {
+            html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+            plainStart = -1;
+          }
+          j = j + 1;
+          while (j < n && isRegexFlag(line.charCodeAt(j))) {
+            j = j + 1;
+          }
+          html = html + spanOf(TokenKind.Regexp, line.slice(i, j));
+          i = j;
+          continue;
+        }
+      }
+    }
+    // Numbers
+    if (isDigit(c)) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = scanNumberEnd(line, i, n);
+      html = html + spanOf(TokenKind.Number, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    // Identifiers / keywords / types / function calls
+    if (isIdentStart(c)) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = i + 1;
+      while (j < n && isIdentPart(line.charCodeAt(j))) {
+        j = j + 1;
+      }
+      string word = line.slice(i, j);
+      TokenKind kind = TokenKind.Plain;
+      if (keywords.has(word)) {
+        kind = TokenKind.Keyword;
+      } else if (isUpper(c)) {
+        kind = TokenKind.Type;
+      } else {
+        int k = j;
+        while (k < n && isSpace(line.charCodeAt(k))) {
+          k = k + 1;
+        }
+        if (k < n && line.charCodeAt(k) == 40) {
+          kind = TokenKind.Function;
+        }
+      }
+      html = html + spanOf(kind, word);
+      i = j;
+      continue;
+    }
+    if (plainStart < 0) {
+      plainStart = i;
+    }
+    i = i + 1;
+  }
+  if (plainStart >= 0) {
+    html = html + spanOf(TokenKind.Plain, line.slice(plainStart, n));
+  }
+  if (html.length == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  return html;
+}
+
+string tokenizeJsonHtml(string line, LexState state, bool allowComments) {
+  int n = line.length;
+  if (n == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  string html = "";
+  int i = 0;
+  int plainStart = -1;
+  while (i < n) {
+    if (allowComments && state.mode == LexMode.BlockComment) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findTwoChar(line, i, 42, 47);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 2));
+      i = end + 2;
+      state.mode = LexMode.Root;
+      continue;
+    }
+    int c = line.charCodeAt(i);
+    if (allowComments && c == 47 && i + 1 < n && line.charCodeAt(i + 1) == 47) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+      break;
+    }
+    if (allowComments && c == 47 && i + 1 < n && line.charCodeAt(i + 1) == 42) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findTwoChar(line, i + 2, 42, 47);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        state.mode = LexMode.BlockComment;
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 2));
+      i = end + 2;
+      continue;
+    }
+    if (c == 34) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = i + 1;
+      while (j < n && line.charCodeAt(j) != 34) {
+        if (line.charCodeAt(j) == 92) {
+          j = j + 2;
+        } else {
+          j = j + 1;
+        }
+      }
+      j = minInt(n, j + 1);
+      int k = j;
+      while (k < n && isSpace(line.charCodeAt(k))) {
+        k = k + 1;
+      }
+      TokenKind kind = if (k < n && line.charCodeAt(k) == 58) { TokenKind.Attr } else { TokenKind.String };
+      html = html + spanOf(kind, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (isDigit(c) || (c == 45 && i + 1 < n && isDigit(line.charCodeAt(i + 1)))) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = if (c == 45) { i + 1 } else { i };
+      while (j < n && isDigit(line.charCodeAt(j))) {
+        j = j + 1;
+      }
+      if (j + 1 < n && line.charCodeAt(j) == 46 && isDigit(line.charCodeAt(j + 1))) {
+        j = j + 1;
+        while (j < n && isDigit(line.charCodeAt(j))) {
+          j = j + 1;
+        }
+      }
+      if (j < n && (line.charCodeAt(j) == 101 || line.charCodeAt(j) == 69)) {
+        int k = j + 1;
+        if (k < n && (line.charCodeAt(k) == 43 || line.charCodeAt(k) == 45)) {
+          k = k + 1;
+        }
+        if (k < n && isDigit(line.charCodeAt(k))) {
+          j = k + 1;
+          while (j < n && isDigit(line.charCodeAt(j))) {
+            j = j + 1;
+          }
+        }
+      }
+      html = html + spanOf(TokenKind.Number, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (c == 116 && i + 4 <= n && line.slice(i, i + 4) == "true") {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      html = html + spanOf(TokenKind.Keyword, "true");
+      i = i + 4;
+      continue;
+    }
+    if (c == 102 && i + 5 <= n && line.slice(i, i + 5) == "false") {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      html = html + spanOf(TokenKind.Keyword, "false");
+      i = i + 5;
+      continue;
+    }
+    if (c == 110 && i + 4 <= n && line.slice(i, i + 4) == "null") {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      html = html + spanOf(TokenKind.Keyword, "null");
+      i = i + 4;
+      continue;
+    }
+    if (plainStart < 0) {
+      plainStart = i;
+    }
+    i = i + 1;
+  }
+  if (plainStart >= 0) {
+    html = html + spanOf(TokenKind.Plain, line.slice(plainStart, n));
+  }
+  if (html.length == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  return html;
+}
+
+string tokenizeHtmlLine(string line, LexState state) {
+  int n = line.length;
+  if (n == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  string html = "";
+  int i = 0;
+  int plainStart = -1;
+  while (i < n) {
+    if (state.mode == LexMode.HtmlComment) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findThreeChar(line, i, 45, 45, 62);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 3));
+      i = end + 3;
+      state.mode = LexMode.Root;
+      continue;
+    }
+    int c = line.charCodeAt(i);
+    if (c == 60 && i + 3 < n && line.charCodeAt(i + 1) == 33 && line.charCodeAt(i + 2) == 45 && line.charCodeAt(i + 3) == 45) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findThreeChar(line, i + 4, 45, 45, 62);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        state.mode = LexMode.HtmlComment;
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 3));
+      i = end + 3;
+      continue;
+    }
+    if (c == 60) {
+      int j = i + 1;
+      if (j < n && line.charCodeAt(j) == 47) {
+        j = j + 1;
+      }
+      int nameStart = j;
+      while (j < n && isTagChar(line.charCodeAt(j))) {
+        j = j + 1;
+      }
+      if (j > nameStart) {
+        if (plainStart >= 0) {
+          html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+          plainStart = -1;
+        }
+        html = html + spanOf(TokenKind.Tag, line.slice(i, j));
+        i = j;
+        continue;
+      }
+    }
+    if (isTagChar(c)) {
+      int j = i + 1;
+      while (j < n && isTagChar(line.charCodeAt(j))) {
+        j = j + 1;
+      }
+      if (j < n && line.charCodeAt(j) == 61) {
+        if (plainStart >= 0) {
+          html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+          plainStart = -1;
+        }
+        html = html + spanOf(TokenKind.Attr, line.slice(i, j)) + spanOf(TokenKind.Plain, "=");
+        i = j + 1;
+        continue;
+      }
+    }
+    if (c == 34 || c == 39) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = i + 1;
+      while (j < n && line.charCodeAt(j) != c) {
+        j = j + 1;
+      }
+      j = minInt(n, j + 1);
+      html = html + spanOf(TokenKind.String, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (plainStart < 0) {
+      plainStart = i;
+    }
+    i = i + 1;
+  }
+  if (plainStart >= 0) {
+    html = html + spanOf(TokenKind.Plain, line.slice(plainStart, n));
+  }
+  if (html.length == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  return html;
+}
+
+string tokenizeCssHtml(string line, LexState state) {
+  int n = line.length;
+  if (n == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  string html = "";
+  int i = 0;
+  int plainStart = -1;
+  while (i < n) {
+    if (state.mode == LexMode.BlockComment) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findTwoChar(line, i, 42, 47);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 2));
+      i = end + 2;
+      state.mode = LexMode.Root;
+      continue;
+    }
+    int c = line.charCodeAt(i);
+    if (c == 47 && i + 1 < n && line.charCodeAt(i + 1) == 42) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int end = findTwoChar(line, i + 2, 42, 47);
+      if (end < 0) {
+        html = html + spanOf(TokenKind.Comment, line.slice(i, n));
+        state.mode = LexMode.BlockComment;
+        return html;
+      }
+      html = html + spanOf(TokenKind.Comment, line.slice(i, end + 2));
+      i = end + 2;
+      continue;
+    }
+    if (c == 34 || c == 39) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = i + 1;
+      while (j < n && line.charCodeAt(j) != c) {
+        j = j + 1;
+      }
+      j = minInt(n, j + 1);
+      html = html + spanOf(TokenKind.String, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (isDigit(c) || (c == 45 && i + 1 < n && (isDigit(line.charCodeAt(i + 1)) || line.charCodeAt(i + 1) == 46))) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = if (c == 45) { i + 1 } else { i };
+      while (j < n && (isDigit(line.charCodeAt(j)) || line.charCodeAt(j) == 46)) {
+        j = j + 1;
+      }
+      // Optional CSS unit: px, em, rem, %, vh, vw, s, ms
+      if (j < n) {
+        int u0 = line.charCodeAt(j);
+        if (u0 == 37 || u0 == 115) {
+          j = j + 1;
+        } else if (j + 1 < n) {
+          int u1 = line.charCodeAt(j + 1);
+          if ((u0 == 112 && u1 == 120) || (u0 == 101 && u1 == 109) || (u0 == 118 && (u1 == 104 || u1 == 119)) || (u0 == 109 && u1 == 115)) {
+            j = j + 2;
+          } else if (j + 2 < n && u0 == 114 && u1 == 101 && line.charCodeAt(j + 2) == 109) {
+            j = j + 3;
+          }
+        }
+      }
+      html = html + spanOf(TokenKind.Number, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (isCssWordStart(c)) {
+      if (plainStart >= 0) {
+        html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+        plainStart = -1;
+      }
+      int j = i + 1;
+      while (j < n && isCssWordPart(line.charCodeAt(j))) {
+        j = j + 1;
+      }
+      int k = j;
+      while (k < n && isSpace(line.charCodeAt(k))) {
+        k = k + 1;
+      }
+      TokenKind kind = if (k < n && line.charCodeAt(k) == 58) { TokenKind.Attr } else { TokenKind.Keyword };
+      html = html + spanOf(kind, line.slice(i, j));
+      i = j;
+      continue;
+    }
+    if (plainStart < 0) {
+      plainStart = i;
+    }
+    i = i + 1;
+  }
+  if (plainStart >= 0) {
+    html = html + spanOf(TokenKind.Plain, line.slice(plainStart, n));
+  }
+  if (html.length == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  return html;
+}
+
+string tokenizeMarkdownHtml(string line) {
+  int n = line.length;
+  if (n == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  if (line.charCodeAt(0) == 35) {
+    int h = 0;
+    while (h < n && h < 6 && line.charCodeAt(h) == 35) {
+      h = h + 1;
+    }
+    if (h >= 1 && h < n && isSpace(line.charCodeAt(h))) {
+      return spanOf(TokenKind.Keyword, line);
+    }
+  }
+  if (n >= 3 && line.charCodeAt(0) == 96 && line.charCodeAt(1) == 96 && line.charCodeAt(2) == 96) {
+    return spanOf(TokenKind.String, line);
+  }
+  if (line.indexOf("`") < 0) {
+    return spanOf(TokenKind.Plain, line);
+  }
+  string html = "";
+  int i = 0;
+  int plainStart = -1;
+  while (i < n) {
+    if (line.charCodeAt(i) == 96) {
+      int j = i + 1;
+      while (j < n && line.charCodeAt(j) != 96) {
+        j = j + 1;
+      }
+      if (j < n && j > i + 1) {
+        if (plainStart >= 0) {
+          html = html + spanOf(TokenKind.Plain, line.slice(plainStart, i));
+          plainStart = -1;
+        }
+        html = html + spanOf(TokenKind.String, line.slice(i, j + 1));
+        i = j + 1;
+        continue;
+      }
+    }
+    if (plainStart < 0) {
+      plainStart = i;
+    }
+    i = i + 1;
+  }
+  if (plainStart >= 0) {
+    html = html + spanOf(TokenKind.Plain, line.slice(plainStart, n));
+  }
+  return html;
+}
+
+string tokenizePythonHtml(string line, LexState state) {
+  int n = line.length;
+  if (n == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  if (state.mode == LexMode.PyTripleDouble) {
+    int end = findThreeChar(line, 0, 34, 34, 34);
+    if (end < 0) {
+      return spanOf(TokenKind.Comment, line);
+    }
+    state.mode = LexMode.Root;
+    return tokenizeCLikeHtml(line, pyKeywords, state, true);
+  }
+  int k = 0;
+  while (k < n && isSpace(line.charCodeAt(k))) {
+    k = k + 1;
+  }
+  if (k < n && line.charCodeAt(k) == 35) {
+    return spanOf(TokenKind.Comment, line);
+  }
+  return tokenizeCLikeHtml(line, pyKeywords, state, true);
+}
+
+string tokenizeLineToHtml(LangKind lang, string line, LexState state) {
+  if (line.length == 0) {
+    return "<span>&nbsp;</span>";
+  }
+  return match (lang) {
+    LangKind.Js => tokenizeCLikeHtml(line, jsKeywords, state, false),
+    LangKind.Ts => tokenizeCLikeHtml(line, tsKeywords, state, false),
+    LangKind.CLike => tokenizeCLikeHtml(line, clikeKeywords, state, false),
+    LangKind.Python => tokenizePythonHtml(line, state),
+    LangKind.Json => tokenizeJsonHtml(line, state, false),
+    LangKind.Jsonc => tokenizeJsonHtml(line, state, true),
+    LangKind.Html => tokenizeHtmlLine(line, state),
+    LangKind.Css => tokenizeCssHtml(line, state),
+    LangKind.Markdown => tokenizeMarkdownHtml(line),
+    LangKind.Plain => spanOf(TokenKind.Plain, line)
+  };
+}
+
+// Measure char width ONCE per editor host.
+float measureCharWidthOnce(JsValue el, int fontSize) {
+  JsValue doc = globalThis.document;
+  if (!doc.truthy()) {
+    return 8.0;
+  }
+  JsValue canvas = doc.createElement("canvas");
+  JsValue ctx = canvas.getContext("2d");
+  if (!ctx.truthy()) {
+    return 8.0;
+  }
+  string font = `${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+  if (el.truthy() && el.ownerDocument.truthy() && el.ownerDocument.defaultView.truthy()) {
+    JsValue win = el.ownerDocument.defaultView;
+    if (win.getComputedStyle.truthy()) {
+      JsValue cs = win.getComputedStyle(el);
+      if (cs.truthy() && cs.font.truthy()) {
+        string csFont = cs.font as string;
+        if (csFont.length > 0) {
+          font = csFont;
+        }
+      }
+    }
+  }
+  ctx.font = font;
+  float w = ctx.measureText("m").width as JsValue as float;
+  if (w > 1.0) {
+    return w;
+  }
+  return 8.0;
+}
+
+// Bounded local bracket matcher: NEVER calls rawLines.join("\n").
+// Scans at most 200 lines / 8000 characters from (posLine, posCol).
+BracketPos matchBracketBounded(string[] rawLines, int line, int col) {
+  BracketPos res = new BracketPos();
+  int lineCount = rawLines.length;
+  if (line < 1 || line > lineCount || col < 1) {
+    return res;
+  }
+  string cur = rawLines[line - 1];
+  int cIdx = col - 1;
+  if (cIdx < 0 || cIdx >= cur.length) {
+    return res;
+  }
+  int ch = cur.charCodeAt(cIdx);
+  int target = 0;
+  int dir = 0;
+  if (ch == 40) {
+    target = 41;
+    dir = 1;
+  } else if (ch == 91) {
+    target = 93;
+    dir = 1;
+  } else if (ch == 123) {
+    target = 125;
+    dir = 1;
+  } else if (ch == 41) {
+    target = 40;
+    dir = -1;
+  } else if (ch == 93) {
+    target = 91;
+    dir = -1;
+  } else if (ch == 125) {
+    target = 123;
+    dir = -1;
+  } else {
+    return res;
+  }
+  int maxLines = 200;
+  int maxChars = 8000;
+  int depth = 1;
+  int scannedChars = 0;
+  int startRow = line - 1;
+  if (dir > 0) {
+    int endRow = minInt(lineCount - 1, startRow + maxLines);
+    for (int r = startRow; r <= endRow; r++) {
+      string s = rawLines[r];
+      int n = s.length;
+      int j = if (r == startRow) { cIdx + 1 } else { 0 };
+      while (j < n) {
+        scannedChars = scannedChars + 1;
+        if (scannedChars > maxChars) {
+          return res;
+        }
+        int k = s.charCodeAt(j);
+        if (k == ch) {
+          depth = depth + 1;
+        } else if (k == target) {
+          depth = depth - 1;
+          if (depth == 0) {
+            res.found = true;
+            res.line = r + 1;
+            res.col = j + 1;
+            return res;
+          }
+        }
+        j = j + 1;
+      }
+      scannedChars = scannedChars + 1;
+      if (scannedChars > maxChars) {
+        return res;
+      }
+    }
+  } else {
+    int endRow = maxInt(0, startRow - maxLines);
+    for (int r = startRow; r >= endRow; r--) {
+      string s = rawLines[r];
+      int j = if (r == startRow) { cIdx - 1 } else { s.length - 1 };
+      while (j >= 0) {
+        scannedChars = scannedChars + 1;
+        if (scannedChars > maxChars) {
+          return res;
+        }
+        int k = s.charCodeAt(j);
+        if (k == ch) {
+          depth = depth + 1;
+        } else if (k == target) {
+          depth = depth - 1;
+          if (depth == 0) {
+            res.found = true;
+            res.line = r + 1;
+            res.col = j + 1;
+            return res;
+          }
+        }
+        j = j - 1;
+      }
+      scannedChars = scannedChars + 1;
+      if (scannedChars > maxChars) {
+        return res;
+      }
+    }
+  }
+  return res;
+}
+
+int indentColsFast(string line) {
+  int cols = 0;
+  int n = line.length;
+  for (int i = 0; i < n; i++) {
+    int c = line.charCodeAt(i);
+    if (c == 32) {
+      cols = cols + 1;
+    } else if (c == 9) {
+      cols = cols + 2;
+    } else {
+      break;
+    }
+  }
+  return cols;
+}
+
+bool foldHiddenArr(int[] fStarts, int[] fEnds, bool[] fCollapsed, int line) {
+  for (int i = 0; i < fStarts.length; i++) {
+    if (fCollapsed[i] && line > fStarts[i] && line <= fEnds[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+int hiddenBeforeArr(int[] fStarts, int[] fEnds, bool[] fCollapsed, int line) {
+  int n = 0;
+  for (int i = 0; i < fStarts.length; i++) {
+    if (fCollapsed[i] && fEnds[i] < line) {
+      n = n + (fEnds[i] - fStarts[i]);
+    }
+  }
+  return n;
+}
+
+int findFoldStartIdx(int[] fStarts, int line) {
+  for (int i = 0; i < fStarts.length; i++) {
+    if (fStarts[i] == line) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void bindMarginOnce(JsValue margin) {
+  if (!margin.truthy()) {
+    return;
+  }
+  if ((margin.getAttribute("data-fold-bound") as JsValue).truthy() && (margin.getAttribute("data-fold-bound") as string) == "1") {
+    return;
+  }
+  margin.setAttribute("data-fold-bound", "1");
+  margin.addEventListener("mousedown", ((JsValue ev) => {
+    if (!ev.truthy() || !ev.target.truthy() || !ev.target.closest.truthy()) {
+      return;
+    }
+    JsValue hit = ev.target.closest("[data-fold]");
+    if (!hit.truthy()) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    int line = toInt(hit.getAttribute("data-fold"), 0);
+    if (line > 0 && globalThis.__lilChrome.truthy() && globalThis.__lilChrome.toggleFoldAt.truthy()) {
+      globalThis.__lilChrome.toggleFoldAt(line);
+    }
+  }) as JsValue);
+}
+
+void bindMinimapOnce(JsValue minimap) {
+  if (!minimap.truthy()) {
+    return;
+  }
+  if ((minimap.getAttribute("data-nav-bound") as JsValue).truthy() && (minimap.getAttribute("data-nav-bound") as string) == "1") {
+    return;
+  }
+  minimap.setAttribute("data-nav-bound", "1");
+  minimap.addEventListener("mousedown", ((JsValue ev) => {
+    if (!globalThis.monaco.truthy() || !globalThis.monaco.editor.truthy() || !globalThis.monaco.editor.getEditors.truthy()) {
+      return;
+    }
+    JsValue eds = globalThis.monaco.editor.getEditors();
+    if (!eds.truthy() || (eds.length as JsValue as int) <= 0) {
+      return;
+    }
+    JsValue ed = eds[0];
+    if (!ed.truthy() || !ed.getModel.truthy()) {
+      return;
+    }
+    JsValue model = ed.getModel();
+    if (!model.truthy()) {
+      return;
+    }
+    JsValue rect = minimap.getBoundingClientRect();
+    float y = (ev.clientY as JsValue as float) - (rect.top as JsValue as float);
+    float rh = maxFloat(1.0, rect.height as JsValue as float);
+    int lc = model.getLineCount() as int;
+    int line = (globalThis.Math.floor((y / rh) * i2f(lc)) as JsValue as int) + 1;
+    line = maxInt(1, minInt(lc, line));
+    ed.setPosition(object { lineNumber: line, column: 1 });
+    if (ed.revealLine.truthy()) {
+      ed.revealLine(line);
+    }
+    if (ed.focus.truthy()) {
+      ed.focus();
+    }
+  }) as JsValue);
+}
+
+void injectCss() {
+  if (cssInjected) {
+    return;
+  }
+  JsValue doc = globalThis.document;
+  if (!doc.truthy() || !doc.head.truthy()) {
+    return;
+  }
+  cssInjected = true;
+  JsValue style = doc.createElement("style");
+  style.textContent = "\n@keyframes lil-cursor-blink{0%,49%{opacity:1}50%,100%{opacity:0}}\n.monaco-editor .view-lines{position:relative;font-variant-ligatures:none}\n.monaco-editor .view-line{position:absolute;left:0;right:0;white-space:pre;padding-left:0}\n.monaco-editor .line-number{position:absolute;left:0;right:8px;color:#858585;text-align:right;user-select:none}\n.monaco-editor .current-line{position:absolute;left:0;right:0;background:rgba(255,255,255,.04);pointer-events:none}\n.monaco-editor .selected-text{position:absolute;background:rgba(38,79,120,.45);pointer-events:none}\n.monaco-editor .find-match{position:absolute;background:rgba(234,192,98,.28);pointer-events:none}\n.monaco-editor .bracket-match{position:absolute;border-bottom:1px solid #888;pointer-events:none}\n.monaco-editor .word-highlight{position:absolute;pointer-events:none}\n.monaco-editor .indent-guide{position:absolute;width:1px;background:rgba(255,255,255,.08);pointer-events:none}\n.monaco-editor .folding{cursor:pointer;display:inline-block;width:12px;color:#c5c5c5}\n.monaco-editor .folded-hint{opacity:.55;color:#808080}\n\n.monaco-editor .mtk{color:#d4d4d4}\n.monaco-editor .mtk-keyword{color:#569cd6}\n.monaco-editor .mtk-string{color:#ce9178}\n.monaco-editor .mtk-comment{color:#6a9955}\n.monaco-editor .mtk-number{color:#b5cea8}\n.monaco-editor .mtk-type{color:#4ec9b0}\n.monaco-editor .mtk-function{color:#dcdcaa}\n.monaco-editor .mtk-tag{color:#569cd6}\n.monaco-editor .mtk-attr{color:#9cdcfe}\n.monaco-editor .mtk-regexp{color:#d16969}\n.monaco-editor .margin{position:relative;background:#1e1e1e;border-right:1px solid #2b2b2b}\n.monaco-editor .find-widget input{background:#3c3c3c;border:1px solid #3c3c3c;color:#ccc;margin:2px;padding:4px 6px}\n.monaco-editor .find-widget button{background:#0e639c;border:none;color:#fff;margin:2px;padding:4px 8px;cursor:pointer}\n.monaco-editor textarea.inputarea{z-index:6}\n";
+  doc.head.appendChild(style);
+}
+
+JsValue findEditorForHost(PaintCache cache, JsValue linesHost) {
+  if (cache.cachedEditor.truthy() && cache.cachedEditor.getDomNode.truthy()) {
+    JsValue dn = cache.cachedEditor.getDomNode();
+    if (dn.truthy() && dn.contains.truthy() && dn.contains(linesHost).truthy()) {
+      return cache.cachedEditor;
+    }
+  }
+  if (!globalThis.monaco.truthy() || !globalThis.monaco.editor.truthy() || !globalThis.monaco.editor.getEditors.truthy()) {
+    return null as JsValue;
+  }
+  JsValue eds = globalThis.monaco.editor.getEditors();
+  if (!eds.truthy()) {
+    return null as JsValue;
+  }
+  int n = eds.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    JsValue ed = eds[i];
+    if (ed.truthy() && ed.getDomNode.truthy()) {
+      JsValue dn = ed.getDomNode();
+      if (dn.truthy() && dn.contains.truthy() && dn.contains(linesHost).truthy()) {
+        cache.cachedEditor = ed;
+        return ed;
+      }
+    }
+  }
+  return null as JsValue;
+}
+
+// Cheap fallback when linesHost isn't inside any registered editor DOM node.
+// Checks m.getLineCount() == rawLines.length before ever touching text!
+JsValue findModelFallback(string[] rawLines, string valStr) {
+  if (!globalThis.monaco.truthy() || !globalThis.monaco.editor.truthy() || !globalThis.monaco.editor.getModels.truthy()) {
+    return null as JsValue;
+  }
+  JsValue models = globalThis.monaco.editor.getModels();
+  if (!models.truthy()) {
+    return null as JsValue;
+  }
+  int n = models.length as JsValue as int;
+  int lineCount = rawLines.length;
+  JsValue firstCandidate = null as JsValue;
+  int candidates = 0;
+  for (int i = 0; i < n; i++) {
+    JsValue m = models[i];
+    if (!m.truthy()) {
+      continue;
+    }
+    if (m.getLineCount.truthy() && (m.getLineCount() as int) != lineCount) {
+      continue;
+    }
+    if (m.getLineContent.truthy() && lineCount > 0) {
+      if ((m.getLineContent(1) as string) != rawLines[0]) {
+        continue;
+      }
+      if (lineCount > 1 && (m.getLineContent(lineCount) as string) != rawLines[lineCount - 1]) {
+        continue;
+      }
+    }
+    candidates = candidates + 1;
+    if (!firstCandidate.truthy()) {
+      firstCandidate = m;
+    }
+  }
+  if (candidates == 1) {
+    return firstCandidate;
+  }
+  if (candidates > 1) {
+    for (int i = 0; i < n; i++) {
+      JsValue m = models[i];
+      if (m.truthy() && m.getLineCount.truthy() && (m.getLineCount() as int) == lineCount && m.getValue.truthy()) {
+        if ((m.getValue() as string) == valStr) {
+          return m;
+        }
+      }
+    }
+  }
+  return null as JsValue;
+}
+
+int docIdForModel(JsValue model, int fallbackId) {
+  if (!model.truthy()) {
+    return fallbackId;
+  }
+  JsValue hit = modelDocIdMap.get(model);
+  if (hit.truthy()) {
+    return hit as int;
+  }
+  int id = nextDocId;
+  nextDocId = nextDocId + 1;
+  modelDocIdMap.set(model, id as JsValue);
+  return id;
+}
+
+void registerActiveCache(PaintCache cache) {
+  PaintCache[] alive = [];
+  bool found = false;
+  for (int i = 0; i < activeCaches.length; i++) {
+    PaintCache c = activeCaches[i];
+    if (c == cache) {
+      found = true;
+      alive.push(c);
+    } else if (c.linesHost.truthy() && c.linesHost.isConnected.truthy()) {
+      alive.push(c);
+    }
+  }
+  if (!found) {
+    alive.push(cache);
+  }
+  activeCaches = alive;
+}
+
+PaintCache getOrCreateCache(JsValue linesHost) {
+  JsValue existing = paintStateMap.get(linesHost);
+  if (existing.truthy()) {
+    return existing as PaintCache;
+  }
+  int id = nextDocId;
+  nextDocId = nextDocId + 1;
+  PaintCache cache = new PaintCache(linesHost, id);
+  paintStateMap.set(linesHost, cache as JsValue);
+  registerActiveCache(cache);
+  return cache;
+}
+
+void appendSelectionHtml(
+  string[] selHtml,
+  string[] rawLines,
+  int ts,
+  int sl,
+  int sc,
+  int eline,
+  int ec,
+  int minVisLine,
+  int maxVisLine,
+  bool anyCollapsed,
+  int[] fStarts,
+  int[] fEnds,
+  bool[] fCollapsed,
+  int lh,
+  float charWidth
+) {
+  int aLine = sl;
+  int aCol = sc;
+  int bLine = eline;
+  int bCol = ec;
+  if (aLine > bLine || (aLine == bLine && aCol > bCol)) {
+    int tl = aLine;
+    int tc = aCol;
+    aLine = bLine;
+    aCol = bCol;
+    bLine = tl;
+    bCol = tc;
+  }
+  if (aLine == bLine && aCol == bCol) {
+    return;
+  }
+  int loopStart = maxInt(aLine, minVisLine);
+  int loopEnd = minInt(bLine, maxVisLine);
+  if (loopStart > loopEnd) {
+    return;
+  }
+  int lineCount = rawLines.length;
+  for (int line = loopStart; line <= loopEnd; line++) {
+    if (line < 1 || line > lineCount) {
+      continue;
+    }
+    if (anyCollapsed && foldHiddenArr(fStarts, fEnds, fCollapsed, line)) {
+      continue;
+    }
+    int startCol = if (line == aLine) { aCol } else { 1 };
+    int endCol = if (line == bLine) { bCol } else { expandTabsFast(rawLines[line - 1], ts).length + 1 };
+    float left = i2f(maxInt(1, startCol) - 1) * charWidth;
+    float widthPx = maxFloat(charWidth * 0.4, i2f(endCol - startCol) * charWidth);
+    int top = if (anyCollapsed) { (line - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, line)) * lh } else { (line - 1) * lh };
+    selHtml.push(`<div class="selected-text" style="top:${top}px;left:${left}px;width:${widthPx}px;height:${lh}px"></div>`);
+  }
+}
+
+int fastPaintEditor(
+  JsValue linesHost,
+  JsValue margin,
+  JsValue selectionHost,
+  JsValue cursorEl,
+  JsValue minimap,
+  JsValue textarea,
+  JsValue value,
+  JsValue languageId,
+  JsValue lineHeight,
+  JsValue width,
+  JsValue height,
+  JsValue scrollTop,
+  JsValue showLineNumbers,
+  JsValue showMinimap,
+  JsValue theme,
+  JsValue selStartLine,
+  JsValue selStartCol,
+  JsValue posLine,
+  JsValue posCol,
+  JsValue findQuery,
+  JsValue wordWrap,
+  JsValue tabSize
+) {
+  if (!linesHost.truthy()) {
+    return 8;
+  }
+  injectCss();
+
+  PaintCache cache = getOrCreateCache(linesHost);
+  cache.lastPaintArgs = new PaintArgs(
+    linesHost, margin, selectionHost, cursorEl, minimap, textarea,
+    value, languageId, lineHeight, width, height, scrollTop,
+    showLineNumbers, showMinimap, theme,
+    selStartLine, selStartCol, posLine, posCol,
+    findQuery, wordWrap, tabSize
+  ) as JsValue;
+
+  int lh = maxInt(1, toInt(lineHeight, 19));
+  int ts = toInt(tabSize, 4);
+  if (ts <= 0) {
+    ts = 4;
+  }
+  int indentTab = toInt(tabSize, 2);
+  if (indentTab <= 0) {
+    indentTab = 2;
+  }
+  int hVal = toIntZero(height);
+  int scrollTopInt = toIntZero(scrollTop);
+  bool showNums = showLineNumbers.truthy();
+  bool showMini = showMinimap.truthy();
+  bool wrap = wordWrap.truthy();
+  string themeStr = toStr(theme);
+  bool dark = themeStr == "vs-dark" || themeStr == "hc-black";
+  string langStr = toStr(languageId);
+  if (langStr.length == 0) {
+    langStr = "plaintext";
+  }
+  cache.lastLang = langStr;
+  cache.lineHeight = lh;
+  cache.tabSize = ts;
+
+  if (cache.charWidth <= 1.0) {
+    cache.charWidth = measureCharWidthOnce(linesHost, 14);
+  }
+  float charWidth = cache.charWidth;
+
+  string valStr = if (value.truthy()) { toStr(value) } else { "" };
+
+  // Resolve editor & model cheaply without scanning all models' getValue().
+  JsValue editor = findEditorForHost(cache, linesHost);
+  JsValue current = null as JsValue;
+  if (editor.truthy() && editor.getModel.truthy()) {
+    current = editor.getModel();
+  }
+
+  int curModelVer = 0;
+  if (current.truthy() && current.getVersionId.truthy()) {
+    curModelVer = current.getVersionId() as int;
+  }
+  bool sameModel = current.truthy() && (current == cache.cachedModel);
+  bool textUnchanged = false;
+  if (cache.hasLines) {
+    if (sameModel && curModelVer > 0 && curModelVer == cache.lastModelVersion && valStr.length == cache.lastValueLen) {
+      textUnchanged = true;
+    } else if (valStr == cache.lastValue) {
+      textUnchanged = true;
+    }
+  }
+
+  if (!textUnchanged) {
+    cache.rawLines = valStr.split("\n");
+    cache.lastValue = valStr;
+    cache.lastValueLen = valStr.length;
+    cache.hasLines = true;
+    cache.versionId = cache.versionId + 1;
+    cache.minimapKey = "";
+    if (!current.truthy()) {
+      current = findModelFallback(cache.rawLines, valStr);
+      if (current.truthy() && current.getVersionId.truthy()) {
+        curModelVer = current.getVersionId() as int;
+      }
+    }
+    cache.cachedModel = current;
+    cache.lastModelVersion = curModelVer;
+    if (current.truthy()) {
+      cache.docId = docIdForModel(current, cache.docId);
+    }
+  } else {
+    if (!current.truthy()) {
+      current = cache.cachedModel;
+    } else if (current != cache.cachedModel) {
+      cache.cachedModel = current;
+      cache.lastModelVersion = curModelVer;
+      cache.docId = docIdForModel(current, cache.docId);
+      cache.minimapKey = "";
+    }
+  }
+
+  string[] rawLines = cache.rawLines;
+  int lineCount = rawLines.length;
+
+  // Read folds from model (99.9% of files have 0 folds).
+  int[] fStarts = [];
+  int[] fEnds = [];
+  bool[] fCollapsed = [];
+  int collapsedLines = 0;
+  bool anyCollapsed = false;
+  if (current.truthy() && current._paintFolds.truthy()) {
+    JsValue rawFolds = current._paintFolds;
+    int fn = rawFolds.length as JsValue as int;
+    for (int i = 0; i < fn; i++) {
+      JsValue f = rawFolds[i];
+      if (!f.truthy()) {
+        continue;
+      }
+      int fs = toIntZero(f.start);
+      int fe = toIntZero(f.end);
+      bool fc = f.collapsed.truthy();
+      fStarts.push(fs);
+      fEnds.push(fe);
+      fCollapsed.push(fc);
+      if (fc) {
+        anyCollapsed = true;
+        collapsedLines = collapsedLines + (fe - fs);
+      }
+    }
+  }
+
+  int visibleCount = maxInt(1, lineCount - collapsedLines);
+  int totalH = maxInt(lh, visibleCount * lh);
+  int paintHeight = if (hVal > 0) { hVal } else { minInt(2400, maxInt(lh * 24, visibleCount * lh)) };
+  int vis = maxInt(12, ceilDiv(paintHeight, lh) + 8);
+  int visualStart = maxInt(0, floorDiv(scrollTopInt, lh) - 2);
+
+  linesHost.style.position = "relative";
+  linesHost.style.height = `${totalH}px`;
+  linesHost.style.whiteSpace = if (wrap) { "pre-wrap" } else { "pre" };
+  if (margin.truthy()) {
+    margin.style.position = "relative";
+    margin.style.height = `${totalH}px`;
+    margin.style.background = if (dark) { "#1e1e1e" } else { "#f3f3f3" };
+    bindMarginOnce(margin);
+  }
+
+  // Compute the small array of visible 1-based line numbers [visLines].
+  // Fast path (no collapsed folds): NO 100K visualLines allocation at all!
+  int[] visLines = [];
+  if (!anyCollapsed) {
+    cache.hasFolds = false;
+    if (cache.visualLines.length > 0) {
+      cache.visualLines = [];
+    }
+    int fromIdx = minInt(lineCount, visualStart);
+    int toIdx = minInt(lineCount, fromIdx + vis);
+    for (int idx = fromIdx; idx < toIdx; idx++) {
+      visLines.push(idx + 1);
+    }
+  } else {
+    int[] allVis = [];
+    for (int idx = 0; idx < lineCount; idx++) {
+      int ln = idx + 1;
+      if (!foldHiddenArr(fStarts, fEnds, fCollapsed, ln)) {
+        allVis.push(ln);
+      }
+    }
+    cache.hasFolds = true;
+    cache.visualLines = allVis;
+    int fromV = minInt(allVis.length, visualStart);
+    int toV = minInt(allVis.length, fromV + vis);
+    for (int v = fromV; v < toV; v++) {
+      visLines.push(allVis[v]);
+    }
+  }
+
+  int visLen = visLines.length;
+  int minVisLine = if (visLen > 0) { visLines[0] } else { 1 };
+  int maxVisLine = if (visLen > 0) { visLines[visLen - 1] } else { 0 };
+
+  int posLineInt = toInt(posLine, 1);
+  int posColInt = toInt(posCol, 1);
+  int selStartLineInt = toInt(selStartLine, posLineInt);
+  int selStartColInt = toInt(selStartCol, posColInt);
+
+  LangKind langKind = classifyLang(langStr);
+  LexState lexState = new LexState();
+  if (visLen > 0) {
+    lexState.mode = inferInitialLexMode(langKind, rawLines, minVisLine - 1);
+  }
+
+  JsValue tmFn = globalThis.__vscodelilTextMateTokenize;
+  bool hasTm = tmFn.truthy();
+  bool hasAnyFolds = fStarts.length > 0;
+
+  string[] linesOut = [];
+  string[] marginOut = [];
+  string[] dispCache = [];
+  for (int v = 0; v < visLen; v++) {
+    int line = visLines[v];
+    int i = line - 1;
+    string raw = rawLines[i];
+    string disp = expandTabsFast(raw, ts);
+    dispCache.push(disp);
+
+    string tokHtml = "";
+    if (hasTm) {
+      JsValue tmRes = tmFn(langStr, cache.docId, cache.versionId, i, rawLines, ts);
+      if (tmRes.truthy()) {
+        string s = tmRes as string;
+        if (s.length > 0) {
+          tokHtml = s;
+        }
+      }
+    }
+    if (tokHtml.length == 0) {
+      tokHtml = tokenizeLineToHtml(langKind, disp, lexState);
+    }
+
+    int top = if (anyCollapsed) { (line - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, line)) * lh } else { (line - 1) * lh };
+    string curCls = if (line == posLineInt) { " current" } else { "" };
+
+    string foldedHint = "";
+    int foldIdx = if (hasAnyFolds) { findFoldStartIdx(fStarts, line) } else { -1 };
+    if (foldIdx >= 0 && fCollapsed[foldIdx]) {
+      foldedHint = "<span class=\"folded-hint\"> ⋯</span>";
+    }
+    linesOut.push(`<div class="view-line${curCls}" data-line="${line}" style="top:${top}px;height:${lh}px">${tokHtml}${foldedHint}</div>`);
+
+    if (showNums) {
+      string glyph = if (foldIdx >= 0) {
+        if (fCollapsed[foldIdx]) {
+          `<span class="folding" data-fold="${line}">▶</span>`
+        } else {
+          `<span class="folding" data-fold="${line}">▼</span>`
+        }
+      } else {
+        "<span class=\"folding\"></span>"
+      };
+      marginOut.push(`<div class="line-number" data-line="${line}" style="top:${top}px;height:${lh}px;line-height:${lh}px">${glyph}${line}</div>`);
+    }
+  }
+
+  linesHost.innerHTML = linesOut.join("");
+  if (margin.truthy()) {
+    margin.innerHTML = marginOut.join("");
+  }
+
+  // Viewport-only overlays (selectionHost).
+  string[] selHtml = [];
+  appendSelectionHtml(
+    selHtml, rawLines, ts,
+    selStartLineInt, selStartColInt, posLineInt, posColInt,
+    minVisLine, maxVisLine, anyCollapsed, fStarts, fEnds, fCollapsed, lh, charWidth
+  );
+
+  // Extra selections from editor (multi-cursor).
+  JsValue selEditor = editor;
+  if (!selEditor.truthy() && globalThis.monaco.truthy() && globalThis.monaco.editor.truthy() && globalThis.monaco.editor.getEditors.truthy()) {
+    JsValue eds = globalThis.monaco.editor.getEditors();
+    if (eds.truthy() && (eds.length as JsValue as int) > 0) {
+      selEditor = eds[0];
+    }
+  }
+  if (selEditor.truthy() && selEditor.getSelections.truthy()) {
+    JsValue extraSels = selEditor.getSelections();
+    if (extraSels.truthy()) {
+      int esLen = extraSels.length as JsValue as int;
+      for (int i = 1; i < esLen; i++) {
+        JsValue s = extraSels[i];
+        if (s.truthy()) {
+          appendSelectionHtml(
+            selHtml, rawLines, ts,
+            toInt(s.startLineNumber, 1), toInt(s.startColumn, 1),
+            toInt(s.endLineNumber, 1), toInt(s.endColumn, 1),
+            minVisLine, maxVisLine, anyCollapsed, fStarts, fEnds, fCollapsed, lh, charWidth
+          );
+        }
+      }
+    }
+  }
+
+  // Current line highlight (only if visible).
+  bool posHidden = anyCollapsed && foldHiddenArr(fStarts, fEnds, fCollapsed, posLineInt);
+  if (!posHidden && posLineInt >= minVisLine && posLineInt <= maxVisLine) {
+    int curTop = if (anyCollapsed) { (posLineInt - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, posLineInt)) * lh } else { (posLineInt - 1) * lh };
+    selHtml.push(`<div class="current-line" style="top:${curTop}px;height:${lh}px"></div>`);
+  }
+
+  // Indent guides (only for visible lines).
+  for (int v = 0; v < visLen; v++) {
+    int line = visLines[v];
+    int indentW = indentColsFast(dispCache[v]);
+    if (indentW >= indentTab) {
+      int top = if (anyCollapsed) { (line - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, line)) * lh } else { (line - 1) * lh };
+      for (int col = indentTab; col <= indentW; col = col + indentTab) {
+        float left = i2f(col) * charWidth;
+        selHtml.push(`<div class="indent-guide core-guide" style="top:${top}px;left:${left}px;height:${lh}px"></div>`);
+      }
+    }
+  }
+
+  // Find matches (ONLY within visible lines!).
+  string q = toStr(findQuery);
+  if (q.length > 0) {
+    int qLen = q.length;
+    for (int v = 0; v < visLen; v++) {
+      int line = visLines[v];
+      string disp = dispCache[v];
+      if (disp.indexOf(q) < 0) {
+        continue;
+      }
+      int top = if (anyCollapsed) { (line - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, line)) * lh } else { (line - 1) * lh };
+      int fromPos = 0;
+      int dLen = disp.length;
+      while (fromPos <= dLen) {
+        int at = (disp as JsValue).indexOf(q, fromPos) as int;
+        if (at < 0) {
+          break;
+        }
+        float left = i2f(at) * charWidth;
+        float widthPx = maxFloat(charWidth, i2f(qLen) * charWidth);
+        selHtml.push(`<div class="find-match" style="top:${top}px;left:${left}px;width:${widthPx}px;height:${lh}px"></div>`);
+        fromPos = at + qLen;
+      }
+    }
+  }
+
+  // Bounded local bracket match (NEVER joins all lines).
+  BracketPos br = matchBracketBounded(rawLines, posLineInt, posColInt);
+  if (br.found) {
+    if (!posHidden && posLineInt >= minVisLine && posLineInt <= maxVisLine) {
+      int top1 = if (anyCollapsed) { (posLineInt - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, posLineInt)) * lh } else { (posLineInt - 1) * lh };
+      float left1 = i2f(posColInt - 1) * charWidth;
+      selHtml.push(`<div class="bracket-match" style="top:${top1}px;left:${left1}px;width:${charWidth}px;height:${lh}px"></div>`);
+    }
+    bool otherHidden = anyCollapsed && foldHiddenArr(fStarts, fEnds, fCollapsed, br.line);
+    if (!otherHidden && br.line >= minVisLine && br.line <= maxVisLine) {
+      int top2 = if (anyCollapsed) { (br.line - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, br.line)) * lh } else { (br.line - 1) * lh };
+      float left2 = i2f(br.col - 1) * charWidth;
+      selHtml.push(`<div class="bracket-match" style="top:${top2}px;left:${left2}px;width:${charWidth}px;height:${lh}px"></div>`);
+    }
+  }
+
+  // Markers (viewport-filtered).
+  int markCount = 0;
+  JsValue marks = null as JsValue;
+  if (current.truthy() && current._paintMarkers.truthy()) {
+    marks = current._paintMarkers;
+    markCount = marks.length as JsValue as int;
+    for (int i = 0; i < markCount; i++) {
+      JsValue m = marks[i];
+      if (!m.truthy()) {
+        continue;
+      }
+      int mLine = maxInt(1, toInt(m.line, 1));
+      if (mLine < minVisLine || mLine > maxVisLine) {
+        continue;
+      }
+      if (anyCollapsed && foldHiddenArr(fStarts, fEnds, fCollapsed, mLine)) {
+        continue;
+      }
+      int sc = maxInt(1, toInt(m.sc, 1));
+      int ec = maxInt(sc + 1, toInt(m.ec, sc + 1));
+      int sev = toIntZero(m.severity);
+      string color = if (sev >= 8) { "#f14c4c" } else { "#cca700" };
+      int top = if (anyCollapsed) { (mLine - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, mLine)) * lh } else { (mLine - 1) * lh };
+      float left = i2f(sc - 1) * charWidth;
+      float widthPx = maxFloat(charWidth, i2f(ec - sc) * charWidth);
+      selHtml.push(`<div style="position:absolute;top:${top + lh - 3}px;left:${left}px;width:${widthPx}px;height:3px;background:${color};pointer-events:none"></div>`);
+    }
+  }
+
+  // Word highlights (viewport-filtered).
+  if (current.truthy() && current._paintHighlights.truthy()) {
+    JsValue highs = current._paintHighlights;
+    int hLen = highs.length as JsValue as int;
+    for (int i = 0; i < hLen; i++) {
+      JsValue hi = highs[i];
+      if (!hi.truthy()) {
+        continue;
+      }
+      int hLine = maxInt(1, toInt(hi.line, 1));
+      if (hLine < minVisLine || hLine > maxVisLine) {
+        continue;
+      }
+      if (anyCollapsed && foldHiddenArr(fStarts, fEnds, fCollapsed, hLine)) {
+        continue;
+      }
+      int sc = maxInt(1, toInt(hi.sc, 1));
+      int ec = maxInt(sc, toInt(hi.ec, sc));
+      float left = i2f(sc - 1) * charWidth;
+      float widthPx = maxFloat(charWidth, i2f(ec - sc) * charWidth);
+      int top = if (anyCollapsed) { (hLine - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, hLine)) * lh } else { (hLine - 1) * lh };
+      selHtml.push(`<div class="word-highlight" style="top:${top}px;left:${left}px;width:${widthPx}px;height:${lh}px;background:rgba(87,131,196,.28)"></div>`);
+    }
+  }
+
+  if (selectionHost.truthy()) {
+    selectionHost.style.position = "absolute";
+    selectionHost.style.inset = "0";
+    selectionHost.style.pointerEvents = "none";
+    selectionHost.innerHTML = selHtml.join("");
+  }
+
+  // Cursor & textarea positioning.
+  int caretTop = if (anyCollapsed) { (posLineInt - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, posLineInt)) * lh } else { (posLineInt - 1) * lh };
+  float caretLeft = i2f(posColInt - 1) * charWidth;
+  if (cursorEl.truthy()) {
+    cursorEl.style.top = `${caretTop}px`;
+    cursorEl.style.left = `${caretLeft}px`;
+    cursorEl.style.height = `${lh}px`;
+    cursorEl.style.width = "2px";
+    cursorEl.style.background = if (dark) { "#aeafad" } else { "#000" };
+    cursorEl.style.display = if (posHidden) { "none" } else { "block" };
+  }
+  if (textarea.truthy()) {
+    textarea.style.position = "absolute";
+    textarea.style.top = `${caretTop}px`;
+    textarea.style.left = `${caretLeft + 56.0}px`;
+    textarea.style.width = "1px";
+    textarea.style.height = `${lh}px`;
+    textarea.style.opacity = "0";
+    textarea.style.zIndex = "8";
+    textarea.style.pointerEvents = "none";
+    JsValue doc = globalThis.document;
+    if (!doc.truthy() || doc.activeElement != textarea) {
+      textarea.value = "";
+    }
+  }
+
+  // Cached offscreen-bitmap minimap (< 0.1 ms on scroll!).
+  if (minimap.truthy() && showMini) {
+    int w = 64;
+    int h = maxInt(1, hVal);
+    if (toIntZero(minimap.width) != w) {
+      minimap.width = w;
+    }
+    if (toIntZero(minimap.height) != h) {
+      minimap.height = h;
+    }
+    minimap.style.display = "block";
+    bindMinimapOnce(minimap);
+    JsValue ctx = minimap.getContext("2d");
+    if (ctx.truthy()) {
+      int darkBit = if (dark) { 1 } else { 0 };
+      string mKey = `${cache.docId}:${cache.versionId}:${h}:${darkBit}:${markCount}`;
+      if (mKey != cache.minimapKey || !cache.minimapBitmap.truthy()) {
+        JsValue doc = globalThis.document;
+        JsValue off = cache.minimapBitmap;
+        if (!off.truthy() && doc.truthy()) {
+          off = doc.createElement("canvas");
+        }
+        if (off.truthy()) {
+          if (toIntZero(off.width) != w) {
+            off.width = w;
+          }
+          if (toIntZero(off.height) != h) {
+            off.height = h;
+          }
+          JsValue octx = off.getContext("2d");
+          if (octx.truthy()) {
+            octx.fillStyle = if (dark) { "#1e1e1e" } else { "#f3f3f3" };
+            octx.fillRect(0, 0, w, h);
+            octx.fillStyle = if (dark) { "#5a5a5a" } else { "#6e6e6e" };
+            int halfH = maxInt(1, floorDiv(h, 2));
+            int samples = minInt(lineCount, halfH);
+            if (samples > 0) {
+              float step = i2f(lineCount) / i2f(samples);
+              float rowH = maxFloat(1.0, i2f(h) / i2f(samples));
+              for (int s = 0; s < samples; s++) {
+                int idx = globalThis.Math.floor(i2f(s) * step) as JsValue as int;
+                if (idx >= lineCount) {
+                  idx = lineCount - 1;
+                }
+                int len = minInt(60, rawLines[idx].length);
+                if (len > 0) {
+                  octx.fillRect(2, i2f(s) * rowH, len, rowH);
+                }
+              }
+            }
+            if (markCount > 0 && marks.truthy()) {
+              float mRow = maxFloat(1.0, i2f(h) / i2f(maxInt(1, lineCount)));
+              octx.fillStyle = "#f14c4c";
+              for (int i = 0; i < markCount; i++) {
+                JsValue m = marks[i];
+                if (m.truthy()) {
+                  int mLine = maxInt(1, toInt(m.line, 1));
+                  octx.fillRect(w - 4, i2f(mLine - 1) * mRow, 3, maxFloat(2.0, mRow));
+                }
+              }
+            }
+          }
+          cache.minimapBitmap = off;
+          cache.minimapKey = mKey;
+        }
+      }
+      if (cache.minimapBitmap.truthy()) {
+        ctx.drawImage(cache.minimapBitmap, 0, 0);
+      } else {
+        ctx.fillStyle = if (dark) { "#1e1e1e" } else { "#f3f3f3" };
+        ctx.fillRect(0, 0, w, h);
+      }
+      ctx.fillStyle = "rgba(255,255,255,0.08)";
+      float denom = i2f(maxInt(1, totalH));
+      float viewY = (i2f(scrollTopInt) / denom) * i2f(h);
+      float viewH = maxFloat(8.0, (i2f(h) / denom) * i2f(h));
+      ctx.fillRect(0, viewY, w, viewH);
+    }
+  } else if (minimap.truthy() && !showMini) {
+    minimap.style.display = "none";
+  }
+
+  return globalThis.Math.trunc(charWidth) as JsValue as int;
+}
+
+int[] fastCoordsToPosition(
+  JsValue scrollable,
+  JsValue linesHost,
+  JsValue clientX,
+  JsValue clientY,
+  JsValue lineHeight,
+  JsValue charWidth,
+  JsValue scrollTop
+) {
+  PaintCache? cacheOpt = null;
+  if (linesHost.truthy()) {
+    JsValue hit = paintStateMap.get(linesHost);
+    if (hit.truthy()) {
+      cacheOpt = hit as PaintCache;
+    }
+  }
+  int lh = toInt(lineHeight, 19);
+  float cw = toFloat(charWidth, 8.0);
+  if (cacheOpt != null) {
+    PaintCache c = cacheOpt;
+    if (c.lineHeight > 0) {
+      lh = c.lineHeight;
+    }
+    if (c.charWidth > 1.0) {
+      cw = c.charWidth;
+    }
+  }
+  if (lh <= 0) {
+    lh = 19;
+  }
+  if (cw <= 1.0) {
+    cw = 8.0;
+  }
+
+  JsValue el = if (scrollable.truthy()) { scrollable } else { linesHost };
+  JsValue rect = el.getBoundingClientRect();
+  int elScroll = toIntZero(el.scrollTop);
+  int st = if (elScroll > 0) { elScroll } else { toIntZero(scrollTop) };
+  float y = toFloat(clientY, 0.0) - toFloat(rect.top, 0.0) + i2f(st);
+  float x = toFloat(clientX, 0.0) - toFloat(rect.left, 0.0);
+
+  int line = globalThis.Math.floor(y / i2f(lh)) as JsValue as int;
+  int lineLen = 1;
+
+  if (cacheOpt != null) {
+    PaintCache c = cacheOpt;
+    if (c.hasFolds && c.visualLines.length > 0) {
+      if (line < 0) {
+        line = 0;
+      }
+      if (line >= c.visualLines.length) {
+        line = c.visualLines.length - 1;
+      }
+      line = c.visualLines[line];
+    } else {
+      line = line + 1;
+      int maxL = maxInt(1, c.rawLines.length);
+      if (line < 1) {
+        line = 1;
+      }
+      if (line > maxL) {
+        line = maxL;
+      }
+    }
+    if (line >= 1 && line <= c.rawLines.length) {
+      lineLen = expandTabsFast(c.rawLines[line - 1], c.tabSize).length + 1;
+    }
+  } else {
+    line = maxInt(1, line + 1);
+  }
+
+  int col = (globalThis.Math.floor(x / cw) as JsValue as int) + 1;
+  if (col < 1) {
+    col = 1;
+  }
+  if (col > lineLen) {
+    col = lineLen;
+  }
+  return [line, col];
+}
+
+void onGrammarLoaded(JsValue langIdVal) {
+  string langId = toStr(langIdVal);
+  PaintCache[] alive = [];
+  for (int i = 0; i < activeCaches.length; i++) {
+    PaintCache c = activeCaches[i];
+    if (c.linesHost.truthy() && c.linesHost.isConnected.truthy()) {
+      alive.push(c);
+    }
+  }
+  activeCaches = alive;
+  for (int i = 0; i < activeCaches.length; i++) {
+    PaintCache c = activeCaches[i];
+    if (c.inRepaint || !c.lastPaintArgs.truthy()) {
+      continue;
+    }
+    if (langId.length == 0 || c.lastLang == langId) {
+      PaintArgs a = c.lastPaintArgs as PaintArgs;
+      c.inRepaint = true;
+      fastPaintEditor(
+        a.linesHost, a.margin, a.selectionHost, a.cursorEl, a.minimap, a.textarea,
+        a.value, a.languageId, a.lineHeight, a.width, a.height, a.scrollTop,
+        a.showLineNumbers, a.showMinimap, a.theme,
+        a.selStartLine, a.selStartCol, a.posLine, a.posCol,
+        a.findQuery, a.wordWrap, a.tabSize
+      );
+      c.inRepaint = false;
+    }
+  }
+}
+
+export void installFastPaint() {
+  globalThis.__vscodelilPaintEditor = fastPaintEditor as JsValue;
+  globalThis.__vscodelilCoordsToPosition = fastCoordsToPosition as JsValue;
+  globalThis.__vscodelilOnGrammarLoaded = onGrammarLoaded as JsValue;
+}

@@ -8,12 +8,16 @@
   "license": "MIT",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:web": "node scripts/build-web.mjs",
+    "serve:web": "node scripts/serve-web.mjs",
     "start": "node scripts/build.mjs && electron .",
     "test:e2e": "node test/e2e.mjs",
+    "test:web": "node test/web-e2e.mjs",
     "package": "node scripts/package.mjs"
   },
   "devDependencies": {
-    "electron": "43.8.12",
-    "@vscode/codicons": "0.0.46-51"
+    "@vscode/codicons": "0.0.46-51",
+    "@vscode/ripgrep": "^1.18.0",
+    "electron": "43.8.12"
   }
 }

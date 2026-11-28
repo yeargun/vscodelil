@@ -1,0 +1,1084 @@
+// Workbench Extension Host service (vs/workbench/services/extensions):
+// Bridges the renderer UI (commands, notifications, status bar, diagnostics/markers,
+// output channels, sandboxed Webview panels, quick input, open documents, tree views)
+// with the Node.js Extension Host child process over IPC.
+
+import { languageForPath, CodeEditor, TextModel, Selection } from "../../lib/monaco";
+import { Emitter } from "vscode-base/src/common/event";
+import { HTMLElement, Event, el, div, span, append, clearNode, document, window } from "vscode-base/src/browser/dom";
+import { toStr, toInt, toArray, objectKeys, jsonStringify } from "vscode-base/src/common/js";
+import { onHost, sendHost, invoke } from "../../base/host";
+import { commands, registerCommand, executeCommand } from "../../platform/commands";
+import { updateValue, updateWorkspaceValue, onDidChangeConfiguration } from "../../platform/configuration";
+import { StatusEntry, Alignment, addStatusEntry, removeStatusEntry } from "../parts/statusbar/statusbar";
+import { Marker, setMarkers } from "./markers";
+import { notify, NotificationAction, startProgress } from "./notification";
+import { QuickPickItem, QuickPickOptions, InputBoxOptions, showQuickPick, showInputBox } from "./quickInput";
+import { openFile, openCustomEditor, activeFile, activeCodeEditor, openFiles, defaultOpenOptions, pinnedOptions, OpenOptions, CustomEditorInput, onDidActiveEditorChange } from "./editorService";
+import { workspace, onDidChangeWorkspace } from "./workspace";
+import { registerView, viewDescriptors, viewContainers, ViewPane, ViewDescriptor, ViewContainer, ContainerView, PaneView } from "../views";
+import { sidebar } from "../parts/parts";
+import { getTextFile, TextFile, onDidChangeFileDirty } from "../parts/editor/textFiles";
+
+extern JsValue globalThis;
+
+// ---- Public Events & Exports ---------------------------------------------------------------
+
+export Emitter<JsValue> onExtensionOutput = new Emitter();
+
+enum ExtMsgKind {
+  Unknown,
+  Manifest,
+  ExtActivated,
+  RegisterCommand,
+  UnregisterCommand,
+  ExecuteCommand,
+  ShowMessage,
+  StatusBarUpdate,
+  StatusBarDispose,
+  DiagnosticsSet,
+  OutputAppend,
+  OutputReplace,
+  OutputClear,
+  OutputShow,
+  OutputHide,
+  OutputDispose,
+  WebviewCreate,
+  WebviewTitle,
+  WebviewHtml,
+  WebviewPostMessage,
+  WebviewReveal,
+  WebviewDispose,
+  QuickPick,
+  InputBox,
+  OpenDocument,
+  TreeViewRegister,
+  TreeViewRefresh,
+  ConfigUpdate,
+  ProgressStart,
+  ProgressReport,
+  ProgressEnd,
+  EnvOpenExternal,
+  EnvClipboardWrite,
+  EnvClipboardRead,
+  Reply,
+  Exited
+}
+
+enum DiagSeverity {
+  Error,
+  Warning,
+  Information,
+  Hint
+}
+
+ExtMsgKind parseExtMsgKind(string t) {
+  return match (t) {
+    "manifest" => ExtMsgKind.Manifest,
+    "extActivated" => ExtMsgKind.ExtActivated,
+    "registerCommand" => ExtMsgKind.RegisterCommand,
+    "unregisterCommand" => ExtMsgKind.UnregisterCommand,
+    "executeCommand" => ExtMsgKind.ExecuteCommand,
+    "showMessage" => ExtMsgKind.ShowMessage,
+    "statusBar.update" => ExtMsgKind.StatusBarUpdate,
+    "statusBar.dispose" => ExtMsgKind.StatusBarDispose,
+    "diagnostics.set" => ExtMsgKind.DiagnosticsSet,
+    "output.append" => ExtMsgKind.OutputAppend,
+    "output.replace" => ExtMsgKind.OutputReplace,
+    "output.clear" => ExtMsgKind.OutputClear,
+    "output.show" => ExtMsgKind.OutputShow,
+    "output.hide" => ExtMsgKind.OutputHide,
+    "output.dispose" => ExtMsgKind.OutputDispose,
+    "webview.create" => ExtMsgKind.WebviewCreate,
+    "webview.title" => ExtMsgKind.WebviewTitle,
+    "webview.html" => ExtMsgKind.WebviewHtml,
+    "webview.postMessage" => ExtMsgKind.WebviewPostMessage,
+    "webview.reveal" => ExtMsgKind.WebviewReveal,
+    "webview.dispose" => ExtMsgKind.WebviewDispose,
+    "quickPick" => ExtMsgKind.QuickPick,
+    "inputBox" => ExtMsgKind.InputBox,
+    "openDocument" => ExtMsgKind.OpenDocument,
+    "treeView.register" => ExtMsgKind.TreeViewRegister,
+    "treeView.refresh" => ExtMsgKind.TreeViewRefresh,
+    "config.update" => ExtMsgKind.ConfigUpdate,
+    "progress.start" => ExtMsgKind.ProgressStart,
+    "progress.report" => ExtMsgKind.ProgressReport,
+    "progress.end" => ExtMsgKind.ProgressEnd,
+    "env.openExternal" => ExtMsgKind.EnvOpenExternal,
+    "env.clipboardWrite" => ExtMsgKind.EnvClipboardWrite,
+    "env.clipboardRead" => ExtMsgKind.EnvClipboardRead,
+    "reply" => ExtMsgKind.Reply,
+    "exited" => ExtMsgKind.Exited,
+    _ => ExtMsgKind.Unknown
+  };
+}
+
+DiagSeverity parseDiagSeverity(int s) {
+  if (s == 0) { return DiagSeverity.Error; }
+  if (s == 1) { return DiagSeverity.Warning; }
+  if (s == 2) { return DiagSeverity.Information; }
+  return DiagSeverity.Hint;
+}
+
+int markerSeverityFor(DiagSeverity s) {
+  return match (s) {
+    DiagSeverity.Error => 8,
+    DiagSeverity.Warning => 4,
+    DiagSeverity.Information => 2,
+    DiagSeverity.Hint => 1
+  };
+}
+
+// ---- Internal State Classes ----------------------------------------------------------------
+
+class ReplyOnce {
+  int reqId;
+  bool sent = false;
+  init(int reqId) {
+    this.reqId = reqId;
+  }
+  void send(JsValue result) {
+    if (this.sent || this.reqId <= 0) {
+      return;
+    }
+    this.sent = true;
+    sendToExtHost(object { type: "reply", reqId: this.reqId, result: result });
+  }
+}
+
+class WebviewPanelState {
+  string id;
+  string viewType;
+  string title;
+  string html = "";
+  HTMLElement? iframe = null;
+  CustomEditorInput? input = null;
+  bool disposed = false;
+  init(string id, string viewType, string title) {
+    this.id = id;
+    this.viewType = viewType;
+    this.title = title;
+  }
+}
+
+class TreeViewMeta {
+  string viewId;
+  string title;
+  string containerId;
+  init(string viewId, string title, string containerId) {
+    this.viewId = viewId;
+    this.title = title;
+    this.containerId = containerId;
+  }
+}
+
+class TreeViewWidget {
+  string viewId;
+  HTMLElement root;
+  Map<string, bool> expanded = new Map();
+  init(string viewId, HTMLElement root) {
+    this.viewId = viewId;
+    this.root = root;
+  }
+  void refresh() {
+    clearNode(this.root);
+    this.loadLevel(this.root, "", 0);
+  }
+  void loadLevel(HTMLElement container, string elementId, int depth) {
+    TreeViewWidget self = this;
+    requestExtHost(object {
+      type: "treeGetChildren",
+      viewId: this.viewId,
+      elementId: elementId
+    }).then((JsValue res) => {
+      JsValue[] items = toArray(res);
+      if (items.length == 0 && depth == 0) {
+        HTMLElement empty = div(container, "ext-tree-empty");
+        empty.setAttribute("style", "padding: 8px 16px; color: var(--vscode-descriptionForeground); font-size: 12px;");
+        empty.textContent = "No items.";
+        return;
+      }
+      for (JsValue item of items) {
+        self.renderItem(container, item, depth);
+      }
+    });
+  }
+  void renderItem(HTMLElement container, JsValue item, int depth) {
+    TreeViewWidget self = this;
+    string id = toStr(item.id);
+    string label = toStr(item.label);
+    string desc = if (item.description is string) { item.description as string } else { "" };
+    string tooltip = if (item.tooltip is string) { item.tooltip as string } else { label };
+    int collapsible = toInt(item.collapsibleState);
+    string iconName = if (item.icon is string) { item.icon as string } else { "" };
+    string cmd = if (item.command is string) { item.command as string } else { "" };
+    JsValue cmdArgs = item.commandArgs;
+
+    HTMLElement row = div(container, "monaco-list-row ext-tree-row");
+    row.title = tooltip;
+    int padLeft = 8 + depth * 14;
+    row.setAttribute("style", `display: flex; align-items: center; gap: 4px; height: 22px; padding-left: ${padLeft}px; padding-right: 8px; cursor: pointer; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;`);
+
+    bool isExp = collapsible == 2 || self.expanded.has(id);
+    if (collapsible > 0) {
+      HTMLElement twisty = append(row, el("span", if (isExp) { "codicon codicon-chevron-down" } else { "codicon codicon-chevron-right" }));
+      twisty.setAttribute("style", "font-size: 14px; width: 16px; flex-shrink: 0;");
+    } else {
+      HTMLElement spacer = append(row, el("span", ""));
+      spacer.setAttribute("style", "display: inline-block; width: 16px; flex-shrink: 0;");
+    }
+
+    if (iconName.length > 0) {
+      HTMLElement ic = append(row, el("span", "codicon codicon-" + iconName));
+      ic.setAttribute("style", "font-size: 14px; flex-shrink: 0;");
+    }
+
+    span(row, "label-name", label);
+    if (desc.length > 0) {
+      HTMLElement d = span(row, "label-description", desc);
+      d.setAttribute("style", "margin-left: 6px; opacity: 0.7; font-size: 12px;");
+    }
+
+    HTMLElement childrenHost = div(container, "ext-tree-children");
+    childrenHost.style.display = if (isExp) { "" } else { "none" };
+    if (collapsible > 0 && isExp) {
+      self.loadLevel(childrenHost, id, depth + 1);
+    }
+
+    row.addEventListener("click", (Event e) => {
+      if (collapsible > 0) {
+        if (self.expanded.has(id)) {
+          self.expanded.delete(id);
+          childrenHost.style.display = "none";
+          clearNode(childrenHost);
+          HTMLElement? tw = row.querySelector(".codicon-chevron-down");
+          if (tw != null) {
+            tw.className = "codicon codicon-chevron-right";
+          }
+        } else {
+          self.expanded.set(id, true);
+          childrenHost.style.display = "";
+          clearNode(childrenHost);
+          self.loadLevel(childrenHost, id, depth + 1);
+          HTMLElement? tw = row.querySelector(".codicon-chevron-right");
+          if (tw != null) {
+            tw.className = "codicon codicon-chevron-down";
+          }
+        }
+      }
+      if (cmd.length > 0) {
+        JsValue[] args = toArray(cmdArgs);
+        JsValue firstArg = if (args.length > 0) { args[0] } else { null as JsValue };
+        executeCommand(cmd, firstArg);
+      }
+    });
+  }
+}
+
+class PendingExtReq {
+  func(JsValue)->void resolve;
+  init(func(JsValue)->void resolve) {
+    this.resolve = resolve;
+  }
+}
+
+class ExtServiceState {
+  bool initialized = false;
+  int nextReqId = 1;
+  JsValue[] extensions = [];
+  Map<string, bool> extCommands = new Map();
+  Map<string, StatusEntry> statusEntries = new Map();
+  Map<string, string[]> diagOwnerResources = new Map();
+  Map<string, WebviewPanelState> webviews = new Map();
+  Map<string, TreeViewMeta> treeMeta = new Map();
+  Map<string, TreeViewWidget> treeWidgets = new Map();
+  Map<int, func()->void> activeProgress = new Map();
+  Map<int, PendingExtReq> pendingReqs = new Map();
+  Map<string, bool> knownOpenDocs = new Map();
+  Map<string, bool> knownDirtyDocs = new Map();
+  string lastActiveFile = "";
+}
+
+ExtServiceState svc = new ExtServiceState();
+
+void sendToExtHost(JsValue msg) {
+  sendHost("extHost.fromRenderer", msg);
+}
+
+JsValue requestExtHost(JsValue msg) {
+  int reqId = svc.nextReqId;
+  svc.nextReqId = reqId + 1;
+  JS.set(msg, "reqId", reqId as JsValue);
+  JsValue P = globalThis.Promise;
+  return new P((JsValue resolve, JsValue _reject) => {
+    func(JsValue)->void fn = (JsValue v) => { resolve(v); };
+    svc.pendingReqs.set(reqId, new PendingExtReq(fn));
+    sendToExtHost(msg);
+  });
+}
+
+void sendInvokeCommand(string id, JsValue arg) {
+  JsValue[] args = [];
+  if (!JS.strictEqual(arg, null as JsValue) && !JS.strictEqual(arg, globalThis.undefined)) {
+    args.push(arg);
+  }
+  sendToExtHost(object { type: "invokeCommand", id: id, args: args as JsValue });
+}
+
+// ---- Webview HTML & Sandboxed Iframe Bridge ------------------------------------------------
+
+string readThemeVar(string name, string fallback) {
+  try {
+    string v = (globalThis.getComputedStyle(document.documentElement).getPropertyValue(name) as string).trim();
+    if (v.length > 0) {
+      return v;
+    }
+  } catch (auto e) {
+  }
+  return fallback;
+}
+
+string buildWebviewSrcdoc(string id, string rawHtml) {
+  string bg = readThemeVar("--vscode-editor-background", "#1e1e1e");
+  string fg = readThemeVar("--vscode-editor-foreground", "#cccccc");
+  string btnBg = readThemeVar("--vscode-button-background", "#0e639c");
+  string btnFg = readThemeVar("--vscode-button-foreground", "#ffffff");
+  string inputBg = readThemeVar("--vscode-input-background", "#252526");
+  string inputFg = readThemeVar("--vscode-input-foreground", "#cccccc");
+  string border = readThemeVar("--vscode-panel-border", "#3c3c3c");
+  string idJson = jsonStringify(id as JsValue);
+
+  string themeStyle = `<style>:root{--vscode-editor-background:${bg};--vscode-editor-foreground:${fg};--vscode-button-background:${btnBg};--vscode-button-foreground:${btnFg};--vscode-input-background:${inputBg};--vscode-input-foreground:${inputFg};--vscode-panel-border:${border};--vscode-font-family:-apple-system,BlinkMacSystemFont,sans-serif;}</style>`;
+  string apiScript = `<script>(function(){var _s=undefined;var _api={postMessage:function(m){parent.postMessage({__vscodelilWebview:${idJson},data:m},'*');},getState:function(){return _s;},setState:function(s){_s=s;return s;}};window.acquireVsCodeApi=function(){return _api;};})();</script>`;
+  string inject = themeStyle + apiScript;
+
+  if (rawHtml.length == 0) {
+    return "<!DOCTYPE html><html><head>" + inject + "</head><body></body></html>";
+  }
+  string lower = rawHtml.toLowerCase();
+  int headIdx = lower.indexOf("<head>");
+  if (headIdx >= 0) {
+    int pos = headIdx + 6;
+    return rawHtml.slice(0, pos) + inject + rawHtml.slice(pos);
+  }
+  int htmlIdx = lower.indexOf("<html");
+  if (htmlIdx >= 0) {
+    int gt = lower.indexOf(">", htmlIdx);
+    if (gt >= 0) {
+      return rawHtml.slice(0, gt + 1) + "<head>" + inject + "</head>" + rawHtml.slice(gt + 1);
+    }
+  }
+  return inject + rawHtml;
+}
+
+void handleWindowMessage(Event ev) {
+  JsValue raw = ev as JsValue;
+  JsValue data = raw.data;
+  if (!data.truthy() || typeof data != "object") {
+    return;
+  }
+  if (data.__vscodelilWebview is string) {
+    string wvId = data.__vscodelilWebview as string;
+    if (svc.webviews.has(wvId)) {
+      sendToExtHost(object { type: "webviewMessage", id: wvId, data: data.data });
+    }
+  }
+}
+
+void openOrFocusWebview(WebviewPanelState wv, int viewColumn, bool preserveFocus) {
+  CustomEditorInput? inp = wv.input;
+  if (inp == null) {
+    return;
+  }
+  OpenOptions opts = pinnedOptions();
+  opts.preserveFocus = preserveFocus;
+  opts.sideBySide = viewColumn == -2 || viewColumn == 2;
+  openCustomEditor(inp, opts);
+}
+
+void handleWebviewCreate(JsValue msg) {
+  string id = toStr(msg.id);
+  string viewType = toStr(msg.viewType);
+  string title = if (msg.title is string && (msg.title as string).length > 0) { msg.title as string } else { viewType };
+  int col = toInt(msg.viewColumn);
+
+  WebviewPanelState wv = new WebviewPanelState(id, viewType, title);
+  svc.webviews.set(id, wv);
+
+  CustomEditorInput input = new CustomEditorInput("workbench.editor.webview", id, title, (HTMLElement container) => {
+    clearNode(container);
+    container.style.width = "100%";
+    container.style.height = "100%";
+    container.style.overflow = "hidden";
+    HTMLElement iframe = append(container, el("iframe", "webview ready"));
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("style", "width: 100%; height: 100%; border: 0; display: block; background: var(--vscode-editor-background);");
+    iframe.setAttribute("srcdoc", buildWebviewSrcdoc(id, wv.html));
+    wv.iframe = iframe;
+  });
+  input.icon = "browser";
+  input.onDispose = () => {
+    if (!wv.disposed) {
+      wv.disposed = true;
+      wv.iframe = null;
+      svc.webviews.delete(id);
+      sendToExtHost(object { type: "webviewDisposed", id: id });
+    }
+  };
+  wv.input = input;
+  openOrFocusWebview(wv, col, false);
+}
+
+void handleWebviewHtml(JsValue msg) {
+  string id = toStr(msg.id);
+  WebviewPanelState? wv = svc.webviews.get(id);
+  if (wv == null || wv.disposed) {
+    return;
+  }
+  wv.html = toStr(msg.html);
+  HTMLElement? fr = wv.iframe;
+  if (fr != null) {
+    fr.setAttribute("srcdoc", buildWebviewSrcdoc(id, wv.html));
+  }
+}
+
+void handleWebviewTitle(JsValue msg) {
+  string id = toStr(msg.id);
+  WebviewPanelState? wv = svc.webviews.get(id);
+  if (wv == null || wv.disposed) {
+    return;
+  }
+  wv.title = toStr(msg.title);
+  CustomEditorInput? inp = wv.input;
+  if (inp != null) {
+    inp.name = wv.title;
+  }
+}
+
+void handleWebviewPostMessage(JsValue msg) {
+  string id = toStr(msg.id);
+  WebviewPanelState? wv = svc.webviews.get(id);
+  if (wv == null || wv.disposed) {
+    return;
+  }
+  HTMLElement? fr = wv.iframe;
+  if (fr != null) {
+    JsValue cw = (fr as JsValue).contentWindow;
+    if (cw.truthy()) {
+      cw.postMessage(msg.data, "*");
+    }
+  }
+}
+
+void handleWebviewDispose(JsValue msg) {
+  string id = toStr(msg.id);
+  WebviewPanelState? wv = svc.webviews.get(id);
+  if (wv == null) {
+    return;
+  }
+  wv.disposed = true;
+  HTMLElement? fr = wv.iframe;
+  if (fr != null) {
+    fr.remove();
+    wv.iframe = null;
+  }
+  svc.webviews.delete(id);
+}
+
+// ---- Message Handlers ----------------------------------------------------------------------
+
+string mapContainerId(string raw) {
+  if (raw == "explorer" || raw.length == 0) {
+    return "workbench.view.explorer";
+  }
+  if (raw == "scm") {
+    return "workbench.view.scm";
+  }
+  if (raw == "debug") {
+    return "workbench.view.debug";
+  }
+  if (viewContainers.has(raw)) {
+    return raw;
+  }
+  return "workbench.view.explorer";
+}
+
+void handleManifest(JsValue msg) {
+  svc.extensions = toArray(msg.extensions);
+  for (JsValue ext of svc.extensions) {
+    JsValue contributes = ext.contributes;
+    if (!contributes.truthy() || typeof contributes != "object") {
+      continue;
+    }
+    for (JsValue cmd of toArray(contributes.commands)) {
+      if (!cmd.truthy() || !(cmd.command is string)) {
+        continue;
+      }
+      string cmdId = cmd.command as string;
+      string title = if (cmd.title is string) { cmd.title as string } else { cmdId };
+      string category = if (cmd.category is string) { cmd.category as string } else { "" };
+      if (!commands.has(cmdId)) {
+        svc.extCommands.set(cmdId, true);
+        registerCommand(cmdId, title, category, (JsValue arg) => {
+          sendInvokeCommand(cmdId, arg);
+        });
+      }
+    }
+    JsValue views = contributes.views;
+    if (views.truthy() && typeof views == "object") {
+      for (string cKey of objectKeys(views)) {
+        string cid = mapContainerId(cKey);
+        for (JsValue v of toArray(views[cKey])) {
+          if (v.truthy() && v.id is string) {
+            string vid = v.id as string;
+            string vname = if (v.name is string) { v.name as string } else { vid };
+            svc.treeMeta.set(vid, new TreeViewMeta(vid, vname, cid));
+          }
+        }
+      }
+    }
+  }
+}
+
+void handleExtActivated(JsValue msg) {
+  if (!(msg.id is string)) {
+    return;
+  }
+  string id = msg.id as string;
+  for (JsValue ext of svc.extensions) {
+    if (ext.truthy() && ext.id is string && (ext.id as string) == id) {
+      JS.set(ext, "isActive", true as JsValue);
+    }
+  }
+}
+
+void handleRegisterCommand(JsValue msg) {
+  string id = toStr(msg.id);
+  if (id.length == 0 || commands.has(id)) {
+    return;
+  }
+  svc.extCommands.set(id, true);
+  registerCommand(id, "", "", (JsValue arg) => {
+    sendInvokeCommand(id, arg);
+  });
+}
+
+void handleExecuteCommand(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  string id = toStr(msg.id);
+  JsValue[] args = toArray(msg.args);
+  JsValue arg = if (args.length > 0) { args[0] } else { null as JsValue };
+  bool ok = executeCommand(id, arg);
+  sendToExtHost(object { type: "reply", reqId: reqId, result: ok as JsValue });
+}
+
+void handleShowMessage(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  string severity = if (msg.severity is string) { msg.severity as string } else { "info" };
+  string text = toStr(msg.message);
+  JsValue[] items = toArray(msg.items);
+  ReplyOnce once = new ReplyOnce(reqId);
+
+  if (items.length == 0) {
+    notify(severity, text, []);
+    once.send(null as JsValue);
+    return;
+  }
+  NotificationAction[] actions = [];
+  for (JsValue it of items) {
+    string label = toStr(it);
+    actions.push(new NotificationAction(label, () => {
+      once.send(label as JsValue);
+    }));
+  }
+  notify(severity, text, actions);
+}
+
+void handleStatusBarUpdate(JsValue msg) {
+  string id = toStr(msg.id);
+  string text = toStr(msg.text);
+  string tooltip = toStr(msg.tooltip);
+  string cmd = toStr(msg.command);
+  int alignInt = toInt(msg.alignment);
+  Alignment align = if (alignInt == 2) { Alignment.Right } else { Alignment.Left };
+  float priority = if (typeof msg.priority == "number") { msg.priority as JsValue as float } else { 0.0 };
+  bool visible = if (typeof msg.visible == "boolean") { msg.visible.truthy() } else { true };
+
+  StatusEntry? existing = svc.statusEntries.get(id);
+  if (existing != null) {
+    existing.update(text, tooltip, cmd);
+    existing.setVisible(visible);
+    return;
+  }
+  StatusEntry entry = addStatusEntry("ext." + id, align, priority, text, tooltip, tooltip, cmd);
+  entry.setVisible(visible);
+  svc.statusEntries.set(id, entry);
+}
+
+void handleStatusBarDispose(JsValue msg) {
+  string id = toStr(msg.id);
+  StatusEntry? existing = svc.statusEntries.get(id);
+  if (existing != null) {
+    svc.statusEntries.delete(id);
+    removeStatusEntry(existing);
+  }
+}
+
+void handleDiagnosticsSet(JsValue msg) {
+  string owner = toStr(msg.owner);
+  string resource = toStr(msg.resource);
+  if (resource.length == 0) {
+    string[]? prev = svc.diagOwnerResources.get(owner);
+    if (prev != null) {
+      for (string r of prev) {
+        setMarkers(owner, r, []);
+      }
+      svc.diagOwnerResources.delete(owner);
+    }
+    return;
+  }
+
+  JsValue[] raw = toArray(msg.diagnostics);
+  Marker[] markers = [];
+  for (JsValue d of raw) {
+    if (!d.truthy()) {
+      continue;
+    }
+    DiagSeverity ds = parseDiagSeverity(toInt(d.severity));
+    int sev = markerSeverityFor(ds);
+    int sl = toInt(d.startLine) + 1;
+    int sc = toInt(d.startCharacter) + 1;
+    int el = toInt(d.endLine) + 1;
+    int ec = toInt(d.endCharacter) + 1;
+    Marker m = new Marker(resource, owner, sev, toStr(d.message), sl, sc, el, ec);
+    if (d.source is string) {
+      m.source = d.source as string;
+    }
+    if (d.code is string) {
+      m.code = d.code as string;
+    }
+    markers.push(m);
+  }
+
+  setMarkers(owner, resource, markers);
+  string[]? owned = svc.diagOwnerResources.get(owner);
+  if (owned == null) {
+    if (markers.length > 0) {
+      svc.diagOwnerResources.set(owner, [resource]);
+    }
+  } else {
+    if (markers.length > 0 && owned.indexOf(resource) < 0) {
+      owned.push(resource);
+    }
+  }
+}
+
+void emitOutputEvent(string kind, JsValue msg) {
+  onExtensionOutput.fire(object {
+    channel: toStr(msg.channel),
+    kind: kind,
+    text: if (msg.text is string) { msg.text as string } else { "" },
+    preserveFocus: msg.preserveFocus.truthy()
+  });
+}
+
+void handleQuickPick(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  ReplyOnce once = new ReplyOnce(reqId);
+  JsValue[] rawItems = toArray(msg.items);
+  QuickPickItem[] items = [];
+  for (JsValue it of rawItems) {
+    QuickPickItem q = new QuickPickItem(toStr(it.label), it.index);
+    q.description = toStr(it.description);
+    q.detail = toStr(it.detail);
+    q.picked = it.picked.truthy();
+    q.alwaysShow = it.alwaysShow.truthy();
+    items.push(q);
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  if (msg.options.truthy()) {
+    opts.placeholder = toStr(msg.options.placeHolder);
+    opts.title = toStr(msg.options.title);
+    opts.canPickMany = msg.options.canPickMany.truthy();
+    opts.matchOnDescription = msg.options.matchOnDescription.truthy();
+    opts.matchOnDetail = msg.options.matchOnDetail.truthy();
+  }
+  opts.onCancel = () => {
+    once.send(null as JsValue);
+  };
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    JsValue[] indices = [];
+    for (QuickPickItem p of picked) {
+      indices.push(p.data);
+    }
+    once.send(indices as JsValue);
+  });
+}
+
+void handleInputBox(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  ReplyOnce once = new ReplyOnce(reqId);
+  InputBoxOptions opts = new InputBoxOptions();
+  if (msg.options.truthy()) {
+    opts.prompt = toStr(msg.options.prompt);
+    opts.placeholder = toStr(msg.options.placeHolder);
+    opts.value = toStr(msg.options.value);
+    opts.title = toStr(msg.options.title);
+    opts.password = msg.options.password.truthy();
+  }
+  showInputBox(opts, (string value) => {
+    once.send(value as JsValue);
+  });
+}
+
+void handleOpenDocument(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  string path = toStr(msg.path);
+  OpenOptions opts = defaultOpenOptions();
+  if (msg.options.truthy() && typeof msg.options == "object") {
+    if (typeof msg.options.preview == "boolean") {
+      opts.preview = msg.options.preview.truthy();
+      opts.pinned = !opts.preview;
+    }
+    if (typeof msg.options.preserveFocus == "boolean") {
+      opts.preserveFocus = msg.options.preserveFocus.truthy();
+    }
+    int col = toInt(msg.options.viewColumn);
+    if (col == -2 || col == 2) {
+      opts.sideBySide = true;
+    }
+  }
+  if (path.length > 0) {
+    openFile(path, opts);
+  }
+  sendToExtHost(object { type: "reply", reqId: reqId, result: true as JsValue });
+}
+
+void handleTreeViewRegister(JsValue msg) {
+  string viewId = toStr(msg.viewId);
+  if (viewId.length == 0) {
+    return;
+  }
+  TreeViewMeta? meta = svc.treeMeta.get(viewId);
+  string title = if (meta != null) { meta.title } else { if (msg.title is string && (msg.title as string).length > 0) { msg.title as string } else { viewId } };
+  string containerId = if (meta != null) { meta.containerId } else { mapContainerId(toStr(msg.containerId)) };
+
+  if (!viewDescriptors.has(viewId)) {
+    ViewDescriptor d = registerView(viewId, title, containerId, "list-tree", 90, (ViewPane pane) => {
+      HTMLElement root = div(pane.body, "ext-tree-view");
+      root.setAttribute("style", "height: 100%; overflow: auto;");
+      TreeViewWidget w = new TreeViewWidget(viewId, root);
+      svc.treeWidgets.set(viewId, w);
+      w.refresh();
+    });
+    // If the target sidebar ContainerView was already instantiated, attach the new pane dynamically.
+    ContainerView? cv = sidebar.views.get(containerId);
+    if (cv != null) {
+      PaneView? pv = cv.paneView;
+      if (pv != null && cv.pane(viewId) == null) {
+        ViewPane pane = new ViewPane(d);
+        cv.panes.push(pane);
+        pv.addPane(pane);
+        cv.updateViewHeaders();
+        if (cv.visible && pane.shown) {
+          pane.renderIfNeeded();
+        }
+        pv.layout(pv.width, pv.height);
+      }
+    }
+  } else {
+    TreeViewWidget? w = svc.treeWidgets.get(viewId);
+    if (w != null) {
+      w.refresh();
+    }
+  }
+}
+
+void handleTreeViewRefresh(JsValue msg) {
+  string viewId = toStr(msg.viewId);
+  TreeViewWidget? w = svc.treeWidgets.get(viewId);
+  if (w != null) {
+    w.refresh();
+  }
+}
+
+void handleConfigUpdate(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  string key = toStr(msg.key);
+  int target = toInt(msg.target);
+  if (key.length > 0) {
+    if (target == 2 || target == 3) {
+      updateWorkspaceValue(key, msg.value);
+    } else {
+      updateValue(key, msg.value);
+    }
+  }
+  sendToExtHost(object { type: "reply", reqId: reqId, result: true as JsValue });
+}
+
+void handleProgressStart(JsValue msg) {
+  int id = toInt(msg.id);
+  string title = toStr(msg.title);
+  func()->void endFn = startProgress(title);
+  svc.activeProgress.set(id, endFn);
+}
+
+void handleProgressEnd(JsValue msg) {
+  int id = toInt(msg.id);
+  (func()->void)? endFn = svc.activeProgress.get(id);
+  if (endFn != null) {
+    svc.activeProgress.delete(id);
+    func()->void f = endFn as JsValue as func()->void;
+    f();
+  }
+}
+
+void handleReply(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  PendingExtReq? pending = svc.pendingReqs.get(reqId);
+  if (pending == null) {
+    return;
+  }
+  svc.pendingReqs.delete(reqId);
+  pending.resolve(msg.result);
+}
+
+void handleWebviewReveal(JsValue msg) {
+  WebviewPanelState? wv = svc.webviews.get(toStr(msg.id));
+  if (wv != null && !wv.disposed) {
+    openOrFocusWebview(wv, toInt(msg.viewColumn), msg.preserveFocus.truthy());
+  }
+}
+
+void handleEnvOpenExternal(JsValue msg) {
+  string uri = toStr(msg.uri);
+  if (uri.length > 0) {
+    invoke("shell.openExternal", uri as JsValue);
+  }
+}
+
+void handleEnvClipboardWrite(JsValue msg) {
+  try {
+    globalThis.navigator.clipboard.writeText(toStr(msg.text));
+  } catch (auto e) {
+  }
+}
+
+void handleEnvClipboardRead(JsValue msg) {
+  int reqId = toInt(msg.reqId);
+  try {
+    globalThis.navigator.clipboard.readText().then((JsValue txt) => {
+      sendToExtHost(object { type: "reply", reqId: reqId, result: txt });
+    }, (JsValue _e) => {
+      sendToExtHost(object { type: "reply", reqId: reqId, result: "" as JsValue });
+    });
+  } catch (auto e) {
+    sendToExtHost(object { type: "reply", reqId: reqId, result: "" as JsValue });
+  }
+}
+
+void noopSvc() {
+}
+
+void dispatchExtHostMessage(JsValue msg) {
+  if (!msg.truthy() || !(msg.type is string)) {
+    return;
+  }
+  ExtMsgKind kind = parseExtMsgKind(msg.type as string);
+  match (kind) {
+    ExtMsgKind.Manifest => handleManifest(msg),
+    ExtMsgKind.ExtActivated => handleExtActivated(msg),
+    ExtMsgKind.RegisterCommand => handleRegisterCommand(msg),
+    ExtMsgKind.UnregisterCommand => noopSvc(),
+    ExtMsgKind.ExecuteCommand => handleExecuteCommand(msg),
+    ExtMsgKind.ShowMessage => handleShowMessage(msg),
+    ExtMsgKind.StatusBarUpdate => handleStatusBarUpdate(msg),
+    ExtMsgKind.StatusBarDispose => handleStatusBarDispose(msg),
+    ExtMsgKind.DiagnosticsSet => handleDiagnosticsSet(msg),
+    ExtMsgKind.OutputAppend => emitOutputEvent("append", msg),
+    ExtMsgKind.OutputReplace => emitOutputEvent("replace", msg),
+    ExtMsgKind.OutputClear => emitOutputEvent("clear", msg),
+    ExtMsgKind.OutputShow => emitOutputEvent("show", msg),
+    ExtMsgKind.OutputHide => emitOutputEvent("hide", msg),
+    ExtMsgKind.OutputDispose => emitOutputEvent("dispose", msg),
+    ExtMsgKind.WebviewCreate => handleWebviewCreate(msg),
+    ExtMsgKind.WebviewTitle => handleWebviewTitle(msg),
+    ExtMsgKind.WebviewHtml => handleWebviewHtml(msg),
+    ExtMsgKind.WebviewPostMessage => handleWebviewPostMessage(msg),
+    ExtMsgKind.WebviewReveal => handleWebviewReveal(msg),
+    ExtMsgKind.WebviewDispose => handleWebviewDispose(msg),
+    ExtMsgKind.QuickPick => handleQuickPick(msg),
+    ExtMsgKind.InputBox => handleInputBox(msg),
+    ExtMsgKind.OpenDocument => handleOpenDocument(msg),
+    ExtMsgKind.TreeViewRegister => handleTreeViewRegister(msg),
+    ExtMsgKind.TreeViewRefresh => handleTreeViewRefresh(msg),
+    ExtMsgKind.ConfigUpdate => handleConfigUpdate(msg),
+    ExtMsgKind.ProgressStart => handleProgressStart(msg),
+    ExtMsgKind.ProgressReport => noopSvc(),
+    ExtMsgKind.ProgressEnd => handleProgressEnd(msg),
+    ExtMsgKind.EnvOpenExternal => handleEnvOpenExternal(msg),
+    ExtMsgKind.EnvClipboardWrite => handleEnvClipboardWrite(msg),
+    ExtMsgKind.EnvClipboardRead => handleEnvClipboardRead(msg),
+    ExtMsgKind.Reply => handleReply(msg),
+    ExtMsgKind.Exited => noopSvc(),
+    ExtMsgKind.Unknown => noopSvc()
+  };
+}
+
+// ---- Editor / Document Synchronization -----------------------------------------------------
+
+JsValue buildDocSnapshot(string path) {
+  string text = "";
+  string lang = languageForPath(path);
+  int version = 1;
+  bool dirty = false;
+  TextFile? tf = getTextFile(path);
+  if (tf != null) {
+    text = tf.model.getValue();
+    lang = tf.model.getLanguageId();
+    version = tf.model.getVersionId();
+    dirty = tf.dirty;
+  }
+  return object {
+    path: path,
+    languageId: lang,
+    text: text,
+    version: version,
+    isDirty: dirty
+  };
+}
+
+JsValue buildActiveEditorSnapshot() {
+  string path = activeFile();
+  if (path.length == 0) {
+    return object { path: "" };
+  }
+  JsValue snap = buildDocSnapshot(path);
+  CodeEditor? ce = activeCodeEditor();
+  if (ce != null) {
+    Selection? sel = ce.getSelection();
+    if (sel != null) {
+      JS.set(snap, "selection", object {
+        startLine: sel.startLineNumber - 1,
+        startCharacter: sel.startColumn - 1,
+        endLine: sel.endLineNumber - 1,
+        endCharacter: sel.endColumn - 1
+      });
+    }
+  }
+  return snap;
+}
+
+void syncEditorsToExtHost() {
+  string[] curOpen = openFiles();
+  for (string p of curOpen) {
+    if (!svc.knownOpenDocs.has(p)) {
+      svc.knownOpenDocs.set(p, true);
+      JsValue snap = buildDocSnapshot(p);
+      JS.set(snap, "type", "docOpened" as JsValue);
+      sendToExtHost(snap);
+    }
+  }
+  string[] closed = [];
+  for (string p, bool _v of svc.knownOpenDocs) {
+    if (curOpen.indexOf(p) < 0) {
+      closed.push(p);
+    }
+  }
+  for (string p of closed) {
+    svc.knownOpenDocs.delete(p);
+    sendToExtHost(object { type: "docClosed", path: p });
+  }
+
+  string active = activeFile();
+  if (active != svc.lastActiveFile) {
+    svc.lastActiveFile = active;
+    JsValue actSnap = buildActiveEditorSnapshot();
+    JS.set(actSnap, "type", "activeEditor" as JsValue);
+    sendToExtHost(actSnap);
+  }
+}
+
+void sendReadyHandshake() {
+  JsValue[] openDocs = [];
+  for (string p of openFiles()) {
+    svc.knownOpenDocs.set(p, true);
+    openDocs.push(buildDocSnapshot(p));
+  }
+  JsValue activeDoc = buildActiveEditorSnapshot();
+  svc.lastActiveFile = activeFile();
+  sendToExtHost(object {
+    type: "ready",
+    folder: workspace.folder,
+    openDocs: openDocs as JsValue,
+    activeDoc: activeDoc
+  });
+}
+
+// ---- Public API ----------------------------------------------------------------------------
+
+export JsValue[] activeExtensions() {
+  JsValue[] out = [];
+  for (JsValue ext of svc.extensions) {
+    if (ext.truthy() && ext.isActive.truthy()) {
+      out.push(ext);
+    }
+  }
+  return out;
+}
+
+export void initExtHostService() {
+  if (svc.initialized) {
+    return;
+  }
+  svc.initialized = true;
+
+  onHost("extHost.msg", (JsValue msg) => {
+    dispatchExtHostMessage(msg);
+  });
+
+  window.addEventListener("message", (Event ev) => {
+    handleWindowMessage(ev);
+  });
+
+  onDidActiveEditorChange.on(() => {
+    syncEditorsToExtHost();
+  });
+
+  onDidChangeFileDirty.event((string path) => {
+    TextFile? tf = getTextFile(path);
+    if (tf == null) {
+      return;
+    }
+    bool wasDirty = svc.knownDirtyDocs.has(path);
+    if (tf.dirty) {
+      svc.knownDirtyDocs.set(path, true);
+      sendToExtHost(object {
+        type: "docChanged",
+        path: path,
+        text: tf.model.getValue(),
+        version: tf.model.getVersionId(),
+        isDirty: true,
+        contentChanges: [] as JsValue
+      });
+    } else if (wasDirty) {
+      svc.knownDirtyDocs.delete(path);
+      sendToExtHost(object {
+        type: "docSaved",
+        path: path,
+        text: tf.model.getValue(),
+        version: tf.model.getVersionId()
+      });
+    }
+  });
+
+  onDidChangeWorkspace.on(() => {
+    sendReadyHandshake();
+  });
+
+  onDidChangeConfiguration.event((string _key) => {
+    sendToExtHost(object { type: "configChanged", values: object {} });
+  });
+
+  sendReadyHandshake();
+}

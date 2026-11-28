@@ -22,7 +22,7 @@ string VIEW_ID = "workbench.panel.output";
 string FILTER_ID = "workbench.actions.outputView.filter";
 string SWITCH_ID = "workbench.output.action.switchBetweenOutputs";
 
-export enum ChannelId { Main, Window }
+export enum ChannelId { Main, Window, Extensions }
 export enum Level { Trace, Debug, Info, Warning, Error }
 flags enum Levels: int { Trace = 1, Debug = 2, Info = 4, Warning = 8, Error = 16 }
 
@@ -136,13 +136,15 @@ export constructor OutputChannel;
 // Upstream orders the select: extension channels, a separator, then the core channels by name.
 OutputChannel[] channels = [
   new OutputChannel(ChannelId.Main, "Main", "output:main"),
-  new OutputChannel(ChannelId.Window, "Window", "output:window")
+  new OutputChannel(ChannelId.Window, "Window", "output:window"),
+  new OutputChannel(ChannelId.Extensions, "Extension Host", "output:extensions")
 ];
 
 OutputChannel channel(ChannelId id) {
   return match (id) {
     ChannelId.Main => channels[0],
     ChannelId.Window => channels[1],
+    ChannelId.Extensions => channels[2],
   };
 }
 
@@ -625,9 +627,28 @@ void showChannelPicker() {
     OutputView? v = view;
     if (v != null) {
       OutputView ov = v;
-      ov.show(if (label == "Main") { ChannelId.Main } else { ChannelId.Window });
+      ov.show(if (label == "Main") { ChannelId.Main } else { if (label == "Extension Host") { ChannelId.Extensions } else { ChannelId.Window } });
     }
   });
+}
+
+export void handleExtensionOutput(string channelName, string kind, string text, bool preserveFocus) {
+  OutputChannel c = channel(ChannelId.Extensions);
+  if (kind == "clear") {
+    c.clear();
+    return;
+  }
+  if (kind == "show") {
+    executeCommand(CONTAINER_ID, null as JsValue);
+    OutputView? v = view;
+    if (v != null) {
+      OutputView ov = v;
+      ov.show(ChannelId.Extensions);
+    }
+    return;
+  }
+  string prefix = if (channelName.length > 0) { "[" + channelName + "] " } else { "" };
+  c.append(timestamp() + " [info] " + prefix + text, Level.Info);
 }
 
 export void registerOutput() {

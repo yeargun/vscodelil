@@ -1,0 +1,3358 @@
+// Standalone Node.js Extension Host process (compiled with --format cjs to out/extHost.js).
+// Runs under ELECTRON_RUN_AS_NODE=1, discovers enabled built-in and user VS Code extensions,
+// intercepts `require("vscode")` (and ESM hooks where available), implements the `vscode` API
+// surface, handles lazy activation, and communicates with the renderer over Node IPC.
+
+extern JsValue globalThis;
+extern JsValue require(string id);
+
+// ---- Node built-in modules & host utilities ------------------------------------------------
+
+JsValue nodeFs = require("node:fs");
+JsValue nodePath = require("node:path");
+JsValue nodeUrl = require("node:url");
+JsValue nodeModule = require("node:module");
+JsValue nodeProc = globalThis.process;
+JsValue JS_Promise = globalThis.Promise;
+JsValue JS_Object = globalThis.Object;
+JsValue JS_Array = globalThis.Array;
+JsValue JS_JSON = globalThis.JSON;
+JsValue JS_Buffer = globalThis.Buffer;
+JsValue JS_Math = globalThis.Math;
+JsValue JS_Function = globalThis.Function;
+JsValue JS_Error = globalThis.Error;
+JsValue JS_Uint8Array = globalThis.Uint8Array;
+
+bool isNil(JsValue v) {
+  return JS.strictEqual(v, globalThis.undefined) || JS.strictEqual(v, null as JsValue);
+}
+
+bool isDefined(JsValue v) {
+  return !JS.strictEqual(v, globalThis.undefined);
+}
+
+string asStr(JsValue v) {
+  if (isNil(v)) {
+    return "";
+  }
+  if (v is string) {
+    return v;
+  }
+  return globalThis.String(v) as string;
+}
+
+int asInt(JsValue v, int fallback) {
+  if (typeof v == "number") {
+    return (v as float).floor().toInt();
+  }
+  return fallback;
+}
+
+float asFloat(JsValue v, float fallback) {
+  if (typeof v == "number") {
+    return v as JsValue as float;
+  }
+  return fallback;
+}
+
+bool isArr(JsValue v) {
+  return !isNil(v) && v.isArray();
+}
+
+JsValue[] toArr(JsValue v) {
+  JsValue[] out = [];
+  if (!isArr(v)) {
+    return out;
+  }
+  int n = v.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    out.push(v[i]);
+  }
+  return out;
+}
+
+string[] objKeys(JsValue v) {
+  string[] out = [];
+  if (isNil(v) || typeof v != "object") {
+    return out;
+  }
+  JsValue keys = JS_Object.keys(v);
+  int n = keys.length as JsValue as int;
+  for (int i = 0; i < n; i++) {
+    out.push(keys[i] as string);
+  }
+  return out;
+}
+
+string envVar(string name) {
+  JsValue v = nodeProc.env[name];
+  if (v is string) {
+    return v;
+  }
+  return "";
+}
+
+// Wraps a LilScript (JsValue[] -> JsValue) function into a true JS variadic function.
+JsValue variadicFactory = new JS_Function("fn", "return function() { var a = []; for (var i = 0; i < arguments.length; i++) a.push(arguments[i]); return fn(a); };");
+
+JsValue makeVariadic(func(JsValue[])->JsValue fn) {
+  return variadicFactory(fn as JsValue);
+}
+
+void defineAccessor(JsValue target, string prop, func()->JsValue getter, (func(JsValue)->void)? setter) {
+  JsValue desc = object {
+    enumerable: true,
+    configurable: true,
+    get: getter as JsValue
+  };
+  if (setter != null) {
+    JS.set(desc, "set", setter as JsValue);
+  }
+  JS_Object.defineProperty(target, prop, desc);
+}
+
+void defineReadonly(JsValue target, string prop, func()->JsValue getter) {
+  defineAccessor(target, prop, getter, null);
+}
+
+// ---- IPC plumbing --------------------------------------------------------------------------
+
+enum IncomingKind {
+  Unknown,
+  Ready,
+  InvokeCommand,
+  ActivateEvent,
+  DocOpened,
+  DocChanged,
+  DocSaved,
+  DocClosed,
+  ActiveEditor,
+  ConfigChanged,
+  Reply,
+  WebviewMessage,
+  WebviewDisposed,
+  TreeGetChildren
+}
+
+IncomingKind parseIncomingKind(string t) {
+  return match (t) {
+    "ready" => IncomingKind.Ready,
+    "invokeCommand" => IncomingKind.InvokeCommand,
+    "activateEvent" => IncomingKind.ActivateEvent,
+    "docOpened" => IncomingKind.DocOpened,
+    "docChanged" => IncomingKind.DocChanged,
+    "docSaved" => IncomingKind.DocSaved,
+    "docClosed" => IncomingKind.DocClosed,
+    "activeEditor" => IncomingKind.ActiveEditor,
+    "configChanged" => IncomingKind.ConfigChanged,
+    "reply" => IncomingKind.Reply,
+    "webviewMessage" => IncomingKind.WebviewMessage,
+    "webviewDisposed" => IncomingKind.WebviewDisposed,
+    "treeGetChildren" => IncomingKind.TreeGetChildren,
+    _ => IncomingKind.Unknown
+  };
+}
+
+class PendingRpc {
+  func(JsValue)->void resolve;
+  func(JsValue)->void reject;
+  init(func(JsValue)->void resolve, func(JsValue)->void reject) {
+    this.resolve = resolve;
+    this.reject = reject;
+  }
+}
+
+class HostRuntimeState {
+  int nextReqId = 1;
+  int nextItemId = 1;
+  int nextPanelId = 1;
+  int nextTermId = 1;
+  int nextProgId = 1;
+  int nextTreeElemId = 1;
+  string appRoot = "";
+  string builtinDir = "";
+  string userDir = "";
+  string folder = "";
+  Map<int, PendingRpc> pendingRpcs = new Map();
+  JsValue configValues = object {};
+  bool readyReceived = false;
+}
+
+HostRuntimeState hostState = new HostRuntimeState();
+
+void sendToHost(JsValue msg) {
+  if (typeof nodeProc.send == "function") {
+    try {
+      nodeProc.send(msg);
+    } catch (auto e) {
+    }
+  }
+}
+
+JsValue requestHost(JsValue msg) {
+  int reqId = hostState.nextReqId;
+  hostState.nextReqId = reqId + 1;
+  JS.set(msg, "reqId", reqId as JsValue);
+  return new JS_Promise((JsValue resolve, JsValue reject) => {
+    func(JsValue)->void resFn = (JsValue v) => { resolve(v); };
+    func(JsValue)->void rejFn = (JsValue e) => { reject(e); };
+    hostState.pendingRpcs.set(reqId, new PendingRpc(resFn, rejFn));
+    sendToHost(msg);
+  });
+}
+
+void resolveHostReply(JsValue msg) {
+  int reqId = asInt(msg.reqId, 0);
+  PendingRpc? pending = hostState.pendingRpcs.get(reqId);
+  if (pending == null) {
+    return;
+  }
+  hostState.pendingRpcs.delete(reqId);
+  PendingRpc p = pending;
+  if (!isNil(msg.error)) {
+    p.reject(new JS_Error(asStr(msg.error)));
+  } else {
+    p.resolve(msg.result);
+  }
+}
+
+void sendReply(int reqId, JsValue result, string err) {
+  if (reqId <= 0) {
+    return;
+  }
+  if (err.length > 0) {
+    sendToHost(object { type: "reply", reqId: reqId, error: err });
+  } else {
+    sendToHost(object { type: "reply", reqId: reqId, result: result });
+  }
+}
+
+// ---- vscode Core Classes -------------------------------------------------------------------
+
+export class VscodeDisposable {
+  JsValue _fn;
+  bool _disposed = false;
+  init(JsValue callOnDispose) {
+    this._fn = callOnDispose;
+  }
+  void dispose() {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    if (typeof this._fn == "function") {
+      try {
+        this._fn();
+      } catch (auto e) {
+      }
+    }
+  }
+}
+export constructor VscodeDisposable;
+
+class EventSub {
+  JsValue listener;
+  JsValue thisArg;
+  bool live = true;
+  init(JsValue listener, JsValue thisArg) {
+    this.listener = listener;
+    this.thisArg = thisArg;
+  }
+}
+
+export class VscodeEventEmitter {
+  EventSub[] _subs = [];
+  bool _disposed = false;
+  JsValue event;
+  init() {
+    VscodeEventEmitter self = this;
+    this.event = ((JsValue listener, JsValue thisArgs, JsValue disposables) => {
+      return self._subscribe(listener, thisArgs, disposables);
+    }) as JsValue;
+  }
+  JsValue _subscribe(JsValue listener, JsValue thisArgs, JsValue disposables) {
+    if (this._disposed || typeof listener != "function") {
+      return (new VscodeDisposable(null as JsValue)) as JsValue;
+    }
+    EventSub sub = new EventSub(listener, thisArgs);
+    this._subs.push(sub);
+    VscodeEventEmitter self = this;
+    VscodeDisposable d = new VscodeDisposable((() => {
+      sub.live = false;
+      int idx = self._subs.indexOf(sub);
+      if (idx >= 0) {
+        self._subs.splice(idx, 1);
+      }
+    }) as JsValue);
+    if (isArr(disposables)) {
+      disposables.push(d as JsValue);
+    }
+    return d as JsValue;
+  }
+  void fire(JsValue data) {
+    if (this._disposed) {
+      return;
+    }
+    EventSub[] snap = this._subs.slice(0);
+    for (EventSub sub of snap) {
+      if (sub.live) {
+        try {
+          sub.listener.call(sub.thisArg, data);
+        } catch (auto e) {
+          globalThis.console.error("[extHost] Event listener error:", e);
+        }
+      }
+    }
+  }
+  void dispose() {
+    this._disposed = true;
+    this._subs = [];
+  }
+}
+export constructor VscodeEventEmitter;
+
+export class VscodeUri {
+  string scheme;
+  string authority;
+  string path;
+  string query;
+  string fragment;
+  string fsPath;
+  init(JsValue scheme, JsValue authority, JsValue path, JsValue query, JsValue fragment) {
+    this.scheme = if (scheme is string) { scheme } else { "file" };
+    this.authority = if (authority is string) { authority } else { "" };
+    string p = if (path is string) { path } else { "" };
+    if (this.scheme == "file" && p.length > 0 && !p.startsWith("/")) {
+      p = "/" + p;
+    }
+    this.path = p;
+    this.query = if (query is string) { query } else { "" };
+    this.fragment = if (fragment is string) { fragment } else { "" };
+    this.fsPath = p;
+  }
+  VscodeUri with(JsValue change) {
+    if (isNil(change)) {
+      return this;
+    }
+    string sc = if (change.scheme is string) { change.scheme as string } else { this.scheme };
+    string au = if (change.authority is string) { change.authority as string } else { this.authority };
+    string pa = if (change.path is string) { change.path as string } else { this.path };
+    string qu = if (change.query is string) { change.query as string } else { this.query };
+    string fr = if (change.fragment is string) { change.fragment as string } else { this.fragment };
+    return new VscodeUri(sc as JsValue, au as JsValue, pa as JsValue, qu as JsValue, fr as JsValue);
+  }
+  string toString(JsValue skipEncoding) {
+    string res = this.scheme + ":";
+    if (this.authority.length > 0 || this.scheme == "file") {
+      res = res + "//" + this.authority;
+    }
+    res = res + this.path;
+    if (this.query.length > 0) {
+      res = res + "?" + this.query;
+    }
+    if (this.fragment.length > 0) {
+      res = res + "#" + this.fragment;
+    }
+    return res;
+  }
+  JsValue toJSON() {
+    return object {
+      $mid: 1,
+      scheme: this.scheme,
+      authority: this.authority,
+      path: this.path,
+      query: this.query,
+      fragment: this.fragment,
+      fsPath: this.fsPath,
+      external: this.toString(false as JsValue)
+    };
+  }
+}
+export constructor VscodeUri;
+
+VscodeUri uriFile(string fsPath) {
+  string p = fsPath.split("\\").join("/");
+  return new VscodeUri("file" as JsValue, "" as JsValue, p as JsValue, "" as JsValue, "" as JsValue);
+}
+
+VscodeUri uriParse(string raw) {
+  int colon = raw.indexOf(":");
+  if (colon < 0) {
+    return uriFile(raw);
+  }
+  string scheme = raw.slice(0, colon);
+  string rest = raw.slice(colon + 1);
+  string authority = "";
+  string fragment = "";
+  string query = "";
+  int hash = rest.indexOf("#");
+  if (hash >= 0) {
+    fragment = rest.slice(hash + 1);
+    rest = rest.slice(0, hash);
+  }
+  int q = rest.indexOf("?");
+  if (q >= 0) {
+    query = rest.slice(q + 1);
+    rest = rest.slice(0, q);
+  }
+  if (rest.startsWith("//")) {
+    rest = rest.slice(2);
+    int slash = rest.indexOf("/");
+    if (slash >= 0) {
+      authority = rest.slice(0, slash);
+      rest = rest.slice(slash);
+    } else {
+      authority = rest;
+      rest = "";
+    }
+  }
+  string decoded = rest;
+  try {
+    decoded = globalThis.decodeURIComponent(rest) as string;
+  } catch (auto e) {
+  }
+  return new VscodeUri(scheme as JsValue, authority as JsValue, decoded as JsValue, query as JsValue, fragment as JsValue);
+}
+
+string uriToFsPath(JsValue uriOrPath) {
+  if (isNil(uriOrPath)) {
+    return "";
+  }
+  if (uriOrPath is string) {
+    string s = uriOrPath;
+    if (s.startsWith("file://")) {
+      return uriParse(s).fsPath;
+    }
+    return s;
+  }
+  if (uriOrPath.fsPath is string) {
+    return uriOrPath.fsPath as string;
+  }
+  if (uriOrPath.path is string) {
+    return uriOrPath.path as string;
+  }
+  return "";
+}
+
+string uriToKey(JsValue uriOrPath) {
+  if (isNil(uriOrPath)) {
+    return "";
+  }
+  if (uriOrPath is string) {
+    return uriOrPath;
+  }
+  if (typeof uriOrPath.toString == "function") {
+    return asStr(uriOrPath.toString());
+  }
+  return uriToFsPath(uriOrPath);
+}
+
+export class VscodePosition {
+  int line;
+  int character;
+  init(JsValue line, JsValue character) {
+    int l = asInt(line, 0);
+    int c = asInt(character, 0);
+    this.line = if (l < 0) { 0 } else { l };
+    this.character = if (c < 0) { 0 } else { c };
+  }
+  int compareTo(JsValue other) {
+    int ol = asInt(other.line, 0);
+    int oc = asInt(other.character, 0);
+    if (this.line < ol) { return -1; }
+    if (this.line > ol) { return 1; }
+    if (this.character < oc) { return -1; }
+    if (this.character > oc) { return 1; }
+    return 0;
+  }
+  bool isEqual(JsValue other) {
+    return !isNil(other) && this.compareTo(other) == 0;
+  }
+  bool isBefore(JsValue other) {
+    return this.compareTo(other) < 0;
+  }
+  bool isBeforeOrEqual(JsValue other) {
+    return this.compareTo(other) <= 0;
+  }
+  bool isAfter(JsValue other) {
+    return this.compareTo(other) > 0;
+  }
+  bool isAfterOrEqual(JsValue other) {
+    return this.compareTo(other) >= 0;
+  }
+  VscodePosition translate(JsValue lineDeltaOrChange, JsValue charDelta) {
+    int ld = 0;
+    int cd = 0;
+    if (!isNil(lineDeltaOrChange) && typeof lineDeltaOrChange == "object") {
+      ld = asInt(lineDeltaOrChange.lineDelta, 0);
+      cd = asInt(lineDeltaOrChange.characterDelta, 0);
+    } else {
+      ld = asInt(lineDeltaOrChange, 0);
+      cd = asInt(charDelta, 0);
+    }
+    return new VscodePosition((this.line + ld) as JsValue, (this.character + cd) as JsValue);
+  }
+  VscodePosition with(JsValue lineOrChange, JsValue character) {
+    int nl = this.line;
+    int nc = this.character;
+    if (!isNil(lineOrChange) && typeof lineOrChange == "object") {
+      nl = asInt(lineOrChange.line, nl);
+      nc = asInt(lineOrChange.character, nc);
+    } else {
+      if (typeof lineOrChange == "number") {
+        nl = asInt(lineOrChange, nl);
+      }
+      if (typeof character == "number") {
+        nc = asInt(character, nc);
+      }
+    }
+    return new VscodePosition(nl as JsValue, nc as JsValue);
+  }
+}
+export constructor VscodePosition;
+
+VscodePosition toPosition(JsValue p) {
+  if (isNil(p)) {
+    return new VscodePosition(0 as JsValue, 0 as JsValue);
+  }
+  return new VscodePosition(p.line, p.character);
+}
+
+export class VscodeRange {
+  VscodePosition start;
+  VscodePosition end;
+  bool isEmpty;
+  bool isSingleLine;
+  init(JsValue a, JsValue b, JsValue c, JsValue d) {
+    VscodePosition p1 = new VscodePosition(0 as JsValue, 0 as JsValue);
+    VscodePosition p2 = new VscodePosition(0 as JsValue, 0 as JsValue);
+    if (typeof a == "number") {
+      p1 = new VscodePosition(a, b);
+      p2 = new VscodePosition(c, d);
+    } else {
+      p1 = toPosition(a);
+      p2 = toPosition(b);
+    }
+    if (p1.isAfter(p2 as JsValue)) {
+      this.start = p2;
+      this.end = p1;
+    } else {
+      this.start = p1;
+      this.end = p2;
+    }
+    this.isEmpty = this.start.isEqual(this.end as JsValue);
+    this.isSingleLine = this.start.line == this.end.line;
+  }
+  bool contains(JsValue posOrRange) {
+    if (isNil(posOrRange)) {
+      return false;
+    }
+    if (!isNil(posOrRange.start) && !isNil(posOrRange.end)) {
+      return this.contains(posOrRange.start) && this.contains(posOrRange.end);
+    }
+    VscodePosition p = toPosition(posOrRange);
+    return !p.isBefore(this.start as JsValue) && !p.isAfter(this.end as JsValue);
+  }
+  bool isEqual(JsValue other) {
+    if (isNil(other)) {
+      return false;
+    }
+    return this.start.isEqual(other.start) && this.end.isEqual(other.end);
+  }
+  JsValue intersection(JsValue other) {
+    if (isNil(other)) {
+      return globalThis.undefined;
+    }
+    VscodePosition os = toPosition(other.start);
+    VscodePosition oe = toPosition(other.end);
+    VscodePosition s = if (this.start.isAfter(os as JsValue)) { this.start } else { os };
+    VscodePosition e = if (this.end.isBefore(oe as JsValue)) { this.end } else { oe };
+    if (s.isAfter(e as JsValue)) {
+      return globalThis.undefined;
+    }
+    return (new VscodeRange(s as JsValue, e as JsValue, globalThis.undefined, globalThis.undefined)) as JsValue;
+  }
+  VscodeRange union(JsValue other) {
+    VscodePosition os = toPosition(other.start);
+    VscodePosition oe = toPosition(other.end);
+    VscodePosition s = if (this.start.isBefore(os as JsValue)) { this.start } else { os };
+    VscodePosition e = if (this.end.isAfter(oe as JsValue)) { this.end } else { oe };
+    return new VscodeRange(s as JsValue, e as JsValue, globalThis.undefined, globalThis.undefined);
+  }
+  VscodeRange with(JsValue startOrChange, JsValue end) {
+    VscodePosition ns = this.start;
+    VscodePosition ne = this.end;
+    if (!isNil(startOrChange) && isNil(end) && (!isNil(startOrChange.start) || !isNil(startOrChange.end))) {
+      if (!isNil(startOrChange.start)) { ns = toPosition(startOrChange.start); }
+      if (!isNil(startOrChange.end)) { ne = toPosition(startOrChange.end); }
+    } else {
+      if (!isNil(startOrChange)) { ns = toPosition(startOrChange); }
+      if (!isNil(end)) { ne = toPosition(end); }
+    }
+    return new VscodeRange(ns as JsValue, ne as JsValue, globalThis.undefined, globalThis.undefined);
+  }
+}
+export constructor VscodeRange;
+
+export class VscodeSelection {
+  VscodePosition anchor;
+  VscodePosition active;
+  VscodePosition start;
+  VscodePosition end;
+  bool isReversed;
+  bool isEmpty;
+  bool isSingleLine;
+  init(JsValue a, JsValue b, JsValue c, JsValue d) {
+    VscodePosition anc = new VscodePosition(0 as JsValue, 0 as JsValue);
+    VscodePosition act = new VscodePosition(0 as JsValue, 0 as JsValue);
+    if (typeof a == "number") {
+      anc = new VscodePosition(a, b);
+      act = new VscodePosition(c, d);
+    } else {
+      anc = toPosition(a);
+      act = toPosition(b);
+    }
+    this.anchor = anc;
+    this.active = act;
+    this.isReversed = anc.isAfter(act as JsValue);
+    if (this.isReversed) {
+      this.start = act;
+      this.end = anc;
+    } else {
+      this.start = anc;
+      this.end = act;
+    }
+    this.isEmpty = this.start.isEqual(this.end as JsValue);
+    this.isSingleLine = this.start.line == this.end.line;
+  }
+  bool contains(JsValue posOrRange) {
+    VscodeRange r = new VscodeRange(this.start as JsValue, this.end as JsValue, globalThis.undefined, globalThis.undefined);
+    return r.contains(posOrRange);
+  }
+  bool isEqual(JsValue other) {
+    if (isNil(other)) {
+      return false;
+    }
+    return this.start.isEqual(other.start) && this.end.isEqual(other.end);
+  }
+}
+export constructor VscodeSelection;
+
+export class VscodeLocation {
+  JsValue uri;
+  VscodeRange range;
+  init(JsValue uri, JsValue rangeOrPos) {
+    this.uri = uri;
+    if (!isNil(rangeOrPos) && !isNil(rangeOrPos.start) && !isNil(rangeOrPos.end)) {
+      this.range = new VscodeRange(rangeOrPos.start, rangeOrPos.end, globalThis.undefined, globalThis.undefined);
+    } else {
+      VscodePosition p = toPosition(rangeOrPos);
+      this.range = new VscodeRange(p as JsValue, p as JsValue, globalThis.undefined, globalThis.undefined);
+    }
+  }
+}
+export constructor VscodeLocation;
+
+export class VscodeDiagnostic {
+  VscodeRange range;
+  string message;
+  int severity;
+  JsValue source = globalThis.undefined;
+  JsValue code = globalThis.undefined;
+  JsValue relatedInformation = globalThis.undefined;
+  JsValue tags = globalThis.undefined;
+  init(JsValue range, JsValue message, JsValue severity) {
+    if (!isNil(range) && !isNil(range.start) && !isNil(range.end)) {
+      this.range = new VscodeRange(range.start, range.end, globalThis.undefined, globalThis.undefined);
+    } else {
+      this.range = new VscodeRange(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue);
+    }
+    this.message = asStr(message);
+    this.severity = asInt(severity, 0);
+  }
+}
+export constructor VscodeDiagnostic;
+
+export class VscodeThemeIcon {
+  string id;
+  JsValue color;
+  init(JsValue id, JsValue color) {
+    this.id = asStr(id);
+    this.color = color;
+  }
+}
+export constructor VscodeThemeIcon;
+
+export class VscodeThemeColor {
+  string id;
+  init(JsValue id) {
+    this.id = asStr(id);
+  }
+}
+export constructor VscodeThemeColor;
+
+export class VscodeTreeItem {
+  JsValue label;
+  JsValue id = globalThis.undefined;
+  JsValue iconPath = globalThis.undefined;
+  JsValue description = globalThis.undefined;
+  JsValue resourceUri = globalThis.undefined;
+  JsValue tooltip = globalThis.undefined;
+  JsValue command = globalThis.undefined;
+  int collapsibleState;
+  JsValue contextValue = globalThis.undefined;
+  init(JsValue labelOrUri, JsValue collapsibleState) {
+    if (!isNil(labelOrUri) && typeof labelOrUri == "object" && labelOrUri.scheme is string) {
+      this.resourceUri = labelOrUri;
+      string p = uriToFsPath(labelOrUri);
+      this.label = (nodePath.basename(p) as string) as JsValue;
+    } else {
+      this.label = labelOrUri;
+    }
+    this.collapsibleState = asInt(collapsibleState, 0);
+  }
+}
+export constructor VscodeTreeItem;
+
+export class VscodeMarkdownString {
+  string value;
+  bool isTrusted = false;
+  bool supportThemeIcons;
+  bool supportHtml = false;
+  init(JsValue value, JsValue supportThemeIcons) {
+    this.value = if (value is string) { value } else { "" };
+    this.supportThemeIcons = supportThemeIcons.truthy();
+  }
+  VscodeMarkdownString appendText(JsValue v) {
+    string s = asStr(v);
+    this.value = this.value + s;
+    return this;
+  }
+  VscodeMarkdownString appendMarkdown(JsValue v) {
+    this.value = this.value + asStr(v);
+    return this;
+  }
+  VscodeMarkdownString appendCodeblock(JsValue code, JsValue language) {
+    string lang = if (language is string) { language } else { "" };
+    this.value = this.value + "\n```" + lang + "\n" + asStr(code) + "\n```\n";
+    return this;
+  }
+}
+export constructor VscodeMarkdownString;
+
+export class VscodeCompletionItem {
+  JsValue label;
+  JsValue kind;
+  JsValue detail = globalThis.undefined;
+  JsValue documentation = globalThis.undefined;
+  JsValue sortText = globalThis.undefined;
+  JsValue filterText = globalThis.undefined;
+  JsValue insertText = globalThis.undefined;
+  JsValue preselect = globalThis.undefined;
+  JsValue commitCharacters = globalThis.undefined;
+  JsValue command = globalThis.undefined;
+  init(JsValue label, JsValue kind) {
+    this.label = label;
+    this.kind = kind;
+  }
+}
+export constructor VscodeCompletionItem;
+
+export class VscodeHover {
+  JsValue contents;
+  JsValue range;
+  init(JsValue contents, JsValue range) {
+    if (isArr(contents)) {
+      this.contents = contents;
+    } else {
+      JsValue[] arr = [contents];
+      this.contents = arr as JsValue;
+    }
+    this.range = range;
+  }
+}
+export constructor VscodeHover;
+
+export class VscodeCancellationTokenSource {
+  bool _cancelled = false;
+  VscodeEventEmitter _emitter = new VscodeEventEmitter();
+  JsValue token;
+  init() {
+    VscodeCancellationTokenSource self = this;
+    JsValue tok = object {
+      onCancellationRequested: this._emitter.event
+    };
+    defineReadonly(tok, "isCancellationRequested", () => self._cancelled as JsValue);
+    this.token = tok;
+  }
+  void cancel() {
+    if (!this._cancelled) {
+      this._cancelled = true;
+      this._emitter.fire(globalThis.undefined);
+    }
+  }
+  void dispose() {
+    this._emitter.dispose();
+  }
+}
+export constructor VscodeCancellationTokenSource;
+
+export class VscodeTextEdit {
+  VscodeRange range;
+  string newText;
+  init(JsValue range, JsValue newText) {
+    if (!isNil(range) && !isNil(range.start) && !isNil(range.end)) {
+      this.range = new VscodeRange(range.start, range.end, globalThis.undefined, globalThis.undefined);
+    } else {
+      this.range = new VscodeRange(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue);
+    }
+    this.newText = asStr(newText);
+  }
+}
+export constructor VscodeTextEdit;
+
+class WorkspaceEditEntry {
+  JsValue uri;
+  VscodeTextEdit[] edits = [];
+  init(JsValue uri) {
+    this.uri = uri;
+  }
+}
+
+export class VscodeWorkspaceEdit {
+  Map<string, WorkspaceEditEntry> _edits = new Map();
+  init() {
+    VscodeWorkspaceEdit self = this;
+    defineReadonly(this as JsValue, "size", () => self._edits.size as JsValue);
+  }
+  WorkspaceEditEntry _entry(JsValue uri) {
+    string k = uriToKey(uri);
+    WorkspaceEditEntry? existing = this._edits.get(k);
+    if (existing != null) {
+      return existing;
+    }
+    WorkspaceEditEntry fresh = new WorkspaceEditEntry(uri);
+    this._edits.set(k, fresh);
+    return fresh;
+  }
+  void replace(JsValue uri, JsValue range, JsValue newText) {
+    this._entry(uri).edits.push(new VscodeTextEdit(range, newText));
+  }
+  void insert(JsValue uri, JsValue position, JsValue newText) {
+    VscodeRange r = new VscodeRange(position, position, globalThis.undefined, globalThis.undefined);
+    this._entry(uri).edits.push(new VscodeTextEdit(r as JsValue, newText));
+  }
+  void delete(JsValue uri, JsValue range) {
+    this._entry(uri).edits.push(new VscodeTextEdit(range, "" as JsValue));
+  }
+  void set(JsValue uri, JsValue edits) {
+    string k = uriToKey(uri);
+    if (isNil(edits)) {
+      this._edits.delete(k);
+      return;
+    }
+    WorkspaceEditEntry e = new WorkspaceEditEntry(uri);
+    for (JsValue ed of toArr(edits)) {
+      e.edits.push(new VscodeTextEdit(ed.range, ed.newText));
+    }
+    this._edits.set(k, e);
+  }
+  bool has(JsValue uri) {
+    return this._edits.has(uriToKey(uri));
+  }
+  JsValue get(JsValue uri) {
+    WorkspaceEditEntry? e = this._edits.get(uriToKey(uri));
+    if (e == null) {
+      JsValue[] empty = [];
+      return empty as JsValue;
+    }
+    return e.edits as JsValue;
+  }
+  JsValue entries() {
+    JsValue[] out = [];
+    for (string k, WorkspaceEditEntry e of this._edits) {
+      JsValue[] pair = [e.uri, e.edits as JsValue];
+      out.push(pair as JsValue);
+    }
+    return out as JsValue;
+  }
+}
+export constructor VscodeWorkspaceEdit;
+
+// ---- TextDocument & TextEditor -------------------------------------------------------------
+
+string guessLanguageId(string filePath) {
+  string lower = filePath.toLowerCase();
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) { return "typescript"; }
+  if (lower.endsWith(".tsx")) { return "typescriptreact"; }
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) { return "javascript"; }
+  if (lower.endsWith(".jsx")) { return "javascriptreact"; }
+  if (lower.endsWith(".json")) { return "json"; }
+  if (lower.endsWith(".jsonc")) { return "jsonc"; }
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) { return "markdown"; }
+  if (lower.endsWith(".py")) { return "python"; }
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) { return "html"; }
+  if (lower.endsWith(".css")) { return "css"; }
+  if (lower.endsWith(".rs")) { return "rust"; }
+  if (lower.endsWith(".go")) { return "go"; }
+  if (lower.endsWith(".lil")) { return "lilscript"; }
+  return "plaintext";
+}
+
+export class ExtTextDocument {
+  VscodeUri uri;
+  string fileName;
+  bool isUntitled = false;
+  string languageId;
+  int version = 1;
+  bool isDirty = false;
+  bool isClosed = false;
+  int eol = 1;
+  string _text = "";
+  string[] _lines = [""];
+  int lineCount = 1;
+
+  init(string filePath, string languageId, string text, int version, bool isDirty) {
+    this.uri = uriFile(filePath);
+    this.fileName = filePath;
+    this.languageId = if (languageId.length > 0) { languageId } else { guessLanguageId(filePath) };
+    this.version = if (version > 0) { version } else { 1 };
+    this.isDirty = isDirty;
+    this._setText(text);
+  }
+
+  void _setText(string text) {
+    this._text = text;
+    this.eol = if (text.indexOf("\r\n") >= 0) { 2 } else { 1 };
+    string norm = text.split("\r\n").join("\n");
+    this._lines = norm.split("\n");
+    this.lineCount = this._lines.length;
+  }
+
+  string getText(JsValue range) {
+    if (isNil(range)) {
+      return this._text;
+    }
+    int startOff = this.offsetAt(range.start);
+    int endOff = this.offsetAt(range.end);
+    if (endOff < startOff) {
+      int tmp = startOff;
+      startOff = endOff;
+      endOff = tmp;
+    }
+    return this._text.slice(startOff, endOff);
+  }
+
+  JsValue lineAt(JsValue lineOrPos) {
+    int lineNum = 0;
+    if (!isNil(lineOrPos) && typeof lineOrPos == "object") {
+      lineNum = asInt(lineOrPos.line, 0);
+    } else {
+      lineNum = asInt(lineOrPos, 0);
+    }
+    if (lineNum < 0) { lineNum = 0; }
+    if (lineNum >= this._lines.length) { lineNum = this._lines.length - 1; }
+    string txt = this._lines[lineNum];
+    int firstNonWs = 0;
+    while (firstNonWs < txt.length) {
+      int ch = txt.charCodeAt(firstNonWs);
+      if (ch != 32 && ch != 9) {
+        break;
+      }
+      firstNonWs = firstNonWs + 1;
+    }
+    VscodeRange r = new VscodeRange(lineNum as JsValue, 0 as JsValue, lineNum as JsValue, txt.length as JsValue);
+    VscodeRange rBreak = if (lineNum + 1 < this._lines.length) {
+      new VscodeRange(lineNum as JsValue, 0 as JsValue, (lineNum + 1) as JsValue, 0 as JsValue)
+    } else {
+      r
+    };
+    return object {
+      lineNumber: lineNum,
+      text: txt,
+      range: r as JsValue,
+      rangeIncludingLineBreak: rBreak as JsValue,
+      firstNonWhitespaceCharacterIndex: firstNonWs,
+      isEmptyOrWhitespace: firstNonWs == txt.length
+    };
+  }
+
+  int offsetAt(JsValue pos) {
+    VscodePosition p = this.validatePosition(pos);
+    int offset = 0;
+    int eolLen = if (this.eol == 2) { 2 } else { 1 };
+    for (int i = 0; i < p.line; i++) {
+      offset = offset + this._lines[i].length + eolLen;
+    }
+    return offset + p.character;
+  }
+
+  VscodePosition positionAt(JsValue offsetVal) {
+    int offset = asInt(offsetVal, 0);
+    if (offset < 0) { offset = 0; }
+    int eolLen = if (this.eol == 2) { 2 } else { 1 };
+    int cur = 0;
+    for (int i = 0; i < this._lines.length; i++) {
+      int len = this._lines[i].length;
+      if (offset <= cur + len) {
+        return new VscodePosition(i as JsValue, (offset - cur) as JsValue);
+      }
+      cur = cur + len + eolLen;
+    }
+    int last = this._lines.length - 1;
+    return new VscodePosition(last as JsValue, this._lines[last].length as JsValue);
+  }
+
+  VscodePosition validatePosition(JsValue pos) {
+    VscodePosition p = toPosition(pos);
+    int l = p.line;
+    if (l < 0) { l = 0; }
+    if (l >= this._lines.length) { l = this._lines.length - 1; }
+    int c = p.character;
+    if (c < 0) { c = 0; }
+    int maxC = this._lines[l].length;
+    if (c > maxC) { c = maxC; }
+    return new VscodePosition(l as JsValue, c as JsValue);
+  }
+
+  VscodeRange validateRange(JsValue range) {
+    VscodePosition s = this.validatePosition(range.start);
+    VscodePosition e = this.validatePosition(range.end);
+    return new VscodeRange(s as JsValue, e as JsValue, globalThis.undefined, globalThis.undefined);
+  }
+
+  JsValue getWordRangeAtPosition(JsValue pos, JsValue regex) {
+    VscodePosition p = this.validatePosition(pos);
+    string line = this._lines[p.line];
+    int start = p.character;
+    int end = p.character;
+    Regex wordRe = new Regex("[A-Za-z0-9_$]", "");
+    while (start > 0 && wordRe.test(line.slice(start - 1, start))) {
+      start = start - 1;
+    }
+    while (end < line.length && wordRe.test(line.slice(end, end + 1))) {
+      end = end + 1;
+    }
+    if (start == end) {
+      return globalThis.undefined;
+    }
+    return (new VscodeRange(p.line as JsValue, start as JsValue, p.line as JsValue, end as JsValue)) as JsValue;
+  }
+
+  JsValue save() {
+    try {
+      nodeFs.writeFileSync(this.fileName, this._text, "utf8");
+      this.isDirty = false;
+      return JS_Promise.resolve(true as JsValue);
+    } catch (auto e) {
+      return JS_Promise.resolve(false as JsValue);
+    }
+  }
+}
+export constructor ExtTextDocument;
+
+export class ExtTextEditor {
+  ExtTextDocument document;
+  VscodeSelection selection;
+  VscodeSelection[] selections;
+  VscodeRange[] visibleRanges;
+  JsValue options;
+  int viewColumn = 1;
+
+  init(ExtTextDocument doc, VscodeSelection sel) {
+    this.document = doc;
+    this.selection = sel;
+    this.selections = [sel];
+    VscodeRange full = new VscodeRange(0 as JsValue, 0 as JsValue, (doc.lineCount - 1) as JsValue, 0 as JsValue);
+    this.visibleRanges = [full];
+    this.options = object { tabSize: 2, insertSpaces: true };
+  }
+
+  JsValue edit(JsValue callback) {
+    VscodeTextEdit[] collected = [];
+    JsValue builder = object {
+      replace: (JsValue loc, JsValue val) => {
+        collected.push(new VscodeTextEdit(loc, val));
+      },
+      insert: (JsValue pos, JsValue val) => {
+        VscodeRange r = new VscodeRange(pos, pos, globalThis.undefined, globalThis.undefined);
+        collected.push(new VscodeTextEdit(r as JsValue, val));
+      },
+      delete: (JsValue loc) => {
+        collected.push(new VscodeTextEdit(loc, "" as JsValue));
+      },
+      setEndOfLine: (JsValue eol) => {}
+    };
+    if (typeof callback == "function") {
+      callback(builder);
+    }
+    if (collected.length > 0) {
+      applyTextEditsToDoc(this.document, collected);
+    }
+    return JS_Promise.resolve(true as JsValue);
+  }
+
+  JsValue insertSnippet(JsValue snippet, JsValue location) {
+    return JS_Promise.resolve(true as JsValue);
+  }
+  void setDecorations(JsValue decorationType, JsValue rangesOrOptions) {}
+  void revealRange(JsValue range, JsValue revealType) {}
+  void show(JsValue column) {}
+  void hide() {}
+}
+export constructor ExtTextEditor;
+
+void applyTextEditsToDoc(ExtTextDocument doc, VscodeTextEdit[] edits) {
+  // Apply from last offset to first so earlier offsets stay valid.
+  string text = doc.getText(globalThis.undefined);
+  // Insertion sort edits by start offset descending.
+  VscodeTextEdit[] ordered = edits.slice(0);
+  for (int i = 1; i < ordered.length; i++) {
+    VscodeTextEdit cur = ordered[i];
+    int curOff = doc.offsetAt(cur.range.start as JsValue);
+    int j = i - 1;
+    while (j >= 0 && doc.offsetAt(ordered[j].range.start as JsValue) < curOff) {
+      ordered[j + 1] = ordered[j];
+      j = j - 1;
+    }
+    ordered[j + 1] = cur;
+  }
+  for (VscodeTextEdit ed of ordered) {
+    int s = doc.offsetAt(ed.range.start as JsValue);
+    int e = doc.offsetAt(ed.range.end as JsValue);
+    text = text.slice(0, s) + ed.newText + text.slice(e);
+  }
+  doc._setText(text);
+  doc.version = doc.version + 1;
+  doc.isDirty = true;
+}
+
+// ---- Workspace & Window State --------------------------------------------------------------
+
+class CommandEntry {
+  string id;
+  JsValue callback;
+  JsValue thisArg;
+  init(string id, JsValue callback, JsValue thisArg) {
+    this.id = id;
+    this.callback = callback;
+    this.thisArg = thisArg;
+  }
+}
+
+export class ExtStatusBarItem {
+  string id;
+  string _name = "";
+  int alignment;
+  float priority;
+  string _text = "";
+  string _tooltip = "";
+  JsValue _command = globalThis.undefined;
+  JsValue _color = globalThis.undefined;
+  JsValue _backgroundColor = globalThis.undefined;
+  bool _visible = false;
+  bool _disposed = false;
+  (func(string)->void)? _onDispose = null;
+
+  init(string id, int alignment, float priority) {
+    this.id = id;
+    this.alignment = alignment;
+    this.priority = priority;
+    ExtStatusBarItem self = this;
+    defineAccessor(this as JsValue, "text", () => self._text as JsValue, (JsValue v) => {
+      self._text = asStr(v);
+      self.syncIfVisible();
+    });
+    defineAccessor(this as JsValue, "tooltip", () => self._tooltip as JsValue, (JsValue v) => {
+      if (!isNil(v) && typeof v == "object" && v.value is string) {
+        self._tooltip = v.value as string;
+      } else {
+        self._tooltip = asStr(v);
+      }
+      self.syncIfVisible();
+    });
+    defineAccessor(this as JsValue, "command", () => self._command, (JsValue v) => {
+      self._command = v;
+      self.syncIfVisible();
+    });
+    defineAccessor(this as JsValue, "name", () => self._name as JsValue, (JsValue v) => {
+      self._name = asStr(v);
+      self.syncIfVisible();
+    });
+    defineAccessor(this as JsValue, "color", () => self._color, (JsValue v) => {
+      self._color = v;
+      self.syncIfVisible();
+    });
+    defineAccessor(this as JsValue, "backgroundColor", () => self._backgroundColor, (JsValue v) => {
+      self._backgroundColor = v;
+      self.syncIfVisible();
+    });
+  }
+
+  string commandId() {
+    if (this._command is string) {
+      return this._command as string;
+    }
+    if (!isNil(this._command) && typeof this._command == "object" && this._command.command is string) {
+      return this._command.command as string;
+    }
+    return "";
+  }
+
+  void sendUpdate() {
+    if (this._disposed) {
+      return;
+    }
+    sendToHost(object {
+      type: "statusBar.update",
+      id: this.id,
+      name: this._name,
+      text: this._text,
+      tooltip: this._tooltip,
+      command: this.commandId(),
+      alignment: this.alignment,
+      priority: this.priority,
+      visible: this._visible
+    });
+  }
+
+  void syncIfVisible() {
+    if (this._visible && !this._disposed) {
+      this.sendUpdate();
+    }
+  }
+
+  void show() {
+    if (this._disposed) {
+      return;
+    }
+    this._visible = true;
+    this.sendUpdate();
+  }
+
+  void hide() {
+    if (this._disposed) {
+      return;
+    }
+    this._visible = false;
+    this.sendUpdate();
+  }
+
+  void dispose() {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    this._visible = false;
+    (func(string)->void)? cb = this._onDispose;
+    if (cb != null) {
+      func(string)->void fn = cb as JsValue as func(string)->void;
+      fn(this.id);
+    }
+    sendToHost(object { type: "statusBar.dispose", id: this.id });
+  }
+}
+export constructor ExtStatusBarItem;
+
+export class ExtOutputChannel {
+  string name;
+  bool _disposed = false;
+  init(string name) {
+    this.name = name;
+  }
+  void append(JsValue value) {
+    if (this._disposed) { return; }
+    sendToHost(object { type: "output.append", channel: this.name, text: asStr(value) });
+  }
+  void appendLine(JsValue value) {
+    if (this._disposed) { return; }
+    sendToHost(object { type: "output.append", channel: this.name, text: asStr(value) + "\n" });
+  }
+  void replace(JsValue value) {
+    if (this._disposed) { return; }
+    sendToHost(object { type: "output.replace", channel: this.name, text: asStr(value) });
+  }
+  void clear() {
+    if (this._disposed) { return; }
+    sendToHost(object { type: "output.clear", channel: this.name });
+  }
+  void show(JsValue preserveFocus) {
+    if (this._disposed) { return; }
+    sendToHost(object { type: "output.show", channel: this.name, preserveFocus: preserveFocus.truthy() });
+  }
+  void hide() {
+    if (this._disposed) { return; }
+    sendToHost(object { type: "output.hide", channel: this.name });
+  }
+  void dispose() {
+    if (this._disposed) { return; }
+    this._disposed = true;
+    sendToHost(object { type: "output.dispose", channel: this.name });
+  }
+}
+export constructor ExtOutputChannel;
+
+export class ExtWebviewPanel {
+  string _id;
+  string viewType;
+  string _title;
+  string _html = "";
+  int viewColumn;
+  bool active = true;
+  bool visible = true;
+  bool _disposed = false;
+  (func(string)->void)? _onRemove = null;
+  JsValue options;
+  JsValue webview;
+  VscodeEventEmitter _msgEmitter = new VscodeEventEmitter();
+  VscodeEventEmitter _disposeEmitter = new VscodeEventEmitter();
+  VscodeEventEmitter _viewStateEmitter = new VscodeEventEmitter();
+  JsValue onDidDispose;
+  JsValue onDidChangeViewState;
+
+  init(string id, string viewType, string title, int viewColumn, JsValue options) {
+    this._id = id;
+    this.viewType = viewType;
+    this._title = title;
+    this.viewColumn = viewColumn;
+    this.options = if (!isNil(options)) { options } else { object {} };
+    this.onDidDispose = this._disposeEmitter.event;
+    this.onDidChangeViewState = this._viewStateEmitter.event;
+
+    ExtWebviewPanel self = this;
+    JsValue wv = object {
+      options: this.options,
+      cspSource: "vscode-file:",
+      asWebviewUri: (JsValue localResource) => localResource,
+      postMessage: (JsValue msg) => {
+        if (!self._disposed) {
+          sendToHost(object { type: "webview.postMessage", id: self._id, data: msg });
+        }
+        return JS_Promise.resolve(!self._disposed as JsValue);
+      },
+      onDidReceiveMessage: this._msgEmitter.event
+    };
+    defineAccessor(wv, "html", () => self._html as JsValue, (JsValue v) => {
+      self._html = asStr(v);
+      if (!self._disposed) {
+        sendToHost(object { type: "webview.html", id: self._id, html: self._html });
+      }
+    });
+    this.webview = wv;
+
+    defineAccessor(this as JsValue, "title", () => self._title as JsValue, (JsValue v) => {
+      self._title = asStr(v);
+      if (!self._disposed) {
+        sendToHost(object { type: "webview.title", id: self._id, title: self._title });
+      }
+    });
+  }
+
+  void _handleIncomingMessage(JsValue data) {
+    if (!this._disposed) {
+      this._msgEmitter.fire(data);
+    }
+  }
+
+  void _handleRemoteDispose() {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    this.active = false;
+    this.visible = false;
+    (func(string)->void)? cb = this._onRemove;
+    if (cb != null) {
+      func(string)->void fn = cb as JsValue as func(string)->void;
+      fn(this._id);
+    }
+    this._disposeEmitter.fire(globalThis.undefined);
+    this._msgEmitter.dispose();
+    this._disposeEmitter.dispose();
+    this._viewStateEmitter.dispose();
+  }
+
+  void reveal(JsValue viewColumn, JsValue preserveFocus) {
+    if (this._disposed) { return; }
+    int col = asInt(viewColumn, this.viewColumn);
+    this.viewColumn = col;
+    sendToHost(object { type: "webview.reveal", id: this._id, viewColumn: col, preserveFocus: preserveFocus.truthy() });
+  }
+
+  void dispose() {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    this.active = false;
+    this.visible = false;
+    (func(string)->void)? cb = this._onRemove;
+    if (cb != null) {
+      func(string)->void fn = cb as JsValue as func(string)->void;
+      fn(this._id);
+    }
+    sendToHost(object { type: "webview.dispose", id: this._id });
+    this._disposeEmitter.fire(globalThis.undefined);
+    this._msgEmitter.dispose();
+    this._disposeEmitter.dispose();
+    this._viewStateEmitter.dispose();
+  }
+}
+export constructor ExtWebviewPanel;
+
+JsValue serializeDiagnostic(JsValue d) {
+  int sl = 0;
+  int sc = 0;
+  int el = 0;
+  int ec = 0;
+  if (!isNil(d.range)) {
+    if (!isNil(d.range.start)) {
+      sl = asInt(d.range.start.line, 0);
+      sc = asInt(d.range.start.character, 0);
+    }
+    if (!isNil(d.range.end)) {
+      el = asInt(d.range.end.line, sl);
+      ec = asInt(d.range.end.character, sc);
+    }
+  }
+  string codeStr = "";
+  if (d.code is string) {
+    codeStr = d.code as string;
+  } else if (typeof d.code == "number") {
+    codeStr = asStr(d.code);
+  } else if (!isNil(d.code) && typeof d.code == "object" && !isNil(d.code.value)) {
+    codeStr = asStr(d.code.value);
+  }
+  return object {
+    message: asStr(d.message),
+    severity: asInt(d.severity, 0),
+    source: if (d.source is string) { d.source as string } else { "" },
+    code: codeStr,
+    startLine: sl,
+    startCharacter: sc,
+    endLine: el,
+    endCharacter: ec
+  };
+}
+
+export class ExtDiagnosticCollection {
+  string name;
+  Map<string, JsValue> _uris = new Map();
+  Map<string, JsValue[]> _diags = new Map();
+  bool _disposed = false;
+  (func(string)->void)? _onRemove = null;
+
+  init(string name) {
+    this.name = name;
+  }
+
+  void _setOne(JsValue uri, JsValue diags) {
+    string res = uriToFsPath(uri);
+    if (res.length == 0) {
+      res = uriToKey(uri);
+    }
+    if (isNil(diags)) {
+      this._uris.delete(res);
+      this._diags.delete(res);
+      JsValue[] empty = [];
+      sendToHost(object { type: "diagnostics.set", owner: this.name, resource: res, diagnostics: empty as JsValue });
+      return;
+    }
+    JsValue[] raw = toArr(diags);
+    this._uris.set(res, uri);
+    this._diags.set(res, raw);
+    JsValue[] serialized = [];
+    for (JsValue d of raw) {
+      if (!isNil(d)) {
+        serialized.push(serializeDiagnostic(d));
+      }
+    }
+    sendToHost(object { type: "diagnostics.set", owner: this.name, resource: res, diagnostics: serialized as JsValue });
+  }
+
+  void set(JsValue uriOrEntries, JsValue diags) {
+    if (this._disposed) { return; }
+    if (isArr(uriOrEntries)) {
+      for (JsValue entry of toArr(uriOrEntries)) {
+        if (isArr(entry)) {
+          this._setOne(entry[0], entry[1]);
+        }
+      }
+    } else if (!isNil(uriOrEntries)) {
+      this._setOne(uriOrEntries, diags);
+    }
+  }
+
+  void delete(JsValue uri) {
+    if (this._disposed) { return; }
+    this._setOne(uri, globalThis.undefined);
+  }
+
+  void clear() {
+    if (this._disposed) { return; }
+    this._uris = new Map();
+    this._diags = new Map();
+    JsValue[] empty = [];
+    sendToHost(object { type: "diagnostics.set", owner: this.name, resource: "", diagnostics: empty as JsValue });
+  }
+
+  JsValue get(JsValue uri) {
+    string res = uriToFsPath(uri);
+    if (res.length == 0) { res = uriToKey(uri); }
+    JsValue[]? list = this._diags.get(res);
+    if (list == null) {
+      return globalThis.undefined;
+    }
+    return list as JsValue;
+  }
+
+  bool has(JsValue uri) {
+    string res = uriToFsPath(uri);
+    if (res.length == 0) { res = uriToKey(uri); }
+    return this._diags.has(res);
+  }
+
+  void forEach(JsValue cb, JsValue thisArg) {
+    if (typeof cb != "function") { return; }
+    for (string res, JsValue[] list of this._diags) {
+      JsValue? u = this._uris.get(res);
+      JsValue uriVal = if (u != null) { u } else { uriFile(res) as JsValue };
+      cb.call(thisArg, uriVal, list as JsValue, this as JsValue);
+    }
+  }
+
+  void dispose() {
+    if (this._disposed) { return; }
+    this.clear();
+    this._disposed = true;
+    (func(string)->void)? cb = this._onRemove;
+    if (cb != null) {
+      func(string)->void fn = cb as JsValue as func(string)->void;
+      fn(this.name);
+    }
+  }
+}
+export constructor ExtDiagnosticCollection;
+
+export class ExtMemento {
+  Map<string, JsValue> _store = new Map();
+  string[] keys() {
+    string[] out = [];
+    for (string k, JsValue v of this._store) {
+      out.push(k);
+    }
+    return out;
+  }
+  JsValue get(JsValue key, JsValue defaultValue) {
+    string k = asStr(key);
+    if (this._store.has(k)) {
+      JsValue? v = this._store.get(k);
+      if (v != null) {
+        return v;
+      }
+    }
+    return defaultValue;
+  }
+  JsValue update(JsValue key, JsValue value) {
+    string k = asStr(key);
+    if (JS.strictEqual(value, globalThis.undefined)) {
+      this._store.delete(k);
+    } else {
+      this._store.set(k, value);
+    }
+    return JS_Promise.resolve(globalThis.undefined);
+  }
+  void setKeysForSync(JsValue keys) {}
+}
+export constructor ExtMemento;
+
+export class ExtTerminal {
+  int _id;
+  string name;
+  JsValue creationOptions;
+  JsValue processId;
+  bool _disposed = false;
+  init(int id, string name, JsValue opts) {
+    this._id = id;
+    this.name = name;
+    this.creationOptions = opts;
+    this.processId = JS_Promise.resolve(globalThis.undefined);
+  }
+  void sendText(JsValue text, JsValue addNewLine) {
+    if (this._disposed) { return; }
+    bool nl = if (isDefined(addNewLine)) { addNewLine.truthy() } else { true };
+    sendToHost(object { type: "terminal.sendText", id: this._id, text: asStr(text), addNewLine: nl });
+  }
+  void show(JsValue preserveFocus) {
+    if (this._disposed) { return; }
+    sendToHost(object { type: "terminal.show", id: this._id, preserveFocus: preserveFocus.truthy() });
+  }
+  void hide() {}
+  void dispose() {
+    if (this._disposed) { return; }
+    this._disposed = true;
+    sendToHost(object { type: "terminal.dispose", id: this._id });
+  }
+}
+export constructor ExtTerminal;
+
+class TreeProviderRecord {
+  string viewId;
+  JsValue provider;
+  Map<string, JsValue> elements = new Map();
+  init(string viewId, JsValue provider) {
+    this.viewId = viewId;
+    this.provider = provider;
+  }
+}
+
+export class ExtTreeView {
+  string _viewId;
+  string title = "";
+  string description = "";
+  string message = "";
+  bool visible = true;
+  JsValue[] selection = [];
+  VscodeEventEmitter _expand = new VscodeEventEmitter();
+  VscodeEventEmitter _collapse = new VscodeEventEmitter();
+  VscodeEventEmitter _select = new VscodeEventEmitter();
+  VscodeEventEmitter _vis = new VscodeEventEmitter();
+  JsValue onDidExpandElement;
+  JsValue onDidCollapseElement;
+  JsValue onDidChangeSelection;
+  JsValue onDidChangeVisibility;
+  JsValue _regDispose;
+
+  init(string viewId, JsValue regDispose) {
+    this._viewId = viewId;
+    this._regDispose = regDispose;
+    this.onDidExpandElement = this._expand.event;
+    this.onDidCollapseElement = this._collapse.event;
+    this.onDidChangeSelection = this._select.event;
+    this.onDidChangeVisibility = this._vis.event;
+  }
+  JsValue reveal(JsValue element, JsValue options) {
+    return JS_Promise.resolve(globalThis.undefined);
+  }
+  void dispose() {
+    if (!isNil(this._regDispose) && typeof this._regDispose.dispose == "function") {
+      this._regDispose.dispose();
+    }
+    this._expand.dispose();
+    this._collapse.dispose();
+    this._select.dispose();
+    this._vis.dispose();
+  }
+}
+export constructor ExtTreeView;
+
+export class ExtConfiguration {
+  string _section;
+  init(string section) {
+    this._section = section;
+  }
+  string _fullKey(string key) {
+    if (this._section.length == 0) {
+      return key;
+    }
+    if (key.length == 0) {
+      return this._section;
+    }
+    return this._section + "." + key;
+  }
+  JsValue _lookup(string fullKey) {
+    JsValue direct = hostState.configValues[fullKey];
+    if (isDefined(direct)) {
+      return direct;
+    }
+    // Check nested path traversal
+    string[] parts = fullKey.split(".");
+    JsValue cur = hostState.configValues;
+    for (string p of parts) {
+      if (isNil(cur) || typeof cur != "object") {
+        return globalThis.undefined;
+      }
+      cur = cur[p];
+    }
+    return cur;
+  }
+  JsValue get(JsValue key, JsValue defaultValue) {
+    string fk = this._fullKey(asStr(key));
+    JsValue v = this._lookup(fk);
+    if (isDefined(v)) {
+      return v;
+    }
+    return defaultValue;
+  }
+  bool has(JsValue key) {
+    string fk = this._fullKey(asStr(key));
+    return isDefined(this._lookup(fk));
+  }
+  JsValue inspect(JsValue key) {
+    string fk = this._fullKey(asStr(key));
+    JsValue v = this._lookup(fk);
+    return object {
+      key: fk,
+      defaultValue: globalThis.undefined,
+      globalValue: v,
+      workspaceValue: globalThis.undefined,
+      workspaceFolderValue: globalThis.undefined
+    };
+  }
+  JsValue update(JsValue key, JsValue value, JsValue configurationTarget) {
+    string fk = this._fullKey(asStr(key));
+    int target = asInt(configurationTarget, 1);
+    JS.set(hostState.configValues, fk, value);
+    return requestHost(object {
+      type: "config.update",
+      key: fk,
+      value: value,
+      target: target
+    });
+  }
+}
+export constructor ExtConfiguration;
+
+// ---- Registries & Global Events ------------------------------------------------------------
+
+Map<string, CommandEntry> registeredCommands = new Map();
+Map<string, ExtStatusBarItem> statusBarItems = new Map();
+Map<string, ExtWebviewPanel> webviewPanels = new Map();
+Map<string, ExtDiagnosticCollection> diagnosticCollections = new Map();
+Map<string, TreeProviderRecord> treeProviders = new Map();
+Map<string, ExtTextDocument> openDocuments = new Map();
+ExtTextEditor? currentActiveEditor = null;
+ExtTextEditor[] currentVisibleEditors = [];
+JsValue[] languageProviders = [];
+
+VscodeEventEmitter onDidOpenDocEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidChangeDocEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidSaveDocEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidCloseDocEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidChangeConfigEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidChangeActiveEditorEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidChangeVisibleEditorsEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidChangeSelectionEmitter = new VscodeEventEmitter();
+VscodeEventEmitter onDidChangeExtensionsEmitter = new VscodeEventEmitter();
+
+// ---- Extension Registry & Lazy Activation --------------------------------------------------
+
+class ExtRecord {
+  string id;
+  string extPath;
+  JsValue manifest;
+  bool isBuiltin;
+  bool isActive = false;
+  bool activating = false;
+  JsValue exports = globalThis.undefined;
+  JsValue? activatePromise = null;
+  JsValue[] subscriptions = [];
+  string[] activationEvents = [];
+  JsValue? moduleExports = null;
+  JsValue wrapper = object {};
+
+  init(string id, string extPath, JsValue manifest, bool isBuiltin) {
+    this.id = id;
+    this.extPath = extPath;
+    this.manifest = manifest;
+    this.isBuiltin = isBuiltin;
+  }
+}
+
+ExtRecord[] discoveredExts = [];
+Map<string, ExtRecord> extById = new Map();
+
+void collectActivationEvents(ExtRecord rec) {
+  JsValue m = rec.manifest;
+  if (isArr(m.activationEvents)) {
+    for (JsValue ev of toArr(m.activationEvents)) {
+      string s = asStr(ev);
+      if (s.length > 0 && rec.activationEvents.indexOf(s) < 0) {
+        rec.activationEvents.push(s);
+      }
+    }
+  }
+  // Implicit activation events (VS Code >= 1.74): contributed commands and views.
+  if (!isNil(m.contributes) && typeof m.contributes == "object") {
+    JsValue cmds = m.contributes.commands;
+    if (isArr(cmds)) {
+      for (JsValue c of toArr(cmds)) {
+        if (!isNil(c) && c.command is string) {
+          string ev = "onCommand:" + (c.command as string);
+          if (rec.activationEvents.indexOf(ev) < 0) {
+            rec.activationEvents.push(ev);
+          }
+        }
+      }
+    }
+    JsValue views = m.contributes.views;
+    if (!isNil(views) && typeof views == "object") {
+      for (string containerKey of objKeys(views)) {
+        for (JsValue v of toArr(views[containerKey])) {
+          if (!isNil(v) && v.id is string) {
+            string ev = "onView:" + (v.id as string);
+            if (rec.activationEvents.indexOf(ev) < 0) {
+              rec.activationEvents.push(ev);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+JsValue buildExtensionWrapper(ExtRecord rec) {
+  JsValue w = object {
+    id: rec.id,
+    extensionUri: uriFile(rec.extPath) as JsValue,
+    extensionPath: rec.extPath,
+    packageJSON: rec.manifest,
+    extensionKind: 1,
+    activate: () => activateExtension(rec)
+  };
+  defineReadonly(w, "isActive", () => rec.isActive as JsValue);
+  defineReadonly(w, "exports", () => rec.exports);
+  rec.wrapper = w;
+  return w;
+}
+
+Map<string, bool> loadDisabledIds(string userDir) {
+  Map<string, bool> out = new Map();
+  if (userDir.length == 0) {
+    return out;
+  }
+  string p = nodePath.join(userDir, "disabled.json") as string;
+  try {
+    if (nodeFs.existsSync(p) as JsValue as bool) {
+      JsValue parsed = JS_JSON.parse(nodeFs.readFileSync(p, "utf8") as string);
+      for (JsValue item of toArr(parsed)) {
+        string id = asStr(item).toLowerCase();
+        if (id.length > 0) {
+          out.set(id, true);
+        }
+      }
+    }
+  } catch (auto e) {
+  }
+  return out;
+}
+
+void scanExtensionsDir(string dir, bool isBuiltin, Map<string, bool> disabled) {
+  if (dir.length == 0) {
+    return;
+  }
+  try {
+    if (!(nodeFs.existsSync(dir) as JsValue as bool)) {
+      return;
+    }
+    JsValue entries = nodeFs.readdirSync(dir, object { withFileTypes: true });
+    int n = entries.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue d = entries[i];
+      if (!(d.isDirectory() as JsValue as bool)) {
+        continue;
+      }
+      string dname = d.name as string;
+      if (dname.startsWith(".")) {
+        continue;
+      }
+      string extPath = nodePath.join(dir, dname) as string;
+      string pj = nodePath.join(extPath, "package.json") as string;
+      if (!(nodeFs.existsSync(pj) as JsValue as bool)) {
+        continue;
+      }
+      try {
+        JsValue manifest = JS_JSON.parse(nodeFs.readFileSync(pj, "utf8") as string);
+        string pub = if (manifest.publisher is string) { manifest.publisher as string } else { "" };
+        string name = if (manifest.name is string) { manifest.name as string } else { dname };
+        string id = if (pub.length > 0) { pub + "." + name } else { name };
+        string lowerId = id.toLowerCase();
+        if (disabled.has(lowerId)) {
+          continue;
+        }
+        if (extById.has(lowerId)) {
+          continue;
+        }
+        ExtRecord rec = new ExtRecord(id, extPath, manifest, isBuiltin);
+        collectActivationEvents(rec);
+        buildExtensionWrapper(rec);
+        extById.set(lowerId, rec);
+        discoveredExts.push(rec);
+      } catch (auto e) {
+        globalThis.console.error("[extHost] Failed to load manifest at " + pj + ":", e);
+      }
+    }
+  } catch (auto e) {
+  }
+}
+
+void discoverExtensions() {
+  discoveredExts = [];
+  extById = new Map();
+  Map<string, bool> disabled = loadDisabledIds(hostState.userDir);
+  scanExtensionsDir(hostState.builtinDir, true, disabled);
+  if (hostState.appRoot.length > 0) {
+    string devBuiltin = nodePath.join(hostState.appRoot, "resources", "extensions") as string;
+    if (devBuiltin != hostState.builtinDir) {
+      scanExtensionsDir(devBuiltin, true, disabled);
+    }
+  }
+  scanExtensionsDir(hostState.userDir, false, disabled);
+}
+
+JsValue createExtensionContext(ExtRecord rec) {
+  string storageBase = if (hostState.userDir.length > 0) {
+    nodePath.join(nodePath.dirname(hostState.userDir) as string, "globalStorage", rec.id) as string
+  } else {
+    nodePath.join(rec.extPath, ".storage") as string
+  };
+  ExtMemento globalState = new ExtMemento();
+  ExtMemento workspaceState = new ExtMemento();
+  Map<string, string> secretStore = new Map();
+  VscodeEventEmitter secretChange = new VscodeEventEmitter();
+  JsValue secrets = object {
+    get: (JsValue k) => {
+      string? val = secretStore.get(asStr(k));
+      JsValue out = if (val != null) { val as JsValue } else { globalThis.undefined };
+      return JS_Promise.resolve(out);
+    },
+    store: (JsValue k, JsValue v) => {
+      string ks = asStr(k);
+      secretStore.set(ks, asStr(v));
+      secretChange.fire(object { key: ks });
+      return JS_Promise.resolve(globalThis.undefined);
+    },
+    delete: (JsValue k) => {
+      string ks = asStr(k);
+      secretStore.delete(ks);
+      secretChange.fire(object { key: ks });
+      return JS_Promise.resolve(globalThis.undefined);
+    },
+    onDidChange: secretChange.event
+  };
+  return object {
+    subscriptions: rec.subscriptions as JsValue,
+    extensionPath: rec.extPath,
+    extensionUri: uriFile(rec.extPath) as JsValue,
+    globalState: globalState as JsValue,
+    workspaceState: workspaceState as JsValue,
+    secrets: secrets,
+    extensionMode: 1,
+    storagePath: storageBase,
+    storageUri: uriFile(storageBase) as JsValue,
+    globalStoragePath: storageBase,
+    globalStorageUri: uriFile(storageBase) as JsValue,
+    logPath: storageBase,
+    logUri: uriFile(storageBase) as JsValue,
+    extension: rec.wrapper,
+    environmentVariableCollection: object {
+      persistent: true,
+      replace: (JsValue a, JsValue b) => {},
+      append: (JsValue a, JsValue b) => {},
+      prepend: (JsValue a, JsValue b) => {},
+      get: (JsValue a) => globalThis.undefined,
+      delete: (JsValue a) => {},
+      clear: () => {},
+      forEach: (JsValue cb) => {}
+    },
+    asAbsolutePath: (JsValue rel) => nodePath.join(rec.extPath, asStr(rel))
+  };
+}
+
+JsValue activateExtension(ExtRecord rec) {
+  if (rec.isActive) {
+    return JS_Promise.resolve(rec.exports);
+  }
+  JsValue? existing = rec.activatePromise;
+  if (existing != null) {
+    return existing;
+  }
+  rec.activating = true;
+  JsValue mainField = rec.manifest.main;
+  if (!(mainField is string) || mainField.length == 0) {
+    rec.activating = false;
+    rec.isActive = true;
+    sendToHost(object { type: "extActivated", id: rec.id });
+    return JS_Promise.resolve(globalThis.undefined);
+  }
+  string mainRel = mainField;
+  string mainPath = nodePath.resolve(rec.extPath, mainRel) as string;
+  if (!(nodeFs.existsSync(mainPath) as JsValue as bool)) {
+    string withJs = mainPath + ".js";
+    if (nodeFs.existsSync(withJs) as JsValue as bool) {
+      mainPath = withJs;
+    }
+  }
+  JsValue ctx = createExtensionContext(rec);
+  JsValue p = new JS_Promise((JsValue resolve, JsValue reject) => {
+    try {
+      bool isEsm = mainPath.endsWith(".mjs") || (rec.manifest.type is string && (rec.manifest.type as string) == "module" && !mainPath.endsWith(".cjs"));
+      JsValue modPromise = null as JsValue;
+      if (isEsm) {
+        // Dynamic ESM import via Function to stay valid in CJS output.
+        JsValue dynImport = new JS_Function("u", "return import(u);");
+        modPromise = dynImport(nodeUrl.pathToFileURL(mainPath).href);
+      } else {
+        modPromise = JS_Promise.resolve(require(mainPath));
+      }
+      modPromise.then((JsValue mod) => {
+        rec.moduleExports = mod;
+        if (!isNil(mod) && typeof mod.activate == "function") {
+          JsValue res = mod.activate(ctx);
+          return JS_Promise.resolve(res).then((JsValue api) => {
+            rec.exports = api;
+            rec.activating = false;
+            rec.isActive = true;
+            sendToHost(object { type: "extActivated", id: rec.id });
+            resolve(api);
+          }, (JsValue err) => {
+            rec.activating = false;
+            rec.activatePromise = null;
+            globalThis.console.error("[extHost] Error activating " + rec.id + ":", err);
+            reject(err);
+          });
+        }
+        rec.activating = false;
+        rec.isActive = true;
+        sendToHost(object { type: "extActivated", id: rec.id });
+        resolve(globalThis.undefined);
+      }, (JsValue err) => {
+        rec.activating = false;
+        rec.activatePromise = null;
+        globalThis.console.error("[extHost] Failed to require/import " + rec.id + " (" + mainPath + "):", err);
+        reject(err);
+      });
+    } catch (auto e) {
+      rec.activating = false;
+      rec.activatePromise = null;
+      globalThis.console.error("[extHost] Sync error activating " + rec.id + ":", e as JsValue);
+      reject(e as JsValue);
+    }
+  });
+  rec.activatePromise = p;
+  return p;
+}
+
+JsValue activateByEvent(string eventName) {
+  JsValue[] promises = [];
+  for (ExtRecord rec of discoveredExts) {
+    if (rec.isActive) {
+      continue;
+    }
+    bool matches = false;
+    for (string ev of rec.activationEvents) {
+      if (ev == eventName || ev == "*") {
+        matches = true;
+        break;
+      }
+      if (eventName == "onStartupFinished" && ev == "onStartupFinished") {
+        matches = true;
+        break;
+      }
+    }
+    if (matches) {
+      promises.push(activateExtension(rec).catch((JsValue _err) => globalThis.undefined));
+    }
+  }
+  if (promises.length == 0) {
+    return JS_Promise.resolve(globalThis.undefined);
+  }
+  return JS_Promise.all(promises as JsValue);
+}
+
+void sendManifestToHost() {
+  JsValue[] list = [];
+  for (ExtRecord rec of discoveredExts) {
+    JsValue m = rec.manifest;
+    string name = if (m.name is string) { m.name as string } else { rec.id };
+    string displayName = if (m.displayName is string) { m.displayName as string } else { name };
+    string publisher = if (m.publisher is string) { m.publisher as string } else { "" };
+    string version = if (m.version is string) { m.version as string } else { "0.0.0" };
+    string description = if (m.description is string) { m.description as string } else { "" };
+    JsValue contributes = if (!isNil(m.contributes)) { m.contributes } else { object {} };
+    list.push(object {
+      id: rec.id,
+      name: name,
+      displayName: displayName,
+      publisher: publisher,
+      version: version,
+      description: description,
+      path: rec.extPath,
+      isBuiltin: rec.isBuiltin,
+      isActive: rec.isActive,
+      activationEvents: rec.activationEvents as JsValue,
+      contributes: contributes
+    });
+  }
+  sendToHost(object { type: "manifest", extensions: list as JsValue });
+}
+
+void replayActiveStateToRenderer() {
+  for (string cmdId, CommandEntry _c of registeredCommands) {
+    sendToHost(object { type: "registerCommand", id: cmdId });
+  }
+  for (string sbId, ExtStatusBarItem item of statusBarItems) {
+    if (item._visible && !item._disposed) {
+      item.sendUpdate();
+    }
+  }
+  for (string viewId, TreeProviderRecord _tp of treeProviders) {
+    sendToHost(object { type: "treeView.register", viewId: viewId, title: viewId, containerId: "" });
+  }
+}
+
+// ---- `vscode` API Implementation -----------------------------------------------------------
+
+JsValue registerCommandImpl(string id, JsValue callback, JsValue thisArg) {
+  CommandEntry entry = new CommandEntry(id, callback, thisArg);
+  registeredCommands.set(id, entry);
+  sendToHost(object { type: "registerCommand", id: id });
+  return (new VscodeDisposable((() => {
+    CommandEntry? cur = registeredCommands.get(id);
+    if (cur != null && JS.strictEqual(cur as JsValue, entry as JsValue)) {
+      registeredCommands.delete(id);
+      sendToHost(object { type: "unregisterCommand", id: id });
+    }
+  }) as JsValue)) as JsValue;
+}
+
+JsValue executeCommandImpl(string id, JsValue[] cmdArgs) {
+  return activateByEvent("onCommand:" + id).then((JsValue _v) => {
+    CommandEntry? local = registeredCommands.get(id);
+    if (local != null) {
+      CommandEntry c = local;
+      try {
+        JsValue res = c.callback.apply(c.thisArg, cmdArgs as JsValue);
+        return JS_Promise.resolve(res);
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    }
+    return requestHost(object {
+      type: "executeCommand",
+      id: id,
+      args: cmdArgs as JsValue
+    });
+  });
+}
+
+JsValue showMessageImpl(string severity, JsValue[] args) {
+  if (args.length == 0) {
+    return JS_Promise.resolve(globalThis.undefined);
+  }
+  string message = asStr(args[0]);
+  bool modal = false;
+  string detail = "";
+  int startIdx = 1;
+  if (args.length > 1 && !isNil(args[1]) && typeof args[1] == "object" && !(args[1].title is string)) {
+    modal = args[1].modal.truthy();
+    detail = asStr(args[1].detail);
+    startIdx = 2;
+  }
+  string[] labels = [];
+  JsValue[] origItems = [];
+  for (int i = startIdx; i < args.length; i++) {
+    JsValue it = args[i];
+    if (isNil(it)) {
+      continue;
+    }
+    if (it is string) {
+      labels.push(it);
+      origItems.push(it);
+    } else if (typeof it == "object" && it.title is string) {
+      labels.push(it.title as string);
+      origItems.push(it);
+    }
+  }
+  return requestHost(object {
+    type: "showMessage",
+    severity: severity,
+    message: message,
+    items: labels as JsValue,
+    modal: modal,
+    detail: detail
+  }).then((JsValue chosen) => {
+    if (isNil(chosen)) {
+      return globalThis.undefined;
+    }
+    string chosenLabel = asStr(chosen);
+    for (int i = 0; i < labels.length; i++) {
+      if (labels[i] == chosenLabel) {
+        return origItems[i];
+      }
+    }
+    return chosen;
+  });
+}
+
+JsValue createStatusBarItemImpl(JsValue a, JsValue b, JsValue c) {
+  string id = "";
+  int alignment = 1;
+  float priority = 0.0;
+  if (a is string) {
+    id = a;
+    alignment = asInt(b, 1);
+    priority = asFloat(c, 0.0);
+  } else {
+    int seq = hostState.nextItemId;
+    hostState.nextItemId = seq + 1;
+    id = "sb_" + asStr(seq as JsValue);
+    alignment = asInt(a, 1);
+    priority = asFloat(b, 0.0);
+  }
+  ExtStatusBarItem item = new ExtStatusBarItem(id, alignment, priority);
+  item._onDispose = (string sbId) => { statusBarItems.delete(sbId); };
+  statusBarItems.set(id, item);
+  return item as JsValue;
+}
+
+JsValue createWebviewPanelImpl(JsValue viewType, JsValue title, JsValue showOptions, JsValue options) {
+  int seq = hostState.nextPanelId;
+  hostState.nextPanelId = seq + 1;
+  string id = "wv_" + asStr(seq as JsValue);
+  string vt = asStr(viewType);
+  string ti = asStr(title);
+  int col = 1;
+  if (typeof showOptions == "number") {
+    col = asInt(showOptions, 1);
+  } else if (!isNil(showOptions) && typeof showOptions == "object") {
+    col = asInt(showOptions.viewColumn, 1);
+  }
+  ExtWebviewPanel panel = new ExtWebviewPanel(id, vt, ti, col, options);
+  panel._onRemove = (string pid) => { webviewPanels.delete(pid); };
+  webviewPanels.set(id, panel);
+  sendToHost(object {
+    type: "webview.create",
+    id: id,
+    viewType: vt,
+    title: ti,
+    viewColumn: col,
+    options: panel.options
+  });
+  return panel as JsValue;
+}
+
+JsValue showQuickPickImpl(JsValue itemsOrPromise, JsValue options) {
+  return JS_Promise.resolve(itemsOrPromise).then((JsValue resolvedItems) => {
+    JsValue[] orig = toArr(resolvedItems);
+    JsValue[] serialized = [];
+    for (int i = 0; i < orig.length; i++) {
+      JsValue it = orig[i];
+      if (it is string) {
+        serialized.push(object { index: i, label: it, description: "", detail: "", picked: false, alwaysShow: false });
+      } else if (!isNil(it) && typeof it == "object") {
+        serialized.push(object {
+          index: i,
+          label: asStr(it.label),
+          description: asStr(it.description),
+          detail: asStr(it.detail),
+          picked: it.picked.truthy(),
+          alwaysShow: it.alwaysShow.truthy()
+        });
+      }
+    }
+    JsValue opts = if (!isNil(options) && typeof options == "object") { options } else { object {} };
+    bool canPickMany = opts.canPickMany.truthy();
+    return requestHost(object {
+      type: "quickPick",
+      items: serialized as JsValue,
+      options: object {
+        placeHolder: asStr(opts.placeHolder),
+        title: asStr(opts.title),
+        canPickMany: canPickMany,
+        matchOnDescription: opts.matchOnDescription.truthy(),
+        matchOnDetail: opts.matchOnDetail.truthy()
+      }
+    }).then((JsValue result) => {
+      if (isNil(result)) {
+        return globalThis.undefined;
+      }
+      if (canPickMany) {
+        JsValue[] out = [];
+        for (JsValue idxVal of toArr(result)) {
+          int idx = asInt(idxVal, -1);
+          if (idx >= 0 && idx < orig.length) {
+            out.push(orig[idx]);
+          }
+        }
+        return out as JsValue;
+      }
+      if (isArr(result)) {
+        JsValue[] arr = toArr(result);
+        if (arr.length == 0) { return globalThis.undefined; }
+        int idx = asInt(arr[0], -1);
+        if (idx >= 0 && idx < orig.length) { return orig[idx]; }
+        return globalThis.undefined;
+      }
+      int singleIdx = asInt(result, -1);
+      if (singleIdx >= 0 && singleIdx < orig.length) {
+        return orig[singleIdx];
+      }
+      return globalThis.undefined;
+    });
+  });
+}
+
+JsValue showInputBoxImpl(JsValue options) {
+  JsValue opts = if (!isNil(options) && typeof options == "object") { options } else { object {} };
+  return requestHost(object {
+    type: "inputBox",
+    options: object {
+      prompt: asStr(opts.prompt),
+      placeHolder: asStr(opts.placeHolder),
+      value: asStr(opts.value),
+      title: asStr(opts.title),
+      password: opts.password.truthy()
+    }
+  }).then((JsValue res) => {
+    if (isNil(res)) {
+      return globalThis.undefined;
+    }
+    return res;
+  });
+}
+
+JsValue registerTreeDataProviderImpl(string viewId, JsValue provider) {
+  TreeProviderRecord rec = new TreeProviderRecord(viewId, provider);
+  treeProviders.set(viewId, rec);
+  JsValue changeSub = null as JsValue;
+  if (!isNil(provider) && typeof provider.onDidChangeTreeData == "function") {
+    changeSub = provider.onDidChangeTreeData((JsValue _elem) => {
+      sendToHost(object { type: "treeView.refresh", viewId: viewId });
+    });
+  }
+  sendToHost(object { type: "treeView.register", viewId: viewId, title: viewId, containerId: "" });
+  return (new VscodeDisposable((() => {
+    treeProviders.delete(viewId);
+    if (!isNil(changeSub) && typeof changeSub.dispose == "function") {
+      changeSub.dispose();
+    }
+  }) as JsValue)) as JsValue;
+}
+
+ExtTextDocument getOrLoadTextDocument(string filePath) {
+  ExtTextDocument? cached = openDocuments.get(filePath);
+  if (cached != null) {
+    return cached;
+  }
+  string text = "";
+  try {
+    if (filePath.length > 0 && (nodeFs.existsSync(filePath) as JsValue as bool)) {
+      text = nodeFs.readFileSync(filePath, "utf8") as string;
+    }
+  } catch (auto e) {
+  }
+  ExtTextDocument doc = new ExtTextDocument(filePath, guessLanguageId(filePath), text, 1, false);
+  openDocuments.set(filePath, doc);
+  return doc;
+}
+
+JsValue openTextDocumentImpl(JsValue uriOrPathOrOpts) {
+  if (isNil(uriOrPathOrOpts)) {
+    ExtTextDocument emptyDoc = new ExtTextDocument("untitled:Untitled-1", "plaintext", "", 1, false);
+    emptyDoc.isUntitled = true;
+    return JS_Promise.resolve(emptyDoc as JsValue);
+  }
+  if (typeof uriOrPathOrOpts == "object" && isNil(uriOrPathOrOpts.scheme) && isNil(uriOrPathOrOpts.fsPath)) {
+    string lang = if (uriOrPathOrOpts.language is string) { uriOrPathOrOpts.language as string } else { "plaintext" };
+    string content = if (uriOrPathOrOpts.content is string) { uriOrPathOrOpts.content as string } else { "" };
+    ExtTextDocument doc = new ExtTextDocument("untitled:Untitled-1", lang, content, 1, false);
+    doc.isUntitled = true;
+    return JS_Promise.resolve(doc as JsValue);
+  }
+  string p = uriToFsPath(uriOrPathOrOpts);
+  ExtTextDocument doc = getOrLoadTextDocument(p);
+  return JS_Promise.resolve(doc as JsValue);
+}
+
+JsValue showTextDocumentImpl(JsValue docOrUri, JsValue opts) {
+  string filePath = "";
+  if (!isNil(docOrUri) && !isNil(docOrUri.fileName) && docOrUri.fileName is string) {
+    filePath = docOrUri.fileName as string;
+  } else {
+    filePath = uriToFsPath(docOrUri);
+  }
+  ExtTextDocument doc = getOrLoadTextDocument(filePath);
+  JsValue openOpts = object {};
+  if (typeof opts == "number") {
+    JS.set(openOpts, "viewColumn", opts);
+  } else if (!isNil(opts) && typeof opts == "object") {
+    openOpts = opts;
+  }
+  return requestHost(object {
+    type: "openDocument",
+    path: filePath,
+    options: openOpts
+  }).then((JsValue _r) => {
+    VscodeSelection sel = new VscodeSelection(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue);
+    ExtTextEditor ed = new ExtTextEditor(doc, sel);
+    currentActiveEditor = ed;
+    return ed as JsValue;
+  });
+}
+
+JsValue withProgressImpl(JsValue options, JsValue task) {
+  int id = hostState.nextProgId;
+  hostState.nextProgId = id + 1;
+  string title = if (!isNil(options) && options.title is string) { options.title as string } else { "" };
+  sendToHost(object { type: "progress.start", id: id, title: title });
+  VscodeCancellationTokenSource cts = new VscodeCancellationTokenSource();
+  JsValue progress = object {
+    report: (JsValue val) => {
+      if (!isNil(val)) {
+        sendToHost(object {
+          type: "progress.report",
+          id: id,
+          message: asStr(val.message),
+          increment: asFloat(val.increment, 0.0)
+        });
+      }
+    }
+  };
+  try {
+    JsValue res = task(progress, cts.token);
+    return JS_Promise.resolve(res).then((JsValue out) => {
+      sendToHost(object { type: "progress.end", id: id });
+      cts.dispose();
+      return out;
+    }, (JsValue err) => {
+      sendToHost(object { type: "progress.end", id: id });
+      cts.dispose();
+      return JS_Promise.reject(err);
+    });
+  } catch (auto e) {
+    sendToHost(object { type: "progress.end", id: id });
+    cts.dispose();
+    return JS_Promise.reject(e as JsValue);
+  }
+}
+
+void walkFiles(string dir, string baseDir, string needle, string excludePattern, int maxResults, JsValue[] out) {
+  if (out.length >= maxResults) {
+    return;
+  }
+  try {
+    JsValue entries = nodeFs.readdirSync(dir, object { withFileTypes: true });
+    int n = entries.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      if (out.length >= maxResults) {
+        return;
+      }
+      JsValue d = entries[i];
+      string name = d.name as string;
+      if (name == ".git" || name == "node_modules") {
+        continue;
+      }
+      string full = nodePath.join(dir, name) as string;
+      if (d.isDirectory() as JsValue as bool) {
+        walkFiles(full, baseDir, needle, excludePattern, maxResults, out);
+      } else {
+        string rel = (nodePath.relative(baseDir, full) as string).split("\\").join("/");
+        if (excludePattern.length > 0 && rel.includes(excludePattern)) {
+          continue;
+        }
+        bool ok = false;
+        if (needle.length == 0 || needle == "*" || needle == "**" || needle == "**/*") {
+          ok = true;
+        } else if (needle.startsWith("**/")) {
+          string tail = needle.slice(3);
+          if (tail.startsWith("*.")) {
+            ok = name.endsWith(tail.slice(1));
+          } else {
+            ok = name == tail || rel.endsWith("/" + tail) || rel == tail;
+          }
+        } else if (needle.startsWith("*.")) {
+          ok = name.endsWith(needle.slice(1));
+        } else {
+          ok = rel.includes(needle) || name.includes(needle);
+        }
+        if (ok) {
+          out.push(uriFile(full) as JsValue);
+        }
+      }
+    }
+  } catch (auto e) {
+  }
+}
+
+JsValue buildWorkspaceFs() {
+  return object {
+    readFile: (JsValue uri) => {
+      try {
+        string p = uriToFsPath(uri);
+        JsValue buf = nodeFs.readFileSync(p);
+        return JS_Promise.resolve(new JS_Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    },
+    writeFile: (JsValue uri, JsValue content) => {
+      try {
+        string p = uriToFsPath(uri);
+        string dir = nodePath.dirname(p) as string;
+        if (!(nodeFs.existsSync(dir) as JsValue as bool)) {
+          nodeFs.mkdirSync(dir, object { recursive: true });
+        }
+        nodeFs.writeFileSync(p, JS_Buffer.from(content));
+        return JS_Promise.resolve(globalThis.undefined);
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    },
+    stat: (JsValue uri) => {
+      try {
+        string p = uriToFsPath(uri);
+        JsValue st = nodeFs.lstatSync(p);
+        int ft = 0;
+        if (st.isFile() as JsValue as bool) { ft = 1; }
+        else if (st.isDirectory() as JsValue as bool) { ft = 2; }
+        if (st.isSymbolicLink() as JsValue as bool) { ft = ft | 64; }
+        return JS_Promise.resolve(object {
+          type: ft,
+          ctime: asFloat(st.ctimeMs, 0.0),
+          mtime: asFloat(st.mtimeMs, 0.0),
+          size: asFloat(st.size, 0.0)
+        });
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    },
+    readDirectory: (JsValue uri) => {
+      try {
+        string p = uriToFsPath(uri);
+        JsValue entries = nodeFs.readdirSync(p, object { withFileTypes: true });
+        int n = entries.length as JsValue as int;
+        JsValue[] out = [];
+        for (int i = 0; i < n; i++) {
+          JsValue d = entries[i];
+          int ft = 0;
+          if (d.isFile() as JsValue as bool) { ft = 1; }
+          else if (d.isDirectory() as JsValue as bool) { ft = 2; }
+          if (d.isSymbolicLink() as JsValue as bool) { ft = ft | 64; }
+          JsValue[] pair = [d.name, ft as JsValue];
+          out.push(pair as JsValue);
+        }
+        return JS_Promise.resolve(out as JsValue);
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    },
+    createDirectory: (JsValue uri) => {
+      try {
+        nodeFs.mkdirSync(uriToFsPath(uri), object { recursive: true });
+        return JS_Promise.resolve(globalThis.undefined);
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    },
+    delete: (JsValue uri, JsValue opts) => {
+      try {
+        bool rec = !isNil(opts) && opts.recursive.truthy();
+        nodeFs.rmSync(uriToFsPath(uri), object { recursive: rec, force: true });
+        return JS_Promise.resolve(globalThis.undefined);
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    },
+    rename: (JsValue src, JsValue dst, JsValue opts) => {
+      try {
+        nodeFs.renameSync(uriToFsPath(src), uriToFsPath(dst));
+        return JS_Promise.resolve(globalThis.undefined);
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    },
+    copy: (JsValue src, JsValue dst, JsValue opts) => {
+      try {
+        nodeFs.cpSync(uriToFsPath(src), uriToFsPath(dst), object { recursive: true, force: true });
+        return JS_Promise.resolve(globalThis.undefined);
+      } catch (auto e) {
+        return JS_Promise.reject(e as JsValue);
+      }
+    }
+  };
+}
+
+JsValue buildVscodeApi() {
+  // Retrieve real JS constructors from exported LilScript classes and attach static methods.
+  JsValue UriCtor = (new VscodeUri("file" as JsValue, "" as JsValue, "/" as JsValue, "" as JsValue, "" as JsValue) as JsValue).constructor;
+  JS.set(UriCtor, "file", ((JsValue p) => uriFile(asStr(p)) as JsValue) as JsValue);
+  JS.set(UriCtor, "parse", ((JsValue v) => uriParse(asStr(v)) as JsValue) as JsValue);
+  JS.set(UriCtor, "from", ((JsValue c) => {
+    if (isNil(c)) { return uriFile("/") as JsValue; }
+    return (new VscodeUri(c.scheme, c.authority, c.path, c.query, c.fragment)) as JsValue;
+  }) as JsValue);
+  JS.set(UriCtor, "joinPath", makeVariadic((JsValue[] args) => {
+    if (args.length == 0) {
+      return uriFile("/") as JsValue;
+    }
+    JsValue base = args[0];
+    string p = if (!isNil(base) && base.path is string) { base.path as string } else { uriToFsPath(base) };
+    for (int i = 1; i < args.length; i++) {
+      string seg = asStr(args[i]);
+      p = (nodePath.posix.join(p, seg) as string);
+    }
+    string scheme = if (!isNil(base) && base.scheme is string) { base.scheme as string } else { "file" };
+    string auth = if (!isNil(base) && base.authority is string) { base.authority as string } else { "" };
+    string query = if (!isNil(base) && base.query is string) { base.query as string } else { "" };
+    string frag = if (!isNil(base) && base.fragment is string) { base.fragment as string } else { "" };
+    return (new VscodeUri(scheme as JsValue, auth as JsValue, p as JsValue, query as JsValue, frag as JsValue)) as JsValue;
+  }));
+
+  JsValue PositionCtor = (new VscodePosition(0 as JsValue, 0 as JsValue) as JsValue).constructor;
+  JsValue RangeCtor = (new VscodeRange(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue) as JsValue).constructor;
+  JsValue SelectionCtor = (new VscodeSelection(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue) as JsValue).constructor;
+  JsValue LocationCtor = (new VscodeLocation(uriFile("/") as JsValue, (new VscodePosition(0 as JsValue, 0 as JsValue)) as JsValue) as JsValue).constructor;
+  JsValue DiagnosticCtor = (new VscodeDiagnostic((new VscodeRange(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue)) as JsValue, "" as JsValue, 0 as JsValue) as JsValue).constructor;
+  JsValue EventEmitterCtor = (new VscodeEventEmitter() as JsValue).constructor;
+  JsValue DisposableCtor = (new VscodeDisposable(null as JsValue) as JsValue).constructor;
+  JS.set(DisposableCtor, "from", makeVariadic((JsValue[] ds) => {
+    return (new VscodeDisposable((() => {
+      for (JsValue d of ds) {
+        if (!isNil(d) && typeof d.dispose == "function") {
+          try { d.dispose(); } catch (auto e) {}
+        }
+      }
+    }) as JsValue)) as JsValue;
+  }));
+
+  JsValue TreeItemCtor = (new VscodeTreeItem("" as JsValue, 0 as JsValue) as JsValue).constructor;
+  JsValue ThemeIconCtor = (new VscodeThemeIcon("file" as JsValue, globalThis.undefined) as JsValue).constructor;
+  JS.set(ThemeIconCtor, "File", (new VscodeThemeIcon("file" as JsValue, globalThis.undefined)) as JsValue);
+  JS.set(ThemeIconCtor, "Folder", (new VscodeThemeIcon("folder" as JsValue, globalThis.undefined)) as JsValue);
+  JsValue ThemeColorCtor = (new VscodeThemeColor("" as JsValue) as JsValue).constructor;
+  JsValue MarkdownStringCtor = (new VscodeMarkdownString("" as JsValue, false as JsValue) as JsValue).constructor;
+  JsValue CompletionItemCtor = (new VscodeCompletionItem("" as JsValue, 0 as JsValue) as JsValue).constructor;
+  JsValue HoverCtor = (new VscodeHover("" as JsValue, globalThis.undefined) as JsValue).constructor;
+  JsValue CancellationTokenSourceCtor = (new VscodeCancellationTokenSource() as JsValue).constructor;
+  JsValue WorkspaceEditCtor = (new VscodeWorkspaceEdit() as JsValue).constructor;
+  JsValue TextEditCtor = (new VscodeTextEdit((new VscodeRange(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue)) as JsValue, "" as JsValue) as JsValue).constructor;
+  JS.set(TextEditCtor, "replace", ((JsValue r, JsValue t) => (new VscodeTextEdit(r, t)) as JsValue) as JsValue);
+  JS.set(TextEditCtor, "insert", ((JsValue pos, JsValue t) => {
+    VscodeRange r = new VscodeRange(pos, pos, globalThis.undefined, globalThis.undefined);
+    return (new VscodeTextEdit(r as JsValue, t)) as JsValue;
+  }) as JsValue);
+  JS.set(TextEditCtor, "delete", ((JsValue r) => (new VscodeTextEdit(r, "" as JsValue)) as JsValue) as JsValue);
+
+  // ---- commands namespace ----
+  JsValue commandsApi = object {
+    registerCommand: (JsValue id, JsValue cb, JsValue thisArg) => registerCommandImpl(asStr(id), cb, thisArg),
+    registerTextEditorCommand: (JsValue id, JsValue cb, JsValue thisArg) => {
+      JsValue wrapped = makeVariadic((JsValue[] args) => {
+        ExtTextEditor? ed = currentActiveEditor;
+        if (ed == null || typeof cb != "function") {
+          return globalThis.undefined;
+        }
+        ExtTextEditor editor = ed;
+        return editor.edit(((JsValue editBuilder) => {
+          JsValue[] callArgs = [editor as JsValue, editBuilder];
+          for (JsValue a of args) {
+            callArgs.push(a);
+          }
+          cb.apply(thisArg, callArgs as JsValue);
+        }) as JsValue);
+      });
+      return registerCommandImpl(asStr(id), wrapped, thisArg);
+    },
+    executeCommand: makeVariadic((JsValue[] args) => {
+      if (args.length == 0) {
+        return JS_Promise.resolve(globalThis.undefined);
+      }
+      string id = asStr(args[0]);
+      JsValue[] rest = [];
+      for (int i = 1; i < args.length; i++) {
+        rest.push(args[i]);
+      }
+      return executeCommandImpl(id, rest);
+    }),
+    getCommands: (JsValue filterInternal) => {
+      bool filt = filterInternal.truthy();
+      string[] out = [];
+      for (string k, CommandEntry _v of registeredCommands) {
+        if (filt && k.startsWith("_")) {
+          continue;
+        }
+        out.push(k);
+      }
+      return JS_Promise.resolve(out as JsValue);
+    }
+  };
+
+  // ---- window namespace ----
+  JsValue windowApi = object {
+    showInformationMessage: makeVariadic((JsValue[] args) => showMessageImpl("info", args)),
+    showWarningMessage: makeVariadic((JsValue[] args) => showMessageImpl("warning", args)),
+    showErrorMessage: makeVariadic((JsValue[] args) => showMessageImpl("error", args)),
+    createStatusBarItem: (JsValue a, JsValue b, JsValue c) => createStatusBarItemImpl(a, b, c),
+    createOutputChannel: (JsValue name) => (new ExtOutputChannel(asStr(name))) as JsValue,
+    createWebviewPanel: (JsValue viewType, JsValue title, JsValue showOptions, JsValue options) => createWebviewPanelImpl(viewType, title, showOptions, options),
+    showQuickPick: (JsValue items, JsValue options) => showQuickPickImpl(items, options),
+    showInputBox: (JsValue options) => showInputBoxImpl(options),
+    registerTreeDataProvider: (JsValue viewId, JsValue provider) => registerTreeDataProviderImpl(asStr(viewId), provider),
+    createTreeView: (JsValue viewId, JsValue options) => {
+      string vid = asStr(viewId);
+      JsValue prov = if (!isNil(options)) { options.treeDataProvider } else { null as JsValue };
+      JsValue regDisp = registerTreeDataProviderImpl(vid, prov);
+      return (new ExtTreeView(vid, regDisp)) as JsValue;
+    },
+    showTextDocument: (JsValue docOrUri, JsValue opts) => showTextDocumentImpl(docOrUri, opts),
+    withProgress: (JsValue opts, JsValue task) => withProgressImpl(opts, task),
+    createTerminal: (JsValue nameOrOpts, JsValue shellPath, JsValue shellArgs) => {
+      int tid = hostState.nextTermId;
+      hostState.nextTermId = tid + 1;
+      string tname = "Extension Terminal";
+      string sp = "";
+      JsValue sargs = globalThis.undefined;
+      string cwd = hostState.folder;
+      JsValue rawOpts = object {};
+      if (nameOrOpts is string) {
+        tname = nameOrOpts;
+        sp = asStr(shellPath);
+        sargs = shellArgs;
+        rawOpts = object { name: tname, shellPath: sp, shellArgs: sargs };
+      } else if (!isNil(nameOrOpts) && typeof nameOrOpts == "object") {
+        rawOpts = nameOrOpts;
+        if (nameOrOpts.name is string) { tname = nameOrOpts.name as string; }
+        if (nameOrOpts.shellPath is string) { sp = nameOrOpts.shellPath as string; }
+        sargs = nameOrOpts.shellArgs;
+        if (nameOrOpts.cwd is string) { cwd = nameOrOpts.cwd as string; }
+      }
+      sendToHost(object { type: "terminal.create", id: tid, name: tname, shellPath: sp, shellArgs: sargs, cwd: cwd });
+      return (new ExtTerminal(tid, tname, rawOpts)) as JsValue;
+    },
+    createTextEditorDecorationType: (JsValue opts) => {
+      int did = hostState.nextItemId;
+      hostState.nextItemId = did + 1;
+      return object { key: "dec_" + asStr(did as JsValue), dispose: () => {} };
+    },
+    setStatusBarMessage: (JsValue text, JsValue hideAfterTimeout) => {
+      ExtStatusBarItem tmp = new ExtStatusBarItem("sb_msg_" + asStr(hostState.nextItemId as JsValue), 1, -1000.0);
+      hostState.nextItemId = hostState.nextItemId + 1;
+      tmp._text = asStr(text);
+      tmp.show();
+      if (typeof hideAfterTimeout == "number") {
+        int ms = asInt(hideAfterTimeout, 5000);
+        globalThis.setTimeout(() => { tmp.dispose(); }, ms);
+      }
+      return (new VscodeDisposable((() => { tmp.dispose(); }) as JsValue)) as JsValue;
+    },
+    onDidChangeActiveTextEditor: onDidChangeActiveEditorEmitter.event,
+    onDidChangeVisibleTextEditors: onDidChangeVisibleEditorsEmitter.event,
+    onDidChangeTextEditorSelection: onDidChangeSelectionEmitter.event,
+    state: object { focused: true }
+  };
+  defineReadonly(windowApi, "activeTextEditor", () => {
+    ExtTextEditor? ed = currentActiveEditor;
+    if (ed == null) {
+      return globalThis.undefined;
+    }
+    return ed as JsValue;
+  });
+  defineReadonly(windowApi, "visibleTextEditors", () => currentVisibleEditors as JsValue);
+
+  // ---- workspace namespace ----
+  JsValue workspaceApi = object {
+    openTextDocument: (JsValue arg) => openTextDocumentImpl(arg),
+    onDidOpenTextDocument: onDidOpenDocEmitter.event,
+    onDidChangeTextDocument: onDidChangeDocEmitter.event,
+    onDidSaveTextDocument: onDidSaveDocEmitter.event,
+    onDidCloseTextDocument: onDidCloseDocEmitter.event,
+    onDidChangeConfiguration: onDidChangeConfigEmitter.event,
+    getConfiguration: (JsValue section, JsValue scope) => {
+      string sec = if (section is string) { section } else { "" };
+      return (new ExtConfiguration(sec)) as JsValue;
+    },
+    findFiles: (JsValue include, JsValue exclude, JsValue maxResults) => {
+      JsValue[] found = [];
+      if (hostState.folder.length > 0) {
+        string inc = if (include is string) { include } else { if (!isNil(include) && include.pattern is string) { include.pattern as string } else { "**/*" } };
+        string exc = if (exclude is string) { exclude } else { "" };
+        int maxR = asInt(maxResults, 1000);
+        walkFiles(hostState.folder, hostState.folder, inc, exc, maxR, found);
+      }
+      return JS_Promise.resolve(found as JsValue);
+    },
+    asRelativePath: (JsValue pathOrUri, JsValue includeWorkspaceFolder) => {
+      string p = uriToFsPath(pathOrUri);
+      if (hostState.folder.length > 0 && p.startsWith(hostState.folder)) {
+        string rel = (nodePath.relative(hostState.folder, p) as string).split("\\").join("/");
+        if (includeWorkspaceFolder.truthy()) {
+          return (nodePath.basename(hostState.folder) as string) + "/" + rel;
+        }
+        return rel;
+      }
+      return p;
+    },
+    applyEdit: (JsValue edit) => {
+      if (!isNil(edit) && typeof edit.entries == "function") {
+        for (JsValue pair of toArr(edit.entries())) {
+          string p = uriToFsPath(pair[0]);
+          ExtTextDocument doc = getOrLoadTextDocument(p);
+          VscodeTextEdit[] eds = [];
+          for (JsValue e of toArr(pair[1])) {
+            eds.push(new VscodeTextEdit(e.range, e.newText));
+          }
+          applyTextEditsToDoc(doc, eds);
+          try {
+            nodeFs.writeFileSync(p, doc.getText(globalThis.undefined), "utf8");
+          } catch (auto err) {
+          }
+        }
+      }
+      return JS_Promise.resolve(true as JsValue);
+    },
+    createFileSystemWatcher: (JsValue globPattern) => {
+      VscodeEventEmitter onCreate = new VscodeEventEmitter();
+      VscodeEventEmitter onChange = new VscodeEventEmitter();
+      VscodeEventEmitter onDelete = new VscodeEventEmitter();
+      return object {
+        onDidCreate: onCreate.event,
+        onDidChange: onChange.event,
+        onDidDelete: onDelete.event,
+        dispose: () => {
+          onCreate.dispose();
+          onChange.dispose();
+          onDelete.dispose();
+        }
+      };
+    },
+    fs: buildWorkspaceFs()
+  };
+  defineReadonly(workspaceApi, "workspaceFolders", () => {
+    if (hostState.folder.length == 0) {
+      return globalThis.undefined;
+    }
+    JsValue[] folders = [object {
+      uri: uriFile(hostState.folder) as JsValue,
+      name: nodePath.basename(hostState.folder),
+      index: 0
+    }];
+    return folders as JsValue;
+  });
+  defineReadonly(workspaceApi, "name", () => {
+    if (hostState.folder.length == 0) {
+      return globalThis.undefined;
+    }
+    return nodePath.basename(hostState.folder);
+  });
+  defineReadonly(workspaceApi, "rootPath", () => {
+    if (hostState.folder.length == 0) {
+      return globalThis.undefined;
+    }
+    return hostState.folder as JsValue;
+  });
+  defineReadonly(workspaceApi, "textDocuments", () => {
+    JsValue[] docs = [];
+    for (string _k, ExtTextDocument d of openDocuments) {
+      docs.push(d as JsValue);
+    }
+    return docs as JsValue;
+  });
+
+  // ---- languages namespace ----
+  JsValue registerLangProvider = ((JsValue kind, JsValue selector, JsValue provider) => {
+    JsValue entry = object { kind: kind, selector: selector, provider: provider };
+    languageProviders.push(entry);
+    return (new VscodeDisposable((() => {
+      int idx = languageProviders.indexOf(entry);
+      if (idx >= 0) {
+        languageProviders.splice(idx, 1);
+      }
+    }) as JsValue)) as JsValue;
+  }) as JsValue;
+
+  JsValue languagesApi = object {
+    createDiagnosticCollection: (JsValue name) => {
+      string cname = "ext_" + asStr(hostState.nextItemId as JsValue);
+      if (name is string && name.length > 0) {
+        cname = name;
+      }
+      hostState.nextItemId = hostState.nextItemId + 1;
+      ExtDiagnosticCollection col = new ExtDiagnosticCollection(cname);
+      col._onRemove = (string n) => { diagnosticCollections.delete(n); };
+      diagnosticCollections.set(cname, col);
+      return col as JsValue;
+    },
+    getDiagnostics: (JsValue resource) => {
+      if (!isNil(resource)) {
+        JsValue[] out = [];
+        for (string _n, ExtDiagnosticCollection col of diagnosticCollections) {
+          JsValue got = col.get(resource);
+          for (JsValue d of toArr(got)) {
+            out.push(d);
+          }
+        }
+        return out as JsValue;
+      }
+      JsValue[] tuples = [];
+      for (string _n, ExtDiagnosticCollection col of diagnosticCollections) {
+        for (string res, JsValue[] list of col._diags) {
+          JsValue[] pair = [uriFile(res) as JsValue, list as JsValue];
+          tuples.push(pair as JsValue);
+        }
+      }
+      return tuples as JsValue;
+    },
+    getLanguages: () => {
+      string[] langs = ["plaintext", "javascript", "typescript", "json", "markdown", "html", "css", "python", "rust", "go", "lilscript"];
+      return JS_Promise.resolve(langs as JsValue);
+    },
+    registerCompletionItemProvider: (JsValue sel, JsValue prov) => registerLangProvider("completion" as JsValue, sel, prov),
+    registerHoverProvider: (JsValue sel, JsValue prov) => registerLangProvider("hover" as JsValue, sel, prov),
+    registerDefinitionProvider: (JsValue sel, JsValue prov) => registerLangProvider("definition" as JsValue, sel, prov),
+    registerDocumentSymbolProvider: (JsValue sel, JsValue prov) => registerLangProvider("symbol" as JsValue, sel, prov),
+    registerCodeActionsProvider: (JsValue sel, JsValue prov) => registerLangProvider("codeAction" as JsValue, sel, prov),
+    registerDocumentFormattingEditProvider: (JsValue sel, JsValue prov) => registerLangProvider("format" as JsValue, sel, prov),
+    registerCodeLensProvider: (JsValue sel, JsValue prov) => registerLangProvider("codeLens" as JsValue, sel, prov),
+    "match": (JsValue selector, JsValue document) => {
+      if (selector is string && !isNil(document) && document.languageId is string) {
+        if (selector == asStr(document.languageId) || selector == "*") {
+          return 10;
+        }
+      }
+      return 0;
+    }
+  };
+
+  // ---- env namespace ----
+  JsValue envApi = object {
+    appName: "Code - LilScript",
+    appRoot: hostState.appRoot,
+    language: "en",
+    machineId: "vscodelil",
+    sessionId: "vscodelil-session",
+    uriScheme: "vscodelil",
+    uiKind: 1,
+    openExternal: (JsValue target) => {
+      string u = uriToKey(target);
+      sendToHost(object { type: "env.openExternal", uri: u });
+      return JS_Promise.resolve(true as JsValue);
+    },
+    clipboard: object {
+      readText: () => requestHost(object { type: "env.clipboardRead" }),
+      writeText: (JsValue text) => {
+        sendToHost(object { type: "env.clipboardWrite", text: asStr(text) });
+        return JS_Promise.resolve(globalThis.undefined);
+      }
+    }
+  };
+
+  // ---- extensions namespace ----
+  JsValue extensionsApi = object {
+    getExtension: (JsValue id) => {
+      ExtRecord? rec = extById.get(asStr(id).toLowerCase());
+      if (rec == null) {
+        return globalThis.undefined;
+      }
+      return rec.wrapper;
+    },
+    onDidChange: onDidChangeExtensionsEmitter.event
+  };
+  defineReadonly(extensionsApi, "all", () => {
+    JsValue[] out = [];
+    for (ExtRecord rec of discoveredExts) {
+      out.push(rec.wrapper);
+    }
+    return out as JsValue;
+  });
+
+  return object {
+    version: "1.149.0",
+    DiagnosticSeverity: object { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+    StatusBarAlignment: object { Left: 1, Right: 2 },
+    ViewColumn: object { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3, Four: 4, Five: 5, Six: 6, Seven: 7, Eight: 8, Nine: 9 },
+    TreeItemCollapsibleState: object { None: 0, Collapsed: 1, Expanded: 2 },
+    CompletionItemKind: object {
+      Text: 0, Method: 1, Function: 2, Constructor: 3, Field: 4, Variable: 5, Class: 6,
+      Interface: 7, Module: 8, Property: 9, Unit: 10, Value: 11, Enum: 12, Keyword: 13,
+      Snippet: 14, Color: 15, File: 16, Reference: 17, Folder: 18, EnumMember: 19,
+      Constant: 20, Struct: 21, Event: 22, Operator: 23, TypeParameter: 24, User: 25, Issue: 26
+    },
+    SymbolKind: object {
+      File: 0, Module: 1, Namespace: 2, Package: 3, Class: 4, Method: 5, Property: 6,
+      Field: 7, Constructor: 8, Enum: 9, Interface: 10, Function: 11, Variable: 12,
+      Constant: 13, String: 14, Number: 15, Boolean: 16, Array: 17, Object: 18, Key: 19,
+      Null: 20, EnumMember: 21, Struct: 22, Event: 23, Operator: 24, TypeParameter: 25
+    },
+    ConfigurationTarget: object { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
+    EndOfLine: object { LF: 1, CRLF: 2 },
+    FileType: object { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
+    ProgressLocation: object { SourceControl: 1, Window: 10, Notification: 15 },
+    ExtensionKind: object { UI: 1, Workspace: 2 },
+    ExtensionMode: object { Production: 1, Development: 2, Test: 3 },
+    OverviewRulerLane: object { Left: 1, Center: 2, Right: 4, Full: 7 },
+    TextEditorRevealType: object { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 },
+    TextDocumentSaveReason: object { Manual: 1, AfterDelay: 2, FocusOut: 3 },
+    UIKind: object { Desktop: 1, Web: 2 },
+
+    Uri: UriCtor,
+    Position: PositionCtor,
+    Range: RangeCtor,
+    Selection: SelectionCtor,
+    Location: LocationCtor,
+    Diagnostic: DiagnosticCtor,
+    EventEmitter: EventEmitterCtor,
+    Disposable: DisposableCtor,
+    TreeItem: TreeItemCtor,
+    ThemeIcon: ThemeIconCtor,
+    ThemeColor: ThemeColorCtor,
+    MarkdownString: MarkdownStringCtor,
+    CompletionItem: CompletionItemCtor,
+    Hover: HoverCtor,
+    CancellationTokenSource: CancellationTokenSourceCtor,
+    WorkspaceEdit: WorkspaceEditCtor,
+    TextEdit: TextEditCtor,
+
+    commands: commandsApi,
+    window: windowApi,
+    workspace: workspaceApi,
+    languages: languagesApi,
+    env: envApi,
+    extensions: extensionsApi
+  };
+}
+
+// ---- Incoming IPC Message Handlers ---------------------------------------------------------
+
+void handleDocOpened(JsValue msg) {
+  string filePath = asStr(msg.path);
+  if (filePath.length == 0) {
+    return;
+  }
+  string lang = asStr(msg.languageId);
+  string text = if (msg.text is string) { msg.text as string } else { "" };
+  if (text.length == 0 && (nodeFs.existsSync(filePath) as JsValue as bool)) {
+    try {
+      text = nodeFs.readFileSync(filePath, "utf8") as string;
+    } catch (auto e) {
+    }
+  }
+  int ver = asInt(msg.version, 1);
+  bool dirty = msg.isDirty.truthy();
+  ExtTextDocument? existing = openDocuments.get(filePath);
+  if (existing != null) {
+    existing._setText(text);
+    existing.version = ver;
+    existing.isDirty = dirty;
+    if (lang.length > 0) { existing.languageId = lang; }
+    return;
+  }
+  ExtTextDocument doc = new ExtTextDocument(filePath, lang, text, ver, dirty);
+  openDocuments.set(filePath, doc);
+  onDidOpenDocEmitter.fire(doc as JsValue);
+  activateByEvent("onLanguage:" + doc.languageId);
+}
+
+void handleDocChanged(JsValue msg) {
+  string filePath = asStr(msg.path);
+  if (filePath.length == 0) {
+    return;
+  }
+  ExtTextDocument doc = getOrLoadTextDocument(filePath);
+  if (msg.text is string) {
+    doc._setText(msg.text as string);
+  }
+  doc.version = asInt(msg.version, doc.version + 1);
+  doc.isDirty = if (isDefined(msg.isDirty)) { msg.isDirty.truthy() } else { true };
+  JsValue changes = if (isArr(msg.contentChanges)) { msg.contentChanges } else { [] as JsValue };
+  onDidChangeDocEmitter.fire(object {
+    document: doc as JsValue,
+    contentChanges: changes,
+    reason: globalThis.undefined
+  });
+}
+
+void handleDocSaved(JsValue msg) {
+  string filePath = asStr(msg.path);
+  if (filePath.length == 0) {
+    return;
+  }
+  ExtTextDocument doc = getOrLoadTextDocument(filePath);
+  if (msg.text is string) {
+    doc._setText(msg.text as string);
+  }
+  doc.isDirty = false;
+  onDidSaveDocEmitter.fire(doc as JsValue);
+}
+
+void handleDocClosed(JsValue msg) {
+  string filePath = asStr(msg.path);
+  ExtTextDocument? doc = openDocuments.get(filePath);
+  if (doc == null) {
+    return;
+  }
+  doc.isClosed = true;
+  openDocuments.delete(filePath);
+  onDidCloseDocEmitter.fire(doc as JsValue);
+}
+
+void handleActiveEditor(JsValue msg) {
+  string filePath = asStr(msg.path);
+  if (filePath.length == 0) {
+    currentActiveEditor = null;
+    currentVisibleEditors = [];
+    onDidChangeActiveEditorEmitter.fire(globalThis.undefined);
+    onDidChangeVisibleEditorsEmitter.fire(currentVisibleEditors as JsValue);
+    return;
+  }
+  if (!openDocuments.has(filePath)) {
+    handleDocOpened(msg);
+  }
+  ExtTextDocument doc = getOrLoadTextDocument(filePath);
+  if (msg.text is string) {
+    doc._setText(msg.text as string);
+  }
+  VscodeSelection sel = new VscodeSelection(0 as JsValue, 0 as JsValue, 0 as JsValue, 0 as JsValue);
+  if (!isNil(msg.selection) && typeof msg.selection == "object") {
+    int sl = asInt(msg.selection.startLine, 0);
+    int sc = asInt(msg.selection.startCharacter, 0);
+    int el = asInt(msg.selection.endLine, sl);
+    int ec = asInt(msg.selection.endCharacter, sc);
+    sel = new VscodeSelection(sl as JsValue, sc as JsValue, el as JsValue, ec as JsValue);
+  }
+  ExtTextEditor ed = new ExtTextEditor(doc, sel);
+  currentActiveEditor = ed;
+  currentVisibleEditors = [ed];
+  onDidChangeActiveEditorEmitter.fire(ed as JsValue);
+  onDidChangeVisibleEditorsEmitter.fire(currentVisibleEditors as JsValue);
+}
+
+void handleReady(JsValue msg) {
+  hostState.readyReceived = true;
+  if (msg.folder is string) {
+    hostState.folder = msg.folder as string;
+  }
+  if (!isNil(msg.config) && typeof msg.config == "object") {
+    hostState.configValues = msg.config;
+  }
+  sendManifestToHost();
+  replayActiveStateToRenderer();
+  if (isArr(msg.openDocs)) {
+    for (JsValue d of toArr(msg.openDocs)) {
+      handleDocOpened(d);
+    }
+  }
+  if (!isNil(msg.activeDoc)) {
+    handleActiveEditor(msg.activeDoc);
+  }
+  activateByEvent("*");
+  activateByEvent("onStartupFinished");
+}
+
+void handleInvokeCommand(JsValue msg) {
+  int reqId = asInt(msg.reqId, 0);
+  string id = asStr(msg.id);
+  JsValue[] args = toArr(msg.args);
+  executeCommandImpl(id, args).then((JsValue res) => {
+    sendReply(reqId, res, "");
+  }, (JsValue err) => {
+    string errStr = asStr(err);
+    if (!isNil(err) && err.message is string) {
+      errStr = asStr(err.message);
+    }
+    globalThis.console.error("[extHost] Command failed (" + id + "):", err);
+    sendReply(reqId, globalThis.undefined, errStr);
+  });
+}
+
+void handleTreeGetChildren(JsValue msg) {
+  int reqId = asInt(msg.reqId, 0);
+  string viewId = asStr(msg.viewId);
+  string elemId = asStr(msg.elementId);
+  activateByEvent("onView:" + viewId).then((JsValue _v) => {
+    TreeProviderRecord? rec = treeProviders.get(viewId);
+    if (rec == null || isNil(rec.provider) || typeof rec.provider.getChildren != "function") {
+      JsValue[] empty = [];
+      sendReply(reqId, empty as JsValue, "");
+      return;
+    }
+    TreeProviderRecord tp = rec;
+    JsValue parentEl = globalThis.undefined;
+    if (elemId.length > 0) {
+      JsValue? found = tp.elements.get(elemId);
+      if (found != null) {
+        parentEl = found;
+      }
+    }
+    JS_Promise.resolve(tp.provider.getChildren(parentEl)).then((JsValue childrenVal) => {
+      JsValue[] children = toArr(childrenVal);
+      JsValue[] itemPromises = [];
+      for (JsValue child of children) {
+        int nid = hostState.nextTreeElemId;
+        hostState.nextTreeElemId = nid + 1;
+        string cid = "te_" + asStr(nid as JsValue);
+        tp.elements.set(cid, child);
+        JsValue tiPromise = if (typeof tp.provider.getTreeItem == "function") {
+          JS_Promise.resolve(tp.provider.getTreeItem(child))
+        } else {
+          JS_Promise.resolve(child)
+        };
+        itemPromises.push(tiPromise.then((JsValue ti) => {
+          string label = "";
+          if (!isNil(ti)) {
+            if (ti.label is string) {
+              label = ti.label as string;
+            } else if (!isNil(ti.label) && ti.label.label is string) {
+              label = ti.label.label as string;
+            }
+          }
+          string iconId = "";
+          if (!isNil(ti) && !isNil(ti.iconPath) && typeof ti.iconPath == "object" && ti.iconPath.id is string) {
+            iconId = ti.iconPath.id as string;
+          }
+          string cmdId = "";
+          JsValue cmdArgs = [] as JsValue;
+          if (!isNil(ti) && !isNil(ti.command) && typeof ti.command == "object") {
+            cmdId = asStr(ti.command.command);
+            if (isArr(ti.command.arguments)) {
+              cmdArgs = ti.command.arguments;
+            }
+          }
+          return object {
+            id: cid,
+            label: label,
+            description: if (!isNil(ti) && ti.description is string) { ti.description as string } else { "" },
+            tooltip: if (!isNil(ti) && ti.tooltip is string) { ti.tooltip as string } else { label },
+            collapsibleState: if (!isNil(ti)) { asInt(ti.collapsibleState, 0) } else { 0 },
+            icon: iconId,
+            command: cmdId,
+            commandArgs: cmdArgs
+          };
+        }));
+      }
+      return JS_Promise.all(itemPromises as JsValue).then((JsValue serialized) => {
+        sendReply(reqId, serialized, "");
+      });
+    }, (JsValue err) => {
+      sendReply(reqId, [] as JsValue, asStr(err));
+    });
+  });
+}
+
+void handleConfigChanged(JsValue msg) {
+  if (!isNil(msg.values) && typeof msg.values == "object") {
+    hostState.configValues = msg.values;
+  }
+  onDidChangeConfigEmitter.fire(object {
+    affectsConfiguration: (JsValue section) => true
+  });
+}
+
+void handleWebviewMessage(JsValue msg) {
+  ExtWebviewPanel? p = webviewPanels.get(asStr(msg.id));
+  if (p != null) {
+    p._handleIncomingMessage(msg.data);
+  }
+}
+
+void handleWebviewDisposed(JsValue msg) {
+  ExtWebviewPanel? p = webviewPanels.get(asStr(msg.id));
+  if (p != null) {
+    p._handleRemoteDispose();
+  }
+}
+
+void handleActivateEventMsg(JsValue msg) {
+  activateByEvent(asStr(msg.event));
+}
+
+void noopMsg() {
+}
+
+void handleIncomingMessage(JsValue msg) {
+  if (isNil(msg) || !(msg.type is string)) {
+    return;
+  }
+  IncomingKind kind = parseIncomingKind(msg.type as string);
+  match (kind) {
+    IncomingKind.Ready => handleReady(msg),
+    IncomingKind.InvokeCommand => handleInvokeCommand(msg),
+    IncomingKind.ActivateEvent => handleActivateEventMsg(msg),
+    IncomingKind.DocOpened => handleDocOpened(msg),
+    IncomingKind.DocChanged => handleDocChanged(msg),
+    IncomingKind.DocSaved => handleDocSaved(msg),
+    IncomingKind.DocClosed => handleDocClosed(msg),
+    IncomingKind.ActiveEditor => handleActiveEditor(msg),
+    IncomingKind.ConfigChanged => handleConfigChanged(msg),
+    IncomingKind.Reply => resolveHostReply(msg),
+    IncomingKind.WebviewMessage => handleWebviewMessage(msg),
+    IncomingKind.WebviewDisposed => handleWebviewDisposed(msg),
+    IncomingKind.TreeGetChildren => handleTreeGetChildren(msg),
+    IncomingKind.Unknown => noopMsg()
+  };
+}
+
+// ---- Bootstrap -----------------------------------------------------------------------------
+
+void installVscodeModuleHook(JsValue vscodeApi) {
+  JS.set(globalThis, "__vscodeApi", vscodeApi);
+
+  // CommonJS hook via Module._load
+  JsValue origLoad = nodeModule._load;
+  nodeModule._load = ((JsValue request, JsValue parent, JsValue isMain) => {
+    if (request is string && request == "vscode") {
+      return vscodeApi;
+    }
+    return origLoad.call(nodeModule, request, parent, isMain);
+  }) as JsValue;
+
+  // Optional ESM hook (Node 22.15+ / 23+ Module.registerHooks)
+  try {
+    if (typeof nodeModule.registerHooks == "function") {
+      nodeModule.registerHooks(object {
+        resolve: (JsValue specifier, JsValue context, JsValue nextResolve) => {
+          if (specifier is string && specifier == "vscode") {
+            return object { shortCircuit: true, url: "vscode:api" };
+          }
+          return nextResolve(specifier, context);
+        },
+        load: (JsValue urlStr, JsValue context, JsValue nextLoad) => {
+          if (urlStr is string && urlStr == "vscode:api") {
+            string src = "const api = globalThis.__vscodeApi; export default api; export const { version, DiagnosticSeverity, StatusBarAlignment, ViewColumn, TreeItemCollapsibleState, CompletionItemKind, SymbolKind, ConfigurationTarget, EndOfLine, FileType, ProgressLocation, Uri, Position, Range, Selection, Location, Diagnostic, EventEmitter, Disposable, TreeItem, ThemeIcon, ThemeColor, MarkdownString, CompletionItem, Hover, CancellationTokenSource, WorkspaceEdit, TextEdit, commands, window, workspace, languages, env, extensions } = api;";
+            return object { shortCircuit: true, format: "module", source: src };
+          }
+          return nextLoad(urlStr, context);
+        }
+      });
+    }
+  } catch (auto e) {
+  }
+}
+
+void bootstrap() {
+  hostState.appRoot = envVar("VSCODELIL_EXT_APP_ROOT");
+  hostState.builtinDir = envVar("VSCODELIL_EXT_BUILTIN_DIR");
+  hostState.userDir = envVar("VSCODELIL_EXT_USER_DIR");
+  hostState.folder = envVar("VSCODELIL_EXT_FOLDER");
+
+  JsValue vscodeApi = buildVscodeApi();
+  installVscodeModuleHook(vscodeApi);
+  discoverExtensions();
+
+  nodeProc.on("message", (JsValue msg) => {
+    handleIncomingMessage(msg);
+  });
+
+  nodeProc.on("SIGTERM", () => {
+    for (ExtRecord rec of discoveredExts) {
+      if (rec.isActive) {
+        JsValue? mod = rec.moduleExports;
+        if (mod != null && typeof mod.deactivate == "function") {
+          try { mod.deactivate(); } catch (auto e) {}
+        }
+        for (JsValue d of rec.subscriptions) {
+          if (!isNil(d) && typeof d.dispose == "function") {
+            try { d.dispose(); } catch (auto e) {}
+          }
+        }
+      }
+    }
+    nodeProc.exit(0);
+  });
+
+  sendManifestToHost();
+  activateByEvent("*");
+  activateByEvent("onStartupFinished");
+}
+
+bootstrap();

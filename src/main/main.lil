@@ -12,6 +12,7 @@ import { registerGit } from "./git";
 import { registerLog } from "./log";
 import { registerTerminal } from "./pty";
 import { registerExtensionsHost } from "./extensions";
+import { registerExtensionHostProcess, startExtensionHost, stopExtensionHost } from "./extHost";
 import { registerQuickOpen } from "./quickOpen";
 
 export extern string __dirname;
@@ -34,6 +35,7 @@ enum WindowCmd {
 class CliArgs {
   bool newWindow;
   bool version;
+  bool disableExtensions;
   string gotoTarget;
   string userDataDir;
   string[] paths;
@@ -41,6 +43,7 @@ class CliArgs {
   init() {
     this.newWindow = false;
     this.version = false;
+    this.disableExtensions = false;
     this.gotoTarget = "";
     this.userDataDir = "";
     this.paths = [];
@@ -58,13 +61,14 @@ CliArgs parseCliArgs() {
   int start = if (app.isPackaged) { 1 } else { 2 };
   JsValue raw = process.argv.slice(start);
   JsValue parsed = minimist(raw, object {
-    boolean: ["new-window", "version"],
+    boolean: ["new-window", "version", "disable-extensions"],
     string: ["goto", "user-data-dir"],
     alias: object { n: "new-window", g: "goto", v: "version" }
   });
   CliArgs out = new CliArgs();
   out.newWindow = parsed["new-window"].truthy();
   out.version = parsed["version"].truthy();
+  out.disableExtensions = parsed["disable-extensions"].truthy();
   JsValue gt = parsed["goto"];
   if (gt is string) {
     out.gotoTarget = gt;
@@ -279,8 +283,12 @@ Window createWindow(string folder) {
     if (i >= 0) {
       windows.splice(i, 1);
     }
+    if (windows.length == 0) {
+      stopExtensionHost();
+    }
   });
   win.loadURL("vscode-file://vscode-app" + join(outDir, "renderer/workbench.html"));
+  startExtensionHost(win, folder, cliArgs.disableExtensions);
   if (folder.length > 0) {
     app.addRecentDocument(folder);
     recordRecentFolder(folder);
@@ -481,6 +489,7 @@ JsValue onAppReady(JsValue r) {
   registerGit();
   registerTerminal();
   registerExtensionsHost();
+  registerExtensionHostProcess();
   registerQuickOpen();
   buildMenu(dispatchMenuCommand);
   createWindow(initialFolder());

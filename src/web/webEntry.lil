@@ -1,0 +1,1042 @@
+// Browser-served Web Workbench entry (out/web/workbench.web.js) & bidirectional JS ESM <-> LilScript
+// interop surface. External JavaScript ES modules import { mountWorkbench, registerJsExtension,
+// createVscodeApi, runWorkbenchCommand, openWorkbenchFile, setVirtualFile, getVirtualFile } from
+// this module without triggering auto-mount unless <body data-vscodelil-auto="true"> is present.
+
+import { monacoReady, getMonaco, languageForPath } from "../lib/monaco";
+import { installFastPaint } from "../lib/fastPaint";
+import { installWebHost, setVfsFile, getVfsFile, listVfsFiles, setWebWorkspaceFolder, registerWebExtensionMeta } from "./webHost";
+import { HTMLElement, Event, document, window, el, div } from "vscode-base/src/browser/dom";
+import { toStr, toArray, setProp, isUndefined } from "vscode-base/src/common/js";
+import { basename } from "vscode-base/src/common/strings";
+import { onHost, readFile, writeFile } from "../base/host";
+import { installKeyboardDispatcher, executeCommand, registerCommand, commands, commandList, Command } from "../platform/commands";
+import { loadUserSettings, loadWorkspaceSettings, getString, getValue, updateValue } from "../platform/configuration";
+import { defineEditorThemes, applyTheme, findTheme, ColorTheme } from "../platform/theme";
+import { createLayout, layoutWorkbench, setTitlebarActive, setFullscreen, workbench } from "../workbench/layout";
+import { loadWorkspace, workspace } from "../workbench/services/workspace";
+import { sidebar, panel, auxiliarybar } from "../workbench/parts/parts";
+import { createActivityBar } from "../workbench/parts/activitybar/activitybar";
+import { registerContainers } from "../workbench/contrib/containers";
+import { registerCoreActions } from "../workbench/actions";
+import { createTitlebar } from "../workbench/parts/titlebar/titlebar";
+import { createEditorPart } from "../workbench/parts/editor/editor";
+import { createQuickInput } from "../workbench/parts/quickinput/quickinput";
+import { createNotifications } from "../workbench/parts/notifications/notifications";
+import { registerExplorer } from "../workbench/contrib/files/explorer";
+import { registerSearchView } from "../workbench/contrib/search/searchView";
+import { registerScm } from "../workbench/contrib/scm/scmView";
+import { registerDebug } from "../workbench/contrib/debug/debugView";
+import { registerExtensions } from "../workbench/contrib/extensions/extensionsView";
+import { registerTerminal } from "../workbench/contrib/terminal/terminalView";
+import { registerProblems } from "../workbench/contrib/markers/problemsView";
+import { registerOutput } from "../workbench/contrib/output/outputView";
+import { registerPorts } from "../workbench/contrib/remote/portsView";
+import { registerChat } from "../workbench/contrib/chat/chatView";
+import { registerPreferences } from "../workbench/contrib/preferences/preferences";
+import { registerThemes } from "../workbench/contrib/themes/themes";
+import { registerWelcome } from "../workbench/contrib/welcome/welcome";
+import { registerMarkdownPreview } from "../workbench/contrib/markdown/markdownPreview";
+import { registerStatusbarEntries } from "../workbench/contrib/statusbarEntries";
+import { registerApiCommands } from "../workbench/contrib/apiCommands";
+import { initScm } from "../workbench/services/scm";
+import { initTextMate } from "../workbench/services/textMate";
+import { openFile, openCustomEditor, activeFile, activeCodeEditor, CustomEditorInput, OpenOptions, defaultOpenOptions, pinnedOptions } from "../workbench/services/editorService";
+import { Marker, setMarkers } from "../workbench/services/markers";
+import { notify, notifyInfo, notifyWarning, notifyError, NotificationAction } from "../workbench/services/notification";
+import { showQuickPick, showInputBox, QuickPickItem, QuickPickOptions, InputBoxOptions } from "../workbench/services/quickInput";
+import { addStatusEntry, removeStatusEntry, StatusEntry, Alignment } from "../workbench/parts/statusbar/statusbar";
+
+extern JsValue globalThis;
+
+class WebEntryState {
+  bool mounted = false;
+  int statusCounter = 0;
+  int webviewCounter = 0;
+  JsValue lastCommandReturn = null as JsValue;
+  Map<string, JsValue> activeExtensions = new Map();
+}
+
+WebEntryState entryState = new WebEntryState();
+
+// ---- URI helpers -------------------------------------------------------------------------
+
+string uriToPath(JsValue resource) {
+  if (!resource.truthy()) {
+    return "";
+  }
+  if (resource is string) {
+    string s = resource;
+    if (s.startsWith("file://")) {
+      return s.slice(7);
+    }
+    return s;
+  }
+  if (resource.fsPath is string) {
+    return resource.fsPath as string;
+  }
+  if (resource.path is string) {
+    return resource.path as string;
+  }
+  return toStr(resource);
+}
+
+JsValue makeUri(string path) {
+  string p = if (path.startsWith("/")) { path } else { "/" + path };
+  return object {
+    scheme: "file",
+    path: p,
+    fsPath: p,
+    toString: () => ("file://" + p) as JsValue
+  };
+}
+
+// ---- Browser StatusBarItem bridge --------------------------------------------------------
+
+class WebStatusBarItem {
+  StatusEntry entry;
+  string text = "";
+  string tooltip = "";
+  string command = "";
+  bool disposed = false;
+
+  init(StatusEntry entry) {
+    this.entry = entry;
+    this.entry.setVisible(false);
+  }
+
+  void sync() {
+    if (!this.disposed) {
+      this.entry.update(this.text, this.tooltip, this.command);
+    }
+  }
+
+  void show() {
+    if (!this.disposed) {
+      this.sync();
+      this.entry.setVisible(true);
+    }
+  }
+
+  void hide() {
+    if (!this.disposed) {
+      this.entry.setVisible(false);
+    }
+  }
+
+  void dispose() {
+    if (!this.disposed) {
+      this.disposed = true;
+      removeStatusEntry(this.entry);
+    }
+  }
+}
+
+JsValue wrapStatusBarItem(WebStatusBarItem item) {
+  JsValue obj = object {
+    id: item.entry.id,
+    show: () => { item.show(); },
+    hide: () => { item.hide(); },
+    dispose: () => { item.dispose(); }
+  };
+  globalThis.Object.defineProperty(obj, "text", object {
+    enumerable: true,
+    get: () => item.text as JsValue,
+    set: (JsValue v) => {
+      item.text = toStr(v);
+      item.sync();
+    }
+  });
+  globalThis.Object.defineProperty(obj, "tooltip", object {
+    enumerable: true,
+    get: () => item.tooltip as JsValue,
+    set: (JsValue v) => {
+      item.tooltip = toStr(v);
+      item.sync();
+    }
+  });
+  globalThis.Object.defineProperty(obj, "command", object {
+    enumerable: true,
+    get: () => item.command as JsValue,
+    set: (JsValue v) => {
+      if (v is string) {
+        item.command = v;
+      } else if (v.truthy() && v.command is string) {
+        item.command = v.command as string;
+      } else {
+        item.command = "";
+      }
+      item.sync();
+    }
+  });
+  return obj;
+}
+
+// ---- Browser WebviewPanel bridge ---------------------------------------------------------
+
+class WebviewPanelBridge {
+  string viewType;
+  string title;
+  string key;
+  string html = "";
+  HTMLElement? hostEl = null;
+  HTMLElement? contentEl = null;
+  (func(JsValue)->void)[] msgListeners = [];
+  (func()->void)[] disposeListeners = [];
+  bool disposed = false;
+
+  init(string viewType, string title, string key) {
+    this.viewType = viewType;
+    this.title = title;
+    this.key = key;
+  }
+
+  void renderInto(HTMLElement container) {
+    this.hostEl = container;
+    HTMLElement wrap = div(container, "vscodelil-webview-panel");
+    wrap.setAttribute("data-view-type", this.viewType);
+    wrap.setAttribute("data-webview-title", this.title);
+    wrap.style.width = "100%";
+    wrap.style.height = "100%";
+    wrap.style.overflow = "auto";
+    wrap.style.setProperty("box-sizing", "border-box");
+    wrap.style.setProperty("padding", "16px 24px");
+    wrap.style.backgroundColor = "var(--vscode-editor-background)";
+    wrap.style.color = "var(--vscode-editor-foreground)";
+    HTMLElement body = div(wrap, "vscodelil-webview-content");
+    this.contentEl = body;
+    if (this.html.length > 0) {
+      body.innerHTML = this.html;
+    }
+  }
+
+  void setHtml(string nextHtml) {
+    this.html = nextHtml;
+    HTMLElement? body = this.contentEl;
+    if (body != null) {
+      body.innerHTML = nextHtml;
+    }
+  }
+
+  void deliverMessage(JsValue msg) {
+    for (func(JsValue)->void cb of this.msgListeners.slice(0)) {
+      try {
+        cb(msg);
+      } catch (auto e) {
+      }
+    }
+  }
+
+  void postMessageToView(JsValue msg) {
+    HTMLElement? body = this.contentEl;
+    if (body != null) {
+      try {
+        JsValue ev = JS.construct(globalThis.CustomEvent, "vscodelil-webview-message", object { detail: msg });
+        (body as JsValue).dispatchEvent(ev);
+      } catch (auto e) {
+      }
+    }
+  }
+
+  void dispose() {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    for (func()->void cb of this.disposeListeners.slice(0)) {
+      try {
+        cb();
+      } catch (auto e) {
+      }
+    }
+    this.disposeListeners = [];
+    this.msgListeners = [];
+  }
+}
+
+JsValue createWebviewPanelImpl(string viewType, string title, JsValue viewColumn, JsValue opts) {
+  entryState.webviewCounter = entryState.webviewCounter + 1;
+  string key = viewType + "#" + entryState.webviewCounter;
+  WebviewPanelBridge bridge = new WebviewPanelBridge(viewType, title, key);
+  CustomEditorInput input = new CustomEditorInput("webview." + viewType, key, title, (HTMLElement container) => {
+    bridge.renderInto(container);
+  });
+  input.icon = "preview";
+  input.onDispose = () => {
+    bridge.dispose();
+  };
+
+  OpenOptions openOpts = pinnedOptions();
+  if (typeof viewColumn == "number" && (viewColumn as float).floor().toInt() >= 2) {
+    openOpts.sideBySide = true;
+  }
+  openCustomEditor(input, openOpts);
+
+  JsValue webviewObj = object {
+    options: if (opts.truthy()) { opts } else { object {} },
+    postMessage: (JsValue msg) => {
+      bridge.postMessageToView(msg);
+      return globalThis.Promise.resolve(true);
+    },
+    onDidReceiveMessage: (JsValue cb) => {
+      func(JsValue)->void listener = (JsValue m) => {
+        if (typeof cb == "function") {
+          cb(m);
+        }
+      };
+      bridge.msgListeners.push(listener);
+      return object {
+        dispose: () => {
+          int idx = bridge.msgListeners.indexOf(listener);
+          if (idx >= 0) {
+            bridge.msgListeners.splice(idx, 1);
+          }
+        }
+      };
+    }
+  };
+  globalThis.Object.defineProperty(webviewObj, "html", object {
+    enumerable: true,
+    get: () => bridge.html as JsValue,
+    set: (JsValue v) => {
+      bridge.setHtml(toStr(v));
+    }
+  });
+
+  JsValue panelObj = object {
+    viewType: viewType,
+    webview: webviewObj,
+    reveal: () => {
+      openCustomEditor(input, openOpts);
+    },
+    onDidDispose: (JsValue cb) => {
+      func()->void fn = () => {
+        if (typeof cb == "function") {
+          cb();
+        }
+      };
+      bridge.disposeListeners.push(fn);
+      return object {
+        dispose: () => {
+          int idx = bridge.disposeListeners.indexOf(fn);
+          if (idx >= 0) {
+            bridge.disposeListeners.splice(idx, 1);
+          }
+        }
+      };
+    },
+    dispose: () => {
+      bridge.dispose();
+    }
+  };
+  globalThis.Object.defineProperty(panelObj, "title", object {
+    enumerable: true,
+    get: () => bridge.title as JsValue,
+    set: (JsValue v) => {
+      bridge.title = toStr(v);
+      input.name = bridge.title;
+    }
+  });
+  return panelObj;
+}
+
+// ---- Browser DiagnosticCollection bridge -> services/markers.lil -------------------------
+
+int mapDiagnosticSeverity(JsValue raw) {
+  if (typeof raw != "number") {
+    return 8;
+  }
+  int s = (raw as float).floor().toInt();
+  return match (s) {
+    0 => 8,
+    1 => 4,
+    2 => 2,
+    3 => 1,
+    _ => 8
+  };
+}
+
+class WebDiagnosticCollection {
+  string name;
+  Map<string, JsValue> rawByPath = new Map();
+
+  init(string name) {
+    this.name = name;
+  }
+
+  void setForPath(string path, JsValue diags) {
+    if (!diags.truthy()) {
+      this.deletePath(path);
+      return;
+    }
+    JsValue[] list = toArray(diags);
+    if (list.length == 0) {
+      this.deletePath(path);
+      return;
+    }
+    Marker[] markers = [];
+    for (JsValue d of list) {
+      int line = 1;
+      int col = 1;
+      int endLine = 1;
+      int endCol = 2;
+      if (d.range.truthy()) {
+        JsValue r = d.range;
+        if (r.start.truthy()) {
+          line = (r.start.line as JsValue as int) + 1;
+          col = (r.start.character as JsValue as int) + 1;
+        }
+        if (r.end.truthy()) {
+          endLine = (r.end.line as JsValue as int) + 1;
+          endCol = (r.end.character as JsValue as int) + 1;
+        } else {
+          endLine = line;
+          endCol = col + 1;
+        }
+      } else {
+        if (typeof d.line == "number") {
+          line = (d.line as float).floor().toInt();
+        }
+        if (typeof d.column == "number") {
+          col = (d.column as float).floor().toInt();
+        }
+        endLine = if (typeof d.endLine == "number") { (d.endLine as float).floor().toInt() } else { line };
+        endCol = if (typeof d.endColumn == "number") { (d.endColumn as float).floor().toInt() } else { col + 1 };
+      }
+      int sev = mapDiagnosticSeverity(d.severity);
+      string msg = toStr(d.message);
+      Marker mk = new Marker(path, this.name, sev, msg, line, col, endLine, endCol);
+      if (d.source is string) {
+        mk.source = d.source as string;
+      } else {
+        mk.source = this.name;
+      }
+      if (d.code != null && !isUndefined(d.code)) {
+        mk.code = toStr(d.code);
+      }
+      markers.push(mk);
+    }
+    this.rawByPath.set(path, diags);
+    setMarkers(this.name, path, markers);
+  }
+
+  void deletePath(string path) {
+    this.rawByPath.delete(path);
+    setMarkers(this.name, path, []);
+  }
+
+  void clearAll() {
+    string[] paths = [];
+    for (string p, JsValue v of this.rawByPath) {
+      paths.push(p);
+    }
+    this.rawByPath = new Map();
+    for (string p of paths) {
+      setMarkers(this.name, p, []);
+    }
+  }
+}
+
+JsValue createDiagnosticCollectionImpl(string name) {
+  string owner = if (name.length > 0) { name } else { "web-extension" };
+  WebDiagnosticCollection col = new WebDiagnosticCollection(owner);
+  return object {
+    name: owner,
+    set: (JsValue first, JsValue second) => {
+      if (first.truthy() && first.isArray() && isUndefined(second)) {
+        for (JsValue pair of toArray(first)) {
+          string p = uriToPath(pair[0]);
+          if (p.length > 0) {
+            col.setForPath(p, pair[1]);
+          }
+        }
+        return;
+      }
+      string p = uriToPath(first);
+      if (p.length > 0) {
+        col.setForPath(p, second);
+      }
+    },
+    delete: (JsValue uri) => {
+      string p = uriToPath(uri);
+      if (p.length > 0) {
+        col.deletePath(p);
+      }
+    },
+    clear: () => {
+      col.clearAll();
+    },
+    get: (JsValue uri) => {
+      string p = uriToPath(uri);
+      JsValue? v = col.rawByPath.get(p);
+      return if (v != null) { v } else { undefined };
+    },
+    has: (JsValue uri) => {
+      string p = uriToPath(uri);
+      return col.rawByPath.has(p);
+    },
+    dispose: () => {
+      col.clearAll();
+    }
+  };
+}
+
+// ---- Command title lookup from extension contributes -------------------------------------
+
+string contributedCommandTitle(JsValue extMeta, string id) {
+  if (extMeta.truthy() && extMeta.contributes.truthy() && extMeta.contributes.commands.truthy()) {
+    for (JsValue entry of toArray(extMeta.contributes.commands)) {
+      if (toStr(entry.command) == id && entry.title is string) {
+        return entry.title as string;
+      }
+    }
+  }
+  int dot = id.indexOf(".");
+  if (dot >= 0 && dot + 1 < id.length) {
+    return id.slice(dot + 1);
+  }
+  return id;
+}
+
+string contributedCommandCategory(JsValue extMeta, string id) {
+  if (extMeta.truthy() && extMeta.contributes.truthy() && extMeta.contributes.commands.truthy()) {
+    for (JsValue entry of toArray(extMeta.contributes.commands)) {
+      if (toStr(entry.command) == id && entry.category is string) {
+        return entry.category as string;
+      }
+    }
+  }
+  if (extMeta.truthy() && extMeta.displayName is string) {
+    return extMeta.displayName as string;
+  }
+  return "";
+}
+
+// ---- Public Export: createVscodeApi ------------------------------------------------------
+
+export JsValue createVscodeApi(JsValue extMeta) {
+  JsValue uriApi = object {
+    file: (string p) => makeUri(p),
+    parse: (string raw) => makeUri(uriToPath(raw as JsValue))
+  };
+
+  JsValue commandsApi = object {
+    registerCommand: (string id, JsValue callback, JsValue titleOverride) => {
+      string title = contributedCommandTitle(extMeta, id);
+      if (titleOverride is string) {
+        if (titleOverride.length > 0) {
+          title = titleOverride;
+        }
+      }
+      string category = contributedCommandCategory(extMeta, id);
+      Command registered = registerCommand(id, title, category, (JsValue arg) => {
+        if (typeof callback == "function") {
+          entryState.lastCommandReturn = callback(arg);
+        }
+      });
+      return object {
+        dispose: () => {
+          Command? cur = commands.get(id);
+          if (cur == registered) {
+            commands.delete(id);
+          }
+          int idx = commandList.indexOf(registered);
+          if (idx >= 0) {
+            commandList.splice(idx, 1);
+          }
+        }
+      };
+    },
+    executeCommand: (string id, JsValue arg) => {
+      entryState.lastCommandReturn = null as JsValue;
+      bool ok = executeCommand(id, arg);
+      JsValue ret = entryState.lastCommandReturn;
+      entryState.lastCommandReturn = null as JsValue;
+      if (ret.truthy() && typeof ret.then == "function") {
+        return ret;
+      }
+      if (!isUndefined(ret) && !JS.strictEqual(ret, null as JsValue)) {
+        return globalThis.Promise.resolve(ret);
+      }
+      return globalThis.Promise.resolve(ok);
+    }
+  };
+
+  JsValue windowApi = object {
+    showInformationMessage: (string message, JsValue item1, JsValue item2) => {
+      JsValue P = globalThis.Promise;
+      return new P((JsValue resolve, JsValue reject) => {
+        NotificationAction[] actions = [];
+        for (JsValue item of [item1, item2]) {
+          if (item is string) {
+            string lbl = item;
+            actions.push(new NotificationAction(lbl, () => { resolve(lbl as JsValue); }));
+          }
+        }
+        notify("info", message, actions);
+        if (actions.length == 0) {
+          resolve(undefined);
+        }
+      });
+    },
+    showWarningMessage: (string message) => {
+      notifyWarning(message);
+      return globalThis.Promise.resolve(undefined);
+    },
+    showErrorMessage: (string message) => {
+      notifyError(message);
+      return globalThis.Promise.resolve(undefined);
+    },
+    createStatusBarItem: (JsValue first, JsValue second, JsValue third) => {
+      entryState.statusCounter = entryState.statusCounter + 1;
+      string itemId = "ext.status." + entryState.statusCounter;
+      int alignCode = 1;
+      float prio = 100.0;
+      if (first is string) {
+        itemId = first;
+        if (typeof second == "number") {
+          alignCode = (second as float).floor().toInt();
+        }
+        if (typeof third == "number") {
+          prio = third as float;
+        }
+      } else {
+        if (typeof first == "number") {
+          alignCode = (first as float).floor().toInt();
+        }
+        if (typeof second == "number") {
+          prio = second as float;
+        }
+      }
+      Alignment align = if (alignCode == 2) { Alignment.Right } else { Alignment.Left };
+      StatusEntry entry = addStatusEntry(itemId, align, prio, "", "", "", "");
+      WebStatusBarItem item = new WebStatusBarItem(entry);
+      return wrapStatusBarItem(item);
+    },
+    createWebviewPanel: (string viewType, string title, JsValue viewColumn, JsValue opts) => {
+      return createWebviewPanelImpl(viewType, title, viewColumn, opts);
+    },
+    showQuickPick: (JsValue rawItems, JsValue rawOpts) => {
+      JsValue P = globalThis.Promise;
+      return new P((JsValue resolve, JsValue reject) => {
+        QuickPickItem[] qpItems = [];
+        for (JsValue x of toArray(rawItems)) {
+          if (x is string) {
+            qpItems.push(new QuickPickItem(x, x as JsValue));
+          } else if (x.truthy()) {
+            QuickPickItem it = new QuickPickItem(toStr(x.label), x);
+            if (x.description is string) {
+              it.description = x.description as string;
+            }
+            if (x.detail is string) {
+              it.detail = x.detail as string;
+            }
+            qpItems.push(it);
+          }
+        }
+        QuickPickOptions qopts = new QuickPickOptions();
+        if (rawOpts.truthy() && typeof rawOpts == "object") {
+          if (rawOpts.placeHolder is string) {
+            qopts.placeholder = rawOpts.placeHolder as string;
+          }
+          if (rawOpts.title is string) {
+            qopts.title = rawOpts.title as string;
+          }
+          qopts.canPickMany = rawOpts.canPickMany.truthy();
+        }
+        qopts.onCancel = () => { resolve(undefined); };
+        showQuickPick(qpItems, qopts, (QuickPickItem[] chosen) => {
+          if (chosen.length == 0) {
+            resolve(undefined);
+            return;
+          }
+          if (qopts.canPickMany) {
+            JsValue[] vals = [];
+            for (QuickPickItem c of chosen) {
+              vals.push(c.data);
+            }
+            resolve(vals as JsValue);
+          } else {
+            resolve(chosen[0].data);
+          }
+        });
+      });
+    },
+    showInputBox: (JsValue rawOpts) => {
+      JsValue P = globalThis.Promise;
+      return new P((JsValue resolve, JsValue reject) => {
+        InputBoxOptions iopts = new InputBoxOptions();
+        if (rawOpts.truthy() && typeof rawOpts == "object") {
+          if (rawOpts.prompt is string) {
+            iopts.prompt = rawOpts.prompt as string;
+          }
+          if (rawOpts.placeHolder is string) {
+            iopts.placeholder = rawOpts.placeHolder as string;
+          }
+          if (rawOpts.value is string) {
+            iopts.value = rawOpts.value as string;
+          }
+          if (rawOpts.title is string) {
+            iopts.title = rawOpts.title as string;
+          }
+          iopts.password = rawOpts.password.truthy();
+        }
+        showInputBox(iopts, (string val) => {
+          resolve(val as JsValue);
+        });
+      });
+    }
+  };
+
+  globalThis.Object.defineProperty(windowApi, "activeTextEditor", object {
+    enumerable: true,
+    get: () => {
+      string p = activeFile();
+      if (p.length == 0) {
+        return undefined;
+      }
+      JsValue ce = activeCodeEditor() as JsValue;
+      string lang = languageForPath(p);
+      return object {
+        document: object {
+          uri: makeUri(p),
+          fileName: p,
+          languageId: lang,
+          getText: () => {
+            if (ce.truthy()) {
+              return ce.getValue();
+            }
+            return getVfsFile(p) as JsValue;
+          }
+        }
+      };
+    }
+  });
+
+  JsValue workspaceApi = object {
+    getConfiguration: (JsValue sectionVal) => {
+      string prefix = "";
+      if (sectionVal is string) {
+        if (sectionVal.length > 0) {
+          prefix = sectionVal + ".";
+        }
+      }
+      return object {
+        get: (string key, JsValue fallback) => {
+          JsValue v = getValue(prefix + key);
+          if (JS.strictEqual(v, null as JsValue) || isUndefined(v)) {
+            return fallback;
+          }
+          return v;
+        },
+        has: (string key) => {
+          JsValue v = getValue(prefix + key);
+          return !JS.strictEqual(v, null as JsValue) && !isUndefined(v);
+        },
+        update: (string key, JsValue value) => {
+          updateValue(prefix + key, value);
+          return globalThis.Promise.resolve(undefined);
+        }
+      };
+    },
+    readFile: (JsValue pathOrUri) => {
+      return readFile(uriToPath(pathOrUri)) as JsValue;
+    },
+    writeFile: (JsValue pathOrUri, string content) => {
+      return writeFile(uriToPath(pathOrUri), content) as JsValue;
+    },
+    openTextDocument: (JsValue pathOrUri) => {
+      string p = uriToPath(pathOrUri);
+      return readFile(p).then((string text) => {
+        return object {
+          uri: makeUri(p),
+          fileName: p,
+          languageId: languageForPath(p),
+          getText: () => text as JsValue
+        };
+      }) as JsValue;
+    }
+  };
+
+  globalThis.Object.defineProperty(workspaceApi, "workspaceFolders", object {
+    enumerable: true,
+    get: () => {
+      if (workspace.folder.length == 0) {
+        JsValue[] empty = [];
+        return empty as JsValue;
+      }
+      JsValue[] folders = [object {
+        uri: makeUri(workspace.folder),
+        name: workspace.name,
+        index: 0
+      }];
+      return folders as JsValue;
+    }
+  });
+
+  JsValue languagesApi = object {
+    createDiagnosticCollection: (JsValue nameVal) => {
+      string nm = if (nameVal is string) { nameVal } else { "web-extension" };
+      return createDiagnosticCollectionImpl(nm);
+    }
+  };
+
+  return object {
+    version: "1.149.0",
+    DiagnosticSeverity: object { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+    StatusBarAlignment: object { Left: 1, Right: 2 },
+    Uri: uriApi,
+    commands: commandsApi,
+    window: windowApi,
+    workspace: workspaceApi,
+    languages: languagesApi
+  };
+}
+
+// ---- Public Export: registerJsExtension --------------------------------------------------
+
+export JsValue registerJsExtension(JsValue extDef) {
+  if (!extDef.truthy() || typeof extDef != "object") {
+    throw JS.construct(globalThis.Error, "registerJsExtension requires an extension definition object");
+  }
+  string id = if (extDef.id is string && (extDef.id as string).length > 0) { extDef.id as string } else { "js.extension." + (entryState.activeExtensions.size + 1) };
+  string displayName = if (extDef.displayName is string) { extDef.displayName as string } else { id };
+  string version = if (extDef.version is string) { extDef.version as string } else { "1.0.0" };
+  string description = if (extDef.description is string) { extDef.description as string } else { "" };
+  string publisher = if (extDef.publisher is string) { extDef.publisher as string } else { "js" };
+  int dot = id.indexOf(".");
+  string shortName = if (dot >= 0) { id.slice(dot + 1) } else { id };
+  if (!(extDef.publisher is string) && dot > 0) {
+    publisher = id.slice(0, dot);
+  }
+
+  JsValue meta = object {
+    id: id,
+    name: shortName,
+    displayName: displayName,
+    version: version,
+    description: description,
+    publisher: publisher,
+    contributes: extDef.contributes
+  };
+  registerWebExtensionMeta(meta);
+
+  JsValue[] subs = [];
+  Map<string, JsValue> globalStore = new Map();
+  Map<string, JsValue> wsStore = new Map();
+  JsValue context = object {
+    subscriptions: subs as JsValue,
+    extensionPath: "/extensions/" + id,
+    extensionUri: makeUri("/extensions/" + id),
+    globalState: object {
+      get: (string k, JsValue def) => {
+        JsValue? v = globalStore.get(k);
+        return if (v != null) { v } else { def };
+      },
+      update: (string k, JsValue v) => {
+        globalStore.set(k, v);
+        return globalThis.Promise.resolve(undefined);
+      }
+    },
+    workspaceState: object {
+      get: (string k, JsValue def) => {
+        JsValue? v = wsStore.get(k);
+        return if (v != null) { v } else { def };
+      },
+      update: (string k, JsValue v) => {
+        wsStore.set(k, v);
+        return globalThis.Promise.resolve(undefined);
+      }
+    }
+  };
+
+  JsValue vscodeApi = createVscodeApi(meta);
+  JsValue activationResult = null as JsValue;
+  if (typeof extDef.activate == "function") {
+    activationResult = extDef.activate(context, vscodeApi);
+  }
+
+  JsValue handle = object {
+    id: id,
+    exports: activationResult,
+    dispose: () => {
+      if (typeof extDef.deactivate == "function") {
+        try {
+          extDef.deactivate();
+        } catch (auto e) {
+        }
+      }
+      for (JsValue d of toArray(context.subscriptions)) {
+        if (d.truthy() && typeof d.dispose == "function") {
+          try {
+            d.dispose();
+          } catch (auto e) {
+          }
+        }
+      }
+      entryState.activeExtensions.delete(id);
+    }
+  };
+  entryState.activeExtensions.set(id, handle);
+  return handle;
+}
+
+// ---- Public Command & File Exports -------------------------------------------------------
+
+export bool runWorkbenchCommand(string id, JsValue arg) {
+  return executeCommand(id, arg);
+}
+
+export void openWorkbenchFile(string path, JsValue options) {
+  OpenOptions o = defaultOpenOptions();
+  if (options.truthy() && typeof options == "object") {
+    if (options.preview is bool) {
+      o.preview = options.preview.truthy();
+    }
+    if (options.pinned is bool) {
+      o.pinned = options.pinned.truthy();
+    }
+    if (options.preserveFocus is bool) {
+      o.preserveFocus = options.preserveFocus.truthy();
+    }
+    if (options.sideBySide is bool) {
+      o.sideBySide = options.sideBySide.truthy();
+    }
+    if (typeof options.line == "number") {
+      o.line = (options.line as float).floor().toInt();
+    }
+    if (typeof options.column == "number") {
+      o.column = (options.column as float).floor().toInt();
+    }
+  }
+  openFile(path, o);
+}
+
+export void setVirtualFile(string path, string content) {
+  setVfsFile(path, content);
+}
+
+export string getVirtualFile(string path) {
+  return getVfsFile(path);
+}
+
+// ---- Public Export: mountWorkbench -------------------------------------------------------
+
+export async JsValue mountWorkbench(JsValue container, JsValue options) {
+  installWebHost(options);
+  HTMLElement target = if (container.truthy()) { container as HTMLElement } else { document.body };
+
+  if (!entryState.mounted) {
+    entryState.mounted = true;
+    installFastPaint();
+    installKeyboardDispatcher();
+    await loadWorkspace();
+    await loadUserSettings();
+    await loadWorkspaceSettings(workspace.folder);
+    await monacoReady();
+    defineEditorThemes();
+    ColorTheme? theme = findTheme(getString("workbench.colorTheme"));
+    if (theme != null) {
+      applyTheme(theme);
+    }
+    initTextMate();
+    createLayout(target);
+
+    registerContainers();
+    registerExplorer();
+    registerSearchView();
+    registerScm();
+    registerDebug();
+    registerExtensions();
+    registerProblems();
+    registerOutput();
+    registerTerminal();
+    registerPorts();
+    registerChat();
+    registerCoreActions();
+    registerPreferences();
+    registerThemes();
+    registerMarkdownPreview();
+    registerStatusbarEntries();
+    registerApiCommands();
+
+    createTitlebar();
+    createEditorPart();
+    createQuickInput();
+    createNotifications();
+    createActivityBar(sidebar);
+    panel.renderTabs();
+    auxiliarybar.renderTabs();
+    sidebar.open("workbench.view.explorer");
+    auxiliarybar.open("workbench.panel.chat");
+    registerWelcome();
+    initScm();
+
+    JsValue initExtras = JS.get(globalThis, "__vscodelilInitExtras");
+    if (initExtras.truthy() && typeof initExtras == "function") {
+      initExtras();
+    }
+
+    onHost("menu.command", (JsValue id) => { executeCommand(id as string, null as JsValue); });
+    onHost("window.focus", (JsValue focused) => { setTitlebarActive(focused.truthy()); });
+    onHost("window.fullscreen", (JsValue on) => { setFullscreen(on.truthy()); });
+    window.addEventListener("focus", (Event e) => { setTitlebarActive(true); });
+    window.addEventListener("blur", (Event e) => { setTitlebarActive(false); });
+    setTitlebarActive(true);
+    layoutWorkbench();
+  } else {
+    await loadWorkspace();
+    layoutWorkbench();
+  }
+
+  if (options.truthy() && typeof options == "object") {
+    if (options.extensions.truthy() && options.extensions.isArray()) {
+      for (JsValue ext of toArray(options.extensions)) {
+        registerJsExtension(ext);
+      }
+    }
+    if (options.initialFile is string && (options.initialFile as string).length > 0) {
+      openWorkbenchFile(options.initialFile as string, object { preview: false, pinned: true });
+    }
+  }
+
+  target.setAttribute("data-ready", "true");
+  document.body.setAttribute("data-ready", "true");
+
+  return object {
+    executeCommand: (string id, JsValue arg) => executeCommand(id, arg),
+    openFile: (string p, JsValue opts) => { openWorkbenchFile(p, opts); },
+    registerJsExtension: (JsValue extDef) => registerJsExtension(extDef),
+    createVscodeApi: (JsValue meta) => createVscodeApi(meta),
+    setFile: (string p, string content) => { setVfsFile(p, content); },
+    getFile: (string p) => getVfsFile(p) as JsValue,
+    listFiles: () => listVfsFiles() as JsValue,
+    layout: () => { layoutWorkbench(); },
+    dispose: () => {
+      for (string id, JsValue ext of entryState.activeExtensions) {
+        if (ext.truthy() && typeof ext.dispose == "function") {
+          ext.dispose();
+        }
+      }
+      entryState.activeExtensions = new Map();
+      workbench.remove();
+      target.removeAttribute("data-ready");
+      document.body.removeAttribute("data-ready");
+      entryState.mounted = false;
+    }
+  };
+}
+
+// Only auto-mount when explicitly opted in via <body data-vscodelil-auto="true">.
+void checkAutoMount() {
+  JsValue body = document.body as JsValue;
+  if (body.truthy() && (body.getAttribute("data-vscodelil-auto") as JsValue as string) == "true") {
+    mountWorkbench(body, object {});
+  }
+}
+
+if ((document as JsValue).readyState == "loading" as JsValue) {
+  document.addEventListener("DOMContentLoaded", (Event e) => { checkAutoMount(); });
+} else {
+  checkAutoMount();
+}
