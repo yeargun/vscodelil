@@ -1,36 +1,59 @@
 // Status bar (vs/workbench/browser/parts/statusbar): left and right item lists. Contributions
 // add entries with addStatusEntry; text supports $(codicon) syntax like VS Code.
+//
+// Internals are flat: alignment is an enum, compact placement is a direct entry reference,
+// each side keeps its entries sorted on insert, DOM nodes move only when out of place, and the
+// position classes (first/last-visible, compact-left/right) are a flags value per entry of which
+// only the changed bits touch the DOM. Strings exist only at the DOM edge.
 
-import { HTMLElement, Event, el, append, div, toggleClass, span, document } from "vscode-base/src/browser/dom";
+import { HTMLElement, Event, el, append, div, document } from "vscode-base/src/browser/dom";
 import { statusbarPart } from "../../layout";
 import { executeCommand } from "../../../platform/commands";
-import { sortBy } from "vscode-base/src/common/strings";
-import { onDidColorThemeChange, ColorTheme } from "../../../platform/theme";
+import { onDidColorThemeChange, ColorTheme, ThemeKind, currentTheme } from "../../../platform/theme";
 import { hasFolder, onDidChangeWorkspace } from "../../services/workspace";
+
+// StatusbarAlignment.
+export enum Alignment { Left, Right }
+
+// The classes statusbarPart computes from an entry's position.
+flags enum Mark: int { First = 1, Last = 2, CompactLeft = 4, CompactRight = 8 }
+
+Mark noMarks() {
+  return Mark.First ^ Mark.First;
+}
+
+string alignmentClass(Alignment a) {
+  return match(a) { Alignment.Left => "left", Alignment.Right => "right" };
+}
 
 export class StatusEntry {
   string id;
-  string alignment;     // "left" | "right"
+  Alignment alignment;
   float priority;
   string text = "";
   string tooltip = "";
   string command = "";
-  string extraClass = "";
+  // IStatusbarEntry.ariaLabel; empty falls back to the tooltip, then the text.
+  string ariaLabel = "";
   bool visible = true;
-  // Compact placement next to another entry (IStatusbarEntryLocation with compact: true):
-  // the id of that entry and which side of it this one sits on.
-  string compactLocation = "";
-  string compactAlignment = "";
-  string backgroundColor = "";
-  string color = "";
+  // Compact placement (IStatusbarEntryLocation with compact: true): the entry this one sits
+  // against and on which side of it.
+  StatusEntry? compactLocation = null;
+  Alignment compactAlignment = Alignment.Left;
+  bool attached = false;
+  Mark marks = noMarks();
+  Mark pendingMarks = noMarks();
+  string appliedAria = "";
+  bool rendered = false;
   HTMLElement element;
   HTMLElement label;
-  init(string id, string alignment, float priority) {
+  init(string id, Alignment alignment, float priority) {
     this.id = id;
     this.alignment = alignment;
     this.priority = priority;
-    this.element = el("div", "statusbar-item " + alignment);
+    this.element = el("div", "statusbar-item " + alignmentClass(alignment));
     this.element.id = id;
+    this.element.setAttribute("custom-hover", "true");
     this.label = append(this.element, el("a", "statusbar-item-label"));
     this.label.setAttribute("role", "button");
     this.label.tabIndex = -1;
@@ -44,189 +67,267 @@ export class StatusEntry {
     this.label.addEventListener("mouseover", (Event e) => { compactHover(self, true); });
     this.label.addEventListener("mouseout", (Event e) => { compactHover(self, false); });
   }
-  // IStatusbarEntry.ariaLabel; empty falls back to the tooltip, then the text.
-  string ariaLabel = "";
+  // Writes only what changed.
   void update(string text, string tooltip, string command) {
-    this.text = text;
-    this.tooltip = tooltip;
-    this.command = command;
-    renderLabel(this.label, text);
+    bool first = !this.rendered;
+    this.rendered = true;
+    if (first || text != this.text) {
+      this.text = text;
+      renderLabel(this.label, text);
+    }
+    if (tooltip != this.tooltip) {
+      this.tooltip = tooltip;
+      if (tooltip.length > 0) {
+        this.label.title = tooltip;
+      }
+    }
+    if (first || command != this.command) {
+      bool had = this.command.length > 0;
+      this.command = command;
+      bool has = command.length > 0;
+      if (first || had != has) {
+        if (has) {
+          this.element.classList.add("has-command");
+          this.label.classList.remove("disabled");
+        } else {
+          this.element.classList.remove("has-command");
+          this.label.classList.add("disabled");
+        }
+      }
+    }
     string aria = this.ariaLabel;
     if (aria.length == 0) {
       aria = if (tooltip.length > 0) { tooltip } else { text };
     }
-    this.element.setAttribute("aria-label", aria);
-    this.element.setAttribute("custom-hover", "true");
-    this.label.setAttribute("aria-label", aria);
-    if (tooltip.length > 0) {
-      this.label.title = tooltip;
+    if (first || aria != this.appliedAria) {
+      this.appliedAria = aria;
+      this.element.setAttribute("aria-label", aria);
+      this.label.setAttribute("aria-label", aria);
     }
-    toggleClass(this.element, "has-command", command.length > 0);
-    toggleClass(this.label, "disabled", command.length == 0);
   }
   void setVisible(bool visible) {
+    if (visible == this.visible) {
+      return;
+    }
     this.visible = visible;
-    layoutEntries();
+    this.element.style.display = if (visible) { "" } else { "none" };
+    refreshMarks();
   }
 }
 
 // "$(git-branch) main" → <span class="codicon codicon-git-branch"></span> main
 export void renderLabel(HTMLElement target, string text) {
-  target.innerHTML = "";
+  target.textContent = "";
+  int start = 0;
   int i = 0;
-  string buf = "";
-  while (i < text.length) {
-    if (text.charAt(i) == "$" && i + 1 < text.length && text.charAt(i + 1) == "(") {
+  int n = text.length;
+  while (i < n) {
+    // '$' (36) followed by '(' (40)
+    if (text.charCodeAt(i) == 36 && i + 1 < n && text.charCodeAt(i + 1) == 40) {
       int close = text.indexOf(")", i);
       if (close > 0) {
-        if (buf.length > 0) {
-          append(target, document_text(buf));
-          buf = "";
+        if (i > start) {
+          target.appendChild(textNode(text.slice(start, i)));
         }
         string name = text.slice(i + 2, close);
-        string cls = "codicon codicon-" + name.split("~spin").join("");
         if (name.endsWith("~spin")) {
-          cls = cls + " codicon-modifier-spin";
+          append(target, el("span", "codicon codicon-" + name.slice(0, name.length - 5) + " codicon-modifier-spin"));
+        } else {
+          append(target, el("span", "codicon codicon-" + name));
         }
-        append(target, el("span", cls));
         i = close + 1;
+        start = i;
         continue;
       }
     }
-    buf = buf + text.charAt(i);
     i = i + 1;
   }
-  if (buf.length > 0) {
-    append(target, document_text(buf));
+  if (n > start) {
+    target.appendChild(textNode(text.slice(start, n)));
   }
 }
 
-HTMLElement document_text(string text) {
+HTMLElement textNode(string text) {
   return document.createTextNode(text) as JsValue as HTMLElement;
 }
 
 HTMLElement leftItems = div(statusbarPart.element, "left-items items-container");
 HTMLElement rightItems = div(statusbarPart.element, "right-items items-container");
-StatusEntry[] entries = [];
+// Each side in priority order, highest first (ties keep insertion order).
+StatusEntry[] leftEntries = [];
+StatusEntry[] rightEntries = [];
 
-export StatusEntry addStatusEntry(string id, string alignment, float priority, string text, string tooltip, string command) {
+// IStatusbarEntry: an empty ariaLabel falls back to the tooltip, then the text.
+export StatusEntry addStatusEntry(string id, Alignment alignment, float priority, string text, string ariaLabel, string tooltip, string command) {
   StatusEntry e = new StatusEntry(id, alignment, priority);
+  e.ariaLabel = ariaLabel;
   e.update(text, tooltip, command);
-  entries.push(e);
-  layoutEntries();
+  StatusEntry[] list = if (alignment == Alignment.Left) { leftEntries } else { rightEntries };
+  int at = list.length;
+  for (int i = 0; i < list.length; i++) {
+    if (list[i].priority < priority) {
+      at = i;
+      break;
+    }
+  }
+  list.push(e);
+  for (int i = list.length - 1; i > at; i--) {
+    list[i] = list[i - 1];
+  }
+  list[at] = e;
+  e.attached = true;
+  // Left: DOM order is priority order. Right: reversed, so the highest priority is rightmost.
+  if (alignment == Alignment.Left) {
+    HTMLElement? next = if (at + 1 < list.length) { list[at + 1].element as JsValue as HTMLElement? } else { null };
+    leftItems.insertBefore(e.element, next);
+  } else {
+    HTMLElement? next = if (at > 0) { list[at - 1].element as JsValue as HTMLElement? } else { null };
+    rightItems.insertBefore(e.element, next);
+  }
+  refreshMarks();
   return e;
 }
 
 export void removeStatusEntry(StatusEntry e) {
-  int i = entries.indexOf(e);
+  StatusEntry[] list = if (e.alignment == Alignment.Left) { leftEntries } else { rightEntries };
+  int i = list.indexOf(e);
   if (i >= 0) {
-    entries.splice(i, 1);
+    list.splice(i, 1);
   }
+  e.attached = false;
   e.element.remove();
-  layoutEntries();
+  refreshMarks();
 }
 
-// Higher priority first: leftmost on the left side, rightmost on the right side.
-void layoutEntries() {
-  StatusEntry[] sorted = sortBy(entries, (StatusEntry a, StatusEntry b) => comparePriority(a, b));
-  StatusEntry[] left = [];
-  StatusEntry[] right = [];
-  for (StatusEntry e of sorted) {
-    e.element.style.display = if (e.visible) { "" } else { "none" };
-    if (e.alignment == "left") {
-      left.push(e);
-    } else {
-      right.push(e);
-    }
-  }
-  placeAll(leftItems, left, left);
-  StatusEntry[] rightOrdered = [];
-  for (int i = right.length - 1; i >= 0; i--) {
-    rightOrdered.push(right[i]);
-  }
-  placeAll(rightItems, rightOrdered, right);
-  updateCompactEntries();
-}
-
-// Makes `entry` sit tight against the entry `locationId`, on its `alignment` side
-// ("left" | "right"), with shared hover feedback (statusbarPart.updateCompactEntries).
-export void setCompactLocation(StatusEntry entry, string locationId, string alignment) {
-  entry.compactLocation = locationId;
+// Makes `entry` sit tight against `location`, on its `alignment` side, with shared hover
+// feedback (statusbarPart.updateCompactEntries).
+export void setCompactLocation(StatusEntry entry, StatusEntry location, Alignment alignment) {
+  entry.compactLocation = location;
   entry.compactAlignment = alignment;
-  layoutEntries();
+  refreshMarks();
 }
 
-StatusEntry? entryById(string id) {
-  for (StatusEntry e of entries) {
-    if (e.id == id) {
-      return e;
-    }
-  }
-  return null;
+// First/last-visible in priority order (statusbarModel.doMarkFirstLastVisibleStatusbarItem),
+// then the compact pairs; only changed classes are written.
+void refreshMarks() {
+  sideMarks(leftEntries);
+  sideMarks(rightEntries);
+  compactMarks(leftEntries);
+  compactMarks(rightEntries);
+  applyMarks(leftEntries);
+  applyMarks(rightEntries);
 }
 
-void updateCompactEntries() {
-  for (StatusEntry e of entries) {
-    e.element.classList.remove("compact-left");
-    e.element.classList.remove("compact-right");
-  }
-  for (StatusEntry e of entries) {
-    if (!e.visible || e.compactLocation.length == 0) {
-      continue;
+void sideMarks(StatusEntry[] list) {
+  int first = -1;
+  int last = -1;
+  for (int i = 0; i < list.length; i++) {
+    if (list[i].visible) {
+      if (first < 0) {
+        first = i;
+      }
+      last = i;
     }
-    StatusEntry? found = entryById(e.compactLocation);
-    if (found != null) {
+  }
+  for (int i = 0; i < list.length; i++) {
+    Mark m = noMarks();
+    if (i == first) {
+      m = m | Mark.First;
+    }
+    if (i == last) {
+      m = m | Mark.Last;
+    }
+    list[i].pendingMarks = m;
+  }
+}
+
+void compactMarks(StatusEntry[] list) {
+  for (StatusEntry e of list) {
+    StatusEntry? found = e.compactLocation;
+    if (e.visible && found != null) {
       StatusEntry loc = found;
-      if (loc.visible) {
-        if (e.compactAlignment == "left") {
-          loc.element.classList.add("compact-left");
-          e.element.classList.add("compact-right");
+      if (loc.attached && loc.visible) {
+        if (e.compactAlignment == Alignment.Left) {
+          loc.pendingMarks = loc.pendingMarks | Mark.CompactLeft;
+          e.pendingMarks = e.pendingMarks | Mark.CompactRight;
         } else {
-          loc.element.classList.add("compact-right");
-          e.element.classList.add("compact-left");
+          loc.pendingMarks = loc.pendingMarks | Mark.CompactRight;
+          e.pendingMarks = e.pendingMarks | Mark.CompactLeft;
         }
       }
     }
   }
 }
 
-// The entry a compact chain ends at (entries reference each other by location).
+void applyMarks(StatusEntry[] list) {
+  for (StatusEntry e of list) {
+    Mark changed = e.marks ^ e.pendingMarks;
+    if (changed.has(Mark.First)) {
+      toggleMark(e, "first-visible-item", e.pendingMarks.has(Mark.First));
+    }
+    if (changed.has(Mark.Last)) {
+      toggleMark(e, "last-visible-item", e.pendingMarks.has(Mark.Last));
+    }
+    if (changed.has(Mark.CompactLeft)) {
+      toggleMark(e, "compact-left", e.pendingMarks.has(Mark.CompactLeft));
+    }
+    if (changed.has(Mark.CompactRight)) {
+      toggleMark(e, "compact-right", e.pendingMarks.has(Mark.CompactRight));
+    }
+    e.marks = e.pendingMarks;
+  }
+}
+
+void toggleMark(StatusEntry e, string cls, bool on) {
+  if (on) {
+    e.element.classList.add(cls);
+  } else {
+    e.element.classList.remove(cls);
+  }
+}
+
+// The entry a compact chain ends at.
 StatusEntry compactRoot(StatusEntry e) {
   StatusEntry r = e;
-  for (int guard = 0; guard < 10 && r.compactLocation.length > 0; guard++) {
-    StatusEntry? next = entryById(r.compactLocation);
-    if (next != null) {
-      r = next;
-    } else {
+  for (int guard = 0; guard < 10; guard++) {
+    StatusEntry? next = r.compactLocation;
+    if (next == null) {
       return r;
     }
+    r = next;
   }
   return r;
 }
 
-// Every visible entry in the compact group of `e`.
-StatusEntry[] compactGroup(StatusEntry e) {
-  StatusEntry root = compactRoot(e);
-  StatusEntry[] out = [];
-  for (StatusEntry x of entries) {
+void hoverSide(StatusEntry[] list, StatusEntry root, string bg) {
+  for (StatusEntry x of list) {
     if (x.visible && compactRoot(x) == root) {
-      out.push(x);
+      x.label.style.backgroundColor = bg;
     }
   }
-  return out;
+}
+
+int groupSize(StatusEntry[] list, StatusEntry root) {
+  int n = 0;
+  for (StatusEntry x of list) {
+    if (x.visible && compactRoot(x) == root) {
+      n = n + 1;
+    }
+  }
+  return n;
 }
 
 void compactHover(StatusEntry e, bool over) {
   if (e.command.length == 0) {
     return;
   }
-  StatusEntry[] group = compactGroup(e);
-  if (group.length < 2) {
+  StatusEntry root = compactRoot(e);
+  if (groupSize(leftEntries, root) + groupSize(rightEntries, root) < 2) {
     return;
   }
-  for (StatusEntry g of group) {
-    g.label.style.backgroundColor = if (over) { "var(--vscode-statusBarItem-hoverBackground)" } else { "" };
-  }
+  string bg = if (over) { "var(--vscode-statusBarItem-hoverBackground)" } else { "" };
+  hoverSide(leftEntries, root, bg);
+  hoverSide(rightEntries, root, bg);
   if (over) {
     e.label.style.backgroundColor = "var(--vscode-statusBarItem-compactHoverBackground)";
   }
@@ -236,65 +337,87 @@ void compactHover(StatusEntry e, bool over) {
 
 extern JsValue globalThis;
 
-// A theme colour as RGBA (0..255, alpha 0..1), or [] when the theme leaves it unset.
-float[] themeColor(string id) {
-  string v = (globalThis.getComputedStyle(statusbarPart.element).getPropertyValue("--vscode-" + id.split(".").join("-")) as string).trim();
+// An RGBA colour (channels 0..255, alpha 0..1); `ok` is false when the theme leaves it unset.
+struct Rgba { float r; float g; float b; float a; bool ok; }
+
+Rgba unset() {
+  return Rgba{0.0, 0.0, 0.0, 0.0, false};
+}
+
+// A theme colour from its CSS variable (`--vscode-statusBar-background`).
+Rgba themeColor(string cssVar) {
+  string v = (globalThis.getComputedStyle(statusbarPart.element).getPropertyValue(cssVar) as string).trim();
   return parseColor(v);
 }
 
-float hexByte(string h) {
-  return globalThis.parseInt(h, 16) as JsValue as float;
+float hexDigit(int c) {
+  if (c >= 48 && c <= 57) {
+    return c - 48;
+  }
+  if (c >= 97 && c <= 102) {
+    return c - 87;
+  }
+  if (c >= 65 && c <= 70) {
+    return c - 55;
+  }
+  return 0.0;
 }
 
-float[] parseColor(string v) {
-  if (v.startsWith("#")) {
-    string h = v.slice(1);
-    if (h.length == 3 || h.length == 4) {
-      string full = "";
-      for (int i = 0; i < h.length; i++) {
-        full = full + h.charAt(i) + h.charAt(i);
-      }
-      h = full;
+float hexPair(string s, int i) {
+  return hexDigit(s.charCodeAt(i)) * 16.0 + hexDigit(s.charCodeAt(i + 1));
+}
+
+float hexSingle(string s, int i) {
+  return hexDigit(s.charCodeAt(i)) * 17.0;
+}
+
+Rgba parseColor(string v) {
+  int n = v.length;
+  // '#'
+  if (n > 0 && v.charCodeAt(0) == 35) {
+    if (n == 4 || n == 5) {
+      float a = if (n == 5) { hexSingle(v, 4) / 255.0 } else { 1.0 };
+      return Rgba{hexSingle(v, 1), hexSingle(v, 2), hexSingle(v, 3), a, true};
     }
-    float a = if (h.length == 8) { hexByte(h.slice(6, 8)) / 255.0 } else { 1.0 };
-    return [hexByte(h.slice(0, 2)), hexByte(h.slice(2, 4)), hexByte(h.slice(4, 6)), a];
+    if (n == 7 || n == 9) {
+      float a = if (n == 9) { hexPair(v, 7) / 255.0 } else { 1.0 };
+      return Rgba{hexPair(v, 1), hexPair(v, 3), hexPair(v, 5), a, true};
+    }
+    return unset();
   }
   if (v.startsWith("rgb")) {
     string[] parts = v.slice(v.indexOf("(") + 1, v.lastIndexOf(")")).split(",");
-    float[] out = [];
-    for (string p of parts) {
-      out.push(globalThis.parseFloat(p.trim()) as JsValue as float);
+    if (parts.length < 3) {
+      return unset();
     }
-    if (out.length == 3) {
-      out.push(1.0);
-    }
-    return out;
+    float a = if (parts.length > 3) { globalThis.parseFloat(parts[3]) as JsValue as float } else { 1.0 };
+    return Rgba{globalThis.parseFloat(parts[0]) as JsValue as float, globalThis.parseFloat(parts[1]) as JsValue as float, globalThis.parseFloat(parts[2]) as JsValue as float, a, true};
   }
-  return [];
-}
-
-// Color.makeOpaque: blends a translucent colour over an opaque background (RGBA truncates).
-float[] makeOpaque(float[] c, float[] bg) {
-  if (c.length < 4 || c[3] >= 1.0) {
-    return c;
-  }
-  float a = c[3];
-  return [trunc(bg[0] - a * (bg[0] - c[0])), trunc(bg[1] - a * (bg[1] - c[1])), trunc(bg[2] - a * (bg[2] - c[2])), 1.0];
+  return unset();
 }
 
 float trunc(float x) {
   return globalThis.Math.trunc(x) as JsValue as float;
 }
 
-bool sameColor(float[] a, float[] b) {
-  return a.length == 4 && b.length == 4 && a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+// Color.makeOpaque: blends a translucent colour over an opaque background (RGBA truncates).
+Rgba makeOpaque(Rgba c, Rgba bg) {
+  if (!c.ok || c.a >= 1.0) {
+    return c;
+  }
+  float a = c.a;
+  return Rgba{trunc(bg.r - a * (bg.r - c.r)), trunc(bg.g - a * (bg.g - c.g)), trunc(bg.b - a * (bg.b - c.b)), 1.0, true};
 }
 
-string cssColor(float[] c) {
-  if (c.length < 4) {
+bool sameColor(Rgba x, Rgba y) {
+  return x.ok && y.ok && x.r == y.r && x.g == y.g && x.b == y.b && x.a == y.a;
+}
+
+string cssColor(Rgba c) {
+  if (!c.ok) {
     return "";
   }
-  return "rgba(" + c[0] + ", " + c[1] + ", " + c[2] + ", " + c[3] + ")";
+  return "rgba(" + c.r + ", " + c.g + ", " + c.b + ", " + c.a + ")";
 }
 
 bool floatingPanels() {
@@ -302,58 +425,76 @@ bool floatingPanels() {
   return wb.truthy() && (wb.classList.contains("floating-panels") as JsValue as bool);
 }
 
-bool highContrast() {
-  return document.body.classList.contains("hc-black") || document.body.classList.contains("hc-light");
+// The workbench default background each theme kind falls back to (WORKBENCH_BACKGROUND).
+Rgba workbenchBackground(ThemeKind kind) {
+  return match(kind) {
+    ThemeKind.Light => Rgba{243.0, 243.0, 243.0, 1.0, true},
+    ThemeKind.HcLight => Rgba{255.0, 255.0, 255.0, 1.0, true},
+    ThemeKind.HcDark => Rgba{0.0, 0.0, 0.0, 1.0, true},
+    ThemeKind.Dark => Rgba{37.0, 37.0, 38.0, 1.0, true}
+  };
 }
 
 // getModernUIShellBackground: the opaque shell colour around the floating surfaces.
-float[] shellBackground(bool inactive) {
-  string wbHex = "#252526";
-  if (document.body.classList.contains("vs")) {
-    wbHex = "#F3F3F3";
-  } else if (document.body.classList.contains("hc-light")) {
-    wbHex = "#FFFFFF";
-  } else if (document.body.classList.contains("hc-black")) {
-    wbHex = "#000000";
-  }
-  float[] wbBg = parseColor(wbHex);
-  string[] ids = if (inactive) { ["modernUI.inactiveShellBackground", "modernUI.shellBackground", "titleBar.inactiveBackground", "titleBar.activeBackground"] } else { ["modernUI.shellBackground", "titleBar.activeBackground"] };
-  for (string id of ids) {
-    float[] c = themeColor(id);
-    if (c.length == 4) {
-      return makeOpaque(c, wbBg);
+Rgba shellBackground(Rgba wbBg, bool inactive) {
+  if (inactive) {
+    Rgba c = themeColor("--vscode-modernUI-inactiveShellBackground");
+    if (!c.ok) {
+      c = themeColor("--vscode-modernUI-shellBackground");
     }
+    if (!c.ok) {
+      c = themeColor("--vscode-titleBar-inactiveBackground");
+    }
+    if (!c.ok) {
+      c = themeColor("--vscode-titleBar-activeBackground");
+    }
+    return makeOpaque(c, wbBg);
   }
-  return [];
+  Rgba c = themeColor("--vscode-modernUI-shellBackground");
+  if (!c.ok) {
+    c = themeColor("--vscode-titleBar-activeBackground");
+  }
+  return makeOpaque(c, wbBg);
 }
 
 HTMLElement? styleElement = null;
 
 export void updateStatusbarStyles() {
   HTMLElement c = statusbarPart.element;
+  ColorTheme theme = currentTheme();
+  bool hc = theme.isHighContrast();
+  bool floating = floatingPanels();
   bool folder = hasFolder();
-  string background = if (folder) { "statusBar.background" } else { "statusBar.noFolderBackground" };
   bool inactive = !(document.hasFocus() as JsValue as bool);
-  float[] inactiveBg = if (inactive && folder) { themeColor("statusBar.inactiveBackground") } else { [] };
-  float[] bg = if (inactiveBg.length == 4) { inactiveBg } else { themeColor(background) };
+  Rgba bg = unset();
+  if (inactive && folder) {
+    bg = themeColor("--vscode-statusBar-inactiveBackground");
+  }
+  if (!bg.ok) {
+    bg = themeColor(if (folder) { "--vscode-statusBar-background" } else { "--vscode-statusBar-noFolderBackground" });
+  }
   string bgCss = cssColor(bg);
   c.style.backgroundColor = bgCss;
-  c.style.boxShadow = if (floatingPanels() && !highContrast() && bgCss.length > 0) { "0 1px 0 " + bgCss } else { "" };
+  c.style.boxShadow = if (floating && !hc && bg.ok) { "0 1px 0 " + bgCss } else { "" };
   bool matches = false;
-  if (floatingPanels()) {
-    float[] shell = shellBackground(inactive);
-    if (shell.length == 4) {
-      float[] painted = if (bg.length == 4) { makeOpaque(bg, shell) } else { shell };
+  if (floating) {
+    Rgba shell = shellBackground(workbenchBackground(theme.kind), inactive);
+    if (shell.ok) {
+      Rgba painted = if (bg.ok) { makeOpaque(bg, shell) } else { shell };
       matches = sameColor(painted, shell);
     }
   }
-  toggleClass(c, "matches-shell-background", matches);
-  c.style.color = cssColor(themeColor(if (folder) { "statusBar.foreground" } else { "statusBar.noFolderForeground" }));
-  float[] border = themeColor(if (folder) { "statusBar.border" } else { "statusBar.noFolderBorder" });
-  if (border.length < 4) {
-    border = themeColor("contrastBorder");
+  if (matches) {
+    c.classList.add("matches-shell-background");
+  } else {
+    c.classList.remove("matches-shell-background");
   }
-  if (border.length == 4) {
+  c.style.color = cssColor(themeColor(if (folder) { "--vscode-statusBar-foreground" } else { "--vscode-statusBar-noFolderForeground" }));
+  Rgba border = themeColor(if (folder) { "--vscode-statusBar-border" } else { "--vscode-statusBar-noFolderBorder" });
+  if (!border.ok) {
+    border = themeColor("--vscode-contrastBorder");
+  }
+  if (border.ok) {
     c.classList.add("status-border-top");
     c.style.setProperty("--status-border-top-color", cssColor(border));
   } else {
@@ -370,10 +511,10 @@ export void updateStatusbarStyles() {
     c.appendChild(s);
     styleElement = s;
   }
-  float[] activeContrast = themeColor("contrastActiveBorder");
-  string itemFocus = if (activeContrast.length == 4) { cssColor(activeContrast) } else { cssColor(themeColor("statusBarItem.focusBorder")) };
-  string beak = if (border.length == 4) { cssColor(border) } else { bgCss };
-  s.textContent = "\n\n\t\t\t\t/* Status bar focus outline */\n\t\t\t\t.monaco-workbench .part.statusbar:focus {\n\t\t\t\t\toutline-color: " + cssColor(themeColor("statusBar.focusBorder")) + ";\n\t\t\t\t}\n\n\t\t\t\t/* Status bar item focus outline */\n\t\t\t\t.monaco-workbench .part.statusbar > .items-container > .statusbar-item a:focus-visible {\n\t\t\t\t\toutline: 1px solid " + itemFocus + ";\n\t\t\t\t\toutline-offset: " + if (border.length == 4) { "-2px" } else { "-1px" } + ";\n\t\t\t\t}\n\n\t\t\t\t/* Notification Beak */\n\t\t\t\t.monaco-workbench .part.statusbar > .items-container > .statusbar-item.has-beak > .status-bar-item-beak-container:before {\n\t\t\t\t\tborder-bottom-color: " + beak + ";\n\t\t\t\t}\n\t\t\t";
+  Rgba activeContrast = themeColor("--vscode-contrastActiveBorder");
+  string itemFocus = if (activeContrast.ok) { cssColor(activeContrast) } else { cssColor(themeColor("--vscode-statusBarItem-focusBorder")) };
+  string beak = if (border.ok) { cssColor(border) } else { bgCss };
+  s.textContent = "\n\n\t\t\t\t/* Status bar focus outline */\n\t\t\t\t.monaco-workbench .part.statusbar:focus {\n\t\t\t\t\toutline-color: " + cssColor(themeColor("--vscode-statusBar-focusBorder")) + ";\n\t\t\t\t}\n\n\t\t\t\t/* Status bar item focus outline */\n\t\t\t\t.monaco-workbench .part.statusbar > .items-container > .statusbar-item a:focus-visible {\n\t\t\t\t\toutline: 1px solid " + itemFocus + ";\n\t\t\t\t\toutline-offset: " + if (border.ok) { "-2px" } else { "-1px" } + ";\n\t\t\t\t}\n\n\t\t\t\t/* Notification Beak */\n\t\t\t\t.monaco-workbench .part.statusbar > .items-container > .statusbar-item.has-beak > .status-bar-item-beak-container:before {\n\t\t\t\t\tborder-bottom-color: " + beak + ";\n\t\t\t\t}\n\t\t\t";
 }
 
 bool stylesHooked = false;
@@ -389,40 +530,4 @@ export void hookStatusbarStyles() {
   onDidChangeWorkspace.on(() => { updateStatusbarStyles(); });
   globalThis.addEventListener("focus", () => { updateStatusbarStyles(); });
   globalThis.addEventListener("blur", () => { updateStatusbarStyles(); });
-}
-
-// `list` is in DOM order; first/last-visible are marked in priority order (statusbarModel
-// doMarkFirstLastVisibleStatusbarItem), which is the DOM order reversed on the right side.
-void placeAll(HTMLElement container, StatusEntry[] list, StatusEntry[] byPriority) {
-  for (StatusEntry e of list) {
-    container.appendChild(e.element);
-  }
-  StatusEntry? firstVisible = null;
-  StatusEntry? lastVisible = null;
-  for (StatusEntry e of byPriority) {
-    e.element.classList.remove("first-visible-item");
-    e.element.classList.remove("last-visible-item");
-    if (e.visible) {
-      if (firstVisible == null) {
-        firstVisible = e;
-      }
-      lastVisible = e;
-    }
-  }
-  if (firstVisible != null) {
-    firstVisible.element.classList.add("first-visible-item");
-  }
-  if (lastVisible != null) {
-    lastVisible.element.classList.add("last-visible-item");
-  }
-}
-
-int comparePriority(StatusEntry a, StatusEntry b) {
-  if (b.priority > a.priority) {
-    return 1;
-  }
-  if (b.priority < a.priority) {
-    return -1;
-  }
-  return 0;
 }

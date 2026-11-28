@@ -2,7 +2,7 @@
 // selection, indentation, encoding, end of line and language, on the right at priorities
 // 100.5 .. 100.1. Entries exist only while a text editor is active, as upstream.
 
-import { addStatusEntry, removeStatusEntry, StatusEntry } from "../parts/statusbar/statusbar";
+import { addStatusEntry, removeStatusEntry, StatusEntry, Alignment } from "../parts/statusbar/statusbar";
 import { activeCodeEditor, onDidActiveEditorChange } from "../services/editorService";
 import { CodeEditor, TextModel, Disposer } from "../../lib/monaco";
 import { languageDisplayName } from "../services/languageAssociations";
@@ -36,10 +36,7 @@ class Slot {
       }
       return;
     }
-    StatusEntry e = addStatusEntry(this.id, "right", this.priority, "", "", "");
-    e.ariaLabel = text;
-    e.update(text, this.tooltip, this.command);
-    this.entry = e;
+    this.entry = addStatusEntry(this.id, Alignment.Right, this.priority, text, text, this.tooltip, this.command);
   }
 }
 

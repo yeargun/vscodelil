@@ -3,7 +3,7 @@
 // notifications bell. Editor entries (Ln/Col, indentation, encoding, EOL, language) live in
 // editorStatus.lil.
 
-import { addStatusEntry, StatusEntry, setCompactLocation, hookStatusbarStyles } from "../parts/statusbar/statusbar";
+import { addStatusEntry, StatusEntry, setCompactLocation, hookStatusbarStyles, Alignment } from "../parts/statusbar/statusbar";
 import { countSeverity, onDidChangeMarkers } from "../services/markers";
 import { repository, onDidChangeStatus, Repository } from "../services/scm";
 import { registerEditorStatus } from "./editorStatus";
@@ -56,21 +56,17 @@ void updateGit() {
 }
 
 export void registerStatusbarEntries() {
-  StatusEntry remote = addStatusEntry("status.host", "left", 1000000.0, "$(remote)", "Open a Remote Window", "workbench.action.remote.showMenu");
-  remote.extraClass = "remote-kind";
-  remote.backgroundColor = "var(--vscode-statusBarItem-remoteBackground)";
-  remote.color = "var(--vscode-statusBarItem-remoteForeground)";
-  remote.update("$(remote)", "Open a Remote Window", "workbench.action.remote.showMenu");
+  StatusEntry remote = addStatusEntry("status.host", Alignment.Left, 1000000.0, "$(remote)", "remote", "Open a Remote Window", "workbench.action.remote.showMenu");
 
-  branchEntry = addStatusEntry("status.scm.0", "left", 10000.0, "", "", "git.checkout");
-  StatusEntry sync = addStatusEntry("status.scm.1", "left", 9999.0, "", "", "git.sync");
+  branchEntry = addStatusEntry("status.scm.0", Alignment.Left, 10000.0, "", "", "", "git.checkout");
+  StatusEntry sync = addStatusEntry("status.scm.1", Alignment.Left, 9999.0, "", "", "", "git.sync");
   // The git extension places sync right of the branch, compact (statusbar.ts).
-  setCompactLocation(sync, "status.scm.0", "right");
+  setCompactLocation(sync, branchEntry as JsValue as StatusEntry, Alignment.Right);
   syncEntry = sync;
   updateGit();
   onDidChangeStatus.on(() => { updateGit(); });
 
-  StatusEntry problems = addStatusEntry("status.problems", "left", 50.0, "$(error) 0 $(warning) 0", "No Problems", "workbench.actions.view.problems");
+  StatusEntry problems = addStatusEntry("status.problems", Alignment.Left, 50.0, "$(error) 0 $(warning) 0", "", "No Problems", "workbench.actions.view.problems");
   func()->void updateProblems = () => {
     int e = countSeverity(8);
     int w = countSeverity(4);
@@ -80,7 +76,7 @@ export void registerStatusbarEntries() {
   updateProblems();
   onDidChangeMarkers.on(updateProblems);
 
-  addStatusEntry("status.notifications", "right", -100000.0, "$(bell)", "No Notifications", "notifications.toggleList");
+  addStatusEntry("status.notifications", Alignment.Right, -100000.0, "$(bell)", "", "No Notifications", "notifications.toggleList");
   registerEditorStatus();
   hookStatusbarStyles();
 }

@@ -7,21 +7,42 @@ import { Emitter } from "vscode-base/src/common/event";
 import { getMonaco, themeTable } from "../lib/monaco";
 
 
+// ColorScheme + high contrast (platform/theme/common/theme.ts), resolved once per theme.
+export enum ThemeKind { Dark, Light, HcDark, HcLight }
+
+ThemeKind kindOfBase(string base) {
+  if (base == "vs") {
+    return ThemeKind.Light;
+  }
+  if (base == "hc-black") {
+    return ThemeKind.HcDark;
+  }
+  if (base == "hc-light") {
+    return ThemeKind.HcLight;
+  }
+  return ThemeKind.Dark;
+}
+
 export class ColorTheme {
   string label;
   string file;
   string themeClass;
-  string base;          // "vs-dark" | "vs" | "hc-black" | "hc-light"
+  string base;          // the workbench class: "vs-dark" | "vs" | "hc-black" | "hc-light"
+  ThemeKind kind;
   JsValue editorTheme;
   init(string label, string file, string themeClass, string base, JsValue editorTheme) {
     this.label = label;
     this.file = file;
     this.themeClass = themeClass;
     this.base = base;
+    this.kind = kindOfBase(base);
     this.editorTheme = editorTheme;
   }
   bool isDark() {
-    return this.base == "vs-dark" || this.base == "hc-black";
+    return this.kind == ThemeKind.Dark || this.kind == ThemeKind.HcDark;
+  }
+  bool isHighContrast() {
+    return this.kind == ThemeKind.HcDark || this.kind == ThemeKind.HcLight;
   }
   string monacoName() {
     return "vscode-" + this.themeClass;
