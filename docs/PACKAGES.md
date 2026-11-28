@@ -83,5 +83,10 @@ where the upstream API exposes them. Same results, same behaviour: tests prove i
 - `import extern { x } from "pkg"` binds a host module; a single-file build needs every foreign
   import to load before any module with initializers (import such modules first in the entry).
 - `--check` type-checks without building; `--emit-types` writes `.d.ts`.
+- Open compiler gap (28 Nov): an exported class with an array-of-struct field
+  (`export struct M { int x; } export class F { M[] ms = []; }`), read from another module
+  (`f.ms`), fails in the JS backend with "public field requires a value storage adapter"
+  (`javascript_shapes.rs:116`, no file name in the error). Until it is fixed, make `M` a
+  class or keep the field module-private.
 - Native targets exist (`--target c|native`, see `docs/native-interface.md`) for libraries whose
   originals are native binaries or addons (ripgrep, node-pty).
