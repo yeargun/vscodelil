@@ -94,8 +94,18 @@ function patchMonacoPaintHook(src) {
     'get "hostCoordsToPosition"(){return h0["hostCoordsToPosition"]}',
     'get "hostCoordsToPosition"(){return function(){return (globalThis.__vscodelilCoordsToPosition||h0["hostCoordsToPosition"]).apply(this,arguments)}}',
   );
-  if (!out.includes("__vscodelilPaintEditor")) {
-    throw new Error("patchMonacoPaintHook failed: hostPaintEditor getter not found in monaco.esm.js");
+  // Avoid O(N) full-buffer getValue() reconstruction on every paint/scroll/keystroke when fastPaint is active:
+  out = out.replace(
+    'd,e,f,g,h,bb(i),a.languageId',
+    'd,e,f,g,h,(globalThis.__vscodelilPaintEditor?og(i):bb(i)),a.languageId',
+  );
+  // Avoid O(N) full-buffer getValue() reconstruction inside applyEdits() when slicing the replaced range:
+  out = out.replace(
+    'j=a((t=b.buffer,da(t)),d,g)',
+    'j=g>d?kb(b,m):Vg()',
+  );
+  if (!out.includes("__vscodelilPaintEditor") || !out.includes("og(i):bb(i)") || !out.includes("j=g>d?kb(b,m):Vg()")) {
+    throw new Error("patchMonacoPaintHook failed: expected hook target not found in monaco.esm.js");
   }
   return out;
 }

@@ -120,6 +120,32 @@ class PaintArgs {
   }
 }
 
+class LineSource {
+  JsValue model;
+  string[] lines;
+  int count;
+
+  init(JsValue model, string[] lines, int count) {
+    this.model = model;
+    this.lines = lines;
+    this.count = count;
+  }
+
+  string get(int idx) {
+    if (idx < 0 || idx >= this.count) {
+      return "";
+    }
+    if (this.model.truthy()) {
+      JsValue s = this.model.getLineContent(idx + 1);
+      if (s is string) {
+        return s;
+      }
+      return "";
+    }
+    return this.lines[idx];
+  }
+}
+
 class PaintCache {
   JsValue linesHost;
   string lastValue = "";
@@ -128,6 +154,7 @@ class PaintCache {
   int docId = 0;
   int versionId = 0;
   string[] rawLines = [];
+  int cachedLineCount = 0;
   float charWidth = 0.0;
   int lineHeight = 19;
   int tabSize = 4;
@@ -139,6 +166,11 @@ class PaintCache {
   bool hasFolds = false;
   JsValue minimapBitmap;
   string minimapKey = "";
+  int minimapDocId = -1;
+  int minimapH = -1;
+  int minimapDark = -1;
+  int minimapMarks = -1;
+  float lastMinimapDraw = 0.0;
   JsValue lastPaintArgs;
   bool inRepaint = false;
 
@@ -515,14 +547,14 @@ int lastIndexHtmlClose(string s) {
 
 // Infer multiline block-comment state at `firstLineIdx` by looking back at most 32 lines.
 // Never scans from line 0.
-LexMode inferInitialLexMode(LangKind lang, string[] rawLines, int firstLineIdx) {
+LexMode inferInitialLexMode(LangKind lang, LineSource src, int firstLineIdx) {
   if (firstLineIdx <= 0) {
     return LexMode.Root;
   }
   int lookbackStart = maxInt(0, firstLineIdx - 32);
   if (lang == LangKind.Js || lang == LangKind.Ts || lang == LangKind.CLike || lang == LangKind.Css || lang == LangKind.Jsonc) {
     for (int j = firstLineIdx - 1; j >= lookbackStart; j--) {
-      string line = rawLines[j];
+      string line = src.get(j);
       int openAt = lastIndexTwoChar(line, 47, 42);
       int closeAt = lastIndexTwoChar(line, 42, 47);
       if (openAt >= 0 || closeAt >= 0) {
@@ -536,7 +568,7 @@ LexMode inferInitialLexMode(LangKind lang, string[] rawLines, int firstLineIdx) 
   }
   if (lang == LangKind.Html) {
     for (int j = firstLineIdx - 1; j >= lookbackStart; j--) {
-      string line = rawLines[j];
+      string line = src.get(j);
       int openAt = lastIndexHtmlOpen(line);
       int closeAt = lastIndexHtmlClose(line);
       if (openAt >= 0 || closeAt >= 0) {
@@ -551,7 +583,7 @@ LexMode inferInitialLexMode(LangKind lang, string[] rawLines, int firstLineIdx) 
   if (lang == LangKind.Python) {
     int count = 0;
     for (int j = lookbackStart; j < firstLineIdx; j++) {
-      string line = rawLines[j];
+      string line = src.get(j);
       int pos = 0;
       while (pos <= line.length - 3) {
         int hit = findThreeChar(line, pos, 34, 34, 34);
@@ -1220,13 +1252,13 @@ float measureCharWidthOnce(JsValue el, int fontSize) {
 
 // Bounded local bracket matcher: NEVER calls rawLines.join("\n").
 // Scans at most 200 lines / 8000 characters from (posLine, posCol).
-BracketPos matchBracketBounded(string[] rawLines, int line, int col) {
+BracketPos matchBracketBounded(LineSource src, int line, int col) {
   BracketPos res = new BracketPos();
-  int lineCount = rawLines.length;
+  int lineCount = src.count;
   if (line < 1 || line > lineCount || col < 1) {
     return res;
   }
-  string cur = rawLines[line - 1];
+  string cur = src.get(line - 1);
   int cIdx = col - 1;
   if (cIdx < 0 || cIdx >= cur.length) {
     return res;
@@ -1263,7 +1295,7 @@ BracketPos matchBracketBounded(string[] rawLines, int line, int col) {
   if (dir > 0) {
     int endRow = minInt(lineCount - 1, startRow + maxLines);
     for (int r = startRow; r <= endRow; r++) {
-      string s = rawLines[r];
+      string s = src.get(r);
       int n = s.length;
       int j = if (r == startRow) { cIdx + 1 } else { 0 };
       while (j < n) {
@@ -1293,7 +1325,7 @@ BracketPos matchBracketBounded(string[] rawLines, int line, int col) {
   } else {
     int endRow = maxInt(0, startRow - maxLines);
     for (int r = startRow; r >= endRow; r--) {
-      string s = rawLines[r];
+      string s = src.get(r);
       int j = if (r == startRow) { cIdx - 1 } else { s.length - 1 };
       while (j >= 0) {
         scannedChars = scannedChars + 1;
@@ -1572,7 +1604,7 @@ PaintCache getOrCreateCache(JsValue linesHost) {
 
 void appendSelectionHtml(
   string[] selHtml,
-  string[] rawLines,
+  LineSource src,
   int ts,
   int sl,
   int sc,
@@ -1607,7 +1639,7 @@ void appendSelectionHtml(
   if (loopStart > loopEnd) {
     return;
   }
-  int lineCount = rawLines.length;
+  int lineCount = src.count;
   for (int line = loopStart; line <= loopEnd; line++) {
     if (line < 1 || line > lineCount) {
       continue;
@@ -1616,7 +1648,7 @@ void appendSelectionHtml(
       continue;
     }
     int startCol = if (line == aLine) { aCol } else { 1 };
-    int endCol = if (line == bLine) { bCol } else { expandTabsFast(rawLines[line - 1], ts).length + 1 };
+    int endCol = if (line == bLine) { bCol } else { expandTabsFast(src.get(line - 1), ts).length + 1 };
     float left = i2f(maxInt(1, startCol) - 1) * charWidth;
     float widthPx = maxFloat(charWidth * 0.4, i2f(endCol - startCol) * charWidth);
     int top = if (anyCollapsed) { (line - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, line)) * lh } else { (line - 1) * lh };
@@ -1691,60 +1723,91 @@ int fastPaintEditor(
   }
   float charWidth = cache.charWidth;
 
-  string valStr = if (value.truthy()) { toStr(value) } else { "" };
-
-  // Resolve editor & model cheaply without scanning all models' getValue().
+  // Fast path: monaco.esm.js patched hook passes the TextModel directly (ZERO getValue(), ZERO split("\n")!).
+  bool isModelArg = value.truthy() && typeof value == "object" && value.getLineContent.truthy() && value.getLineCount.truthy();
   JsValue editor = findEditorForHost(cache, linesHost);
   JsValue current = null as JsValue;
-  if (editor.truthy() && editor.getModel.truthy()) {
-    current = editor.getModel();
-  }
+  LineSource src = new LineSource(null as JsValue, [], 0);
+  JsValue tmSource = null as JsValue;
 
-  int curModelVer = 0;
-  if (current.truthy() && current.getVersionId.truthy()) {
-    curModelVer = current.getVersionId() as int;
-  }
-  bool sameModel = current.truthy() && (current == cache.cachedModel);
-  bool textUnchanged = false;
-  if (cache.hasLines) {
-    if (sameModel && curModelVer > 0 && curModelVer == cache.lastModelVersion && valStr.length == cache.lastValueLen) {
-      textUnchanged = true;
-    } else if (valStr == cache.lastValue) {
-      textUnchanged = true;
+  if (isModelArg) {
+    current = value;
+    int curModelVer = if (current.getVersionId.truthy()) { current.getVersionId() as int } else { 0 };
+    int lc = current.getLineCount() as int;
+    if (lc < 1) {
+      lc = 1;
     }
-  }
-
-  if (!textUnchanged) {
-    cache.rawLines = valStr.split("\n");
-    cache.lastValue = valStr;
-    cache.lastValueLen = valStr.length;
-    cache.hasLines = true;
-    cache.versionId = cache.versionId + 1;
-    cache.minimapKey = "";
-    if (!current.truthy()) {
-      current = findModelFallback(cache.rawLines, valStr);
-      if (current.truthy() && current.getVersionId.truthy()) {
-        curModelVer = current.getVersionId() as int;
-      }
-    }
-    cache.cachedModel = current;
-    cache.lastModelVersion = curModelVer;
-    if (current.truthy()) {
-      cache.docId = docIdForModel(current, cache.docId);
-    }
-  } else {
-    if (!current.truthy()) {
-      current = cache.cachedModel;
-    } else if (current != cache.cachedModel) {
+    bool sameModel = current == cache.cachedModel;
+    if (!sameModel || curModelVer != cache.lastModelVersion || !cache.hasLines) {
       cache.cachedModel = current;
       cache.lastModelVersion = curModelVer;
       cache.docId = docIdForModel(current, cache.docId);
-      cache.minimapKey = "";
+      cache.versionId = if (curModelVer > 0) { curModelVer } else { cache.versionId + 1 };
+      cache.cachedLineCount = lc;
+      cache.rawLines = [];
+      cache.lastValue = "";
+      cache.lastValueLen = -1;
+      cache.hasLines = true;
+      if (!sameModel) {
+        cache.minimapKey = "";
+      }
+    } else {
+      cache.cachedLineCount = lc;
     }
+    src = new LineSource(current, [], lc);
+    tmSource = current;
+  } else {
+    string valStr = if (value.truthy()) { toStr(value) } else { "" };
+    if (editor.truthy() && editor.getModel.truthy()) {
+      current = editor.getModel();
+    }
+    int curModelVer = 0;
+    if (current.truthy() && current.getVersionId.truthy()) {
+      curModelVer = current.getVersionId() as int;
+    }
+    bool sameModel = current.truthy() && (current == cache.cachedModel);
+    bool textUnchanged = false;
+    if (cache.hasLines && cache.rawLines.length > 0) {
+      if (sameModel && curModelVer > 0 && curModelVer == cache.lastModelVersion && valStr.length == cache.lastValueLen) {
+        textUnchanged = true;
+      } else if (valStr == cache.lastValue) {
+        textUnchanged = true;
+      }
+    }
+    if (!textUnchanged) {
+      cache.rawLines = valStr.split("\n");
+      cache.cachedLineCount = cache.rawLines.length;
+      cache.lastValue = valStr;
+      cache.lastValueLen = valStr.length;
+      cache.hasLines = true;
+      cache.versionId = cache.versionId + 1;
+      cache.minimapKey = "";
+      if (!current.truthy()) {
+        current = findModelFallback(cache.rawLines, valStr);
+        if (current.truthy() && current.getVersionId.truthy()) {
+          curModelVer = current.getVersionId() as int;
+        }
+      }
+      cache.cachedModel = current;
+      cache.lastModelVersion = curModelVer;
+      if (current.truthy()) {
+        cache.docId = docIdForModel(current, cache.docId);
+      }
+    } else {
+      if (!current.truthy()) {
+        current = cache.cachedModel;
+      } else if (current != cache.cachedModel) {
+        cache.cachedModel = current;
+        cache.lastModelVersion = curModelVer;
+        cache.docId = docIdForModel(current, cache.docId);
+        cache.minimapKey = "";
+      }
+    }
+    src = new LineSource(null as JsValue, cache.rawLines, cache.rawLines.length);
+    tmSource = cache.rawLines as JsValue;
   }
 
-  string[] rawLines = cache.rawLines;
-  int lineCount = rawLines.length;
+  int lineCount = src.count;
 
   // Read folds from model (99.9% of files have 0 folds).
   int[] fStarts = [];
@@ -1831,7 +1894,7 @@ int fastPaintEditor(
   LangKind langKind = classifyLang(langStr);
   LexState lexState = new LexState();
   if (visLen > 0) {
-    lexState.mode = inferInitialLexMode(langKind, rawLines, minVisLine - 1);
+    lexState.mode = inferInitialLexMode(langKind, src, minVisLine - 1);
   }
 
   JsValue tmFn = globalThis.__vscodelilTextMateTokenize;
@@ -1844,13 +1907,13 @@ int fastPaintEditor(
   for (int v = 0; v < visLen; v++) {
     int line = visLines[v];
     int i = line - 1;
-    string raw = rawLines[i];
+    string raw = src.get(i);
     string disp = expandTabsFast(raw, ts);
     dispCache.push(disp);
 
     string tokHtml = "";
     if (hasTm) {
-      JsValue tmRes = tmFn(langStr, cache.docId, cache.versionId, i, rawLines, ts);
+      JsValue tmRes = tmFn(langStr, cache.docId, cache.versionId, i, tmSource, ts);
       if (tmRes.truthy()) {
         string s = tmRes as string;
         if (s.length > 0) {
@@ -1894,7 +1957,7 @@ int fastPaintEditor(
   // Viewport-only overlays (selectionHost).
   string[] selHtml = [];
   appendSelectionHtml(
-    selHtml, rawLines, ts,
+    selHtml, src, ts,
     selStartLineInt, selStartColInt, posLineInt, posColInt,
     minVisLine, maxVisLine, anyCollapsed, fStarts, fEnds, fCollapsed, lh, charWidth
   );
@@ -1915,7 +1978,7 @@ int fastPaintEditor(
         JsValue s = extraSels[i];
         if (s.truthy()) {
           appendSelectionHtml(
-            selHtml, rawLines, ts,
+            selHtml, src, ts,
             toInt(s.startLineNumber, 1), toInt(s.startColumn, 1),
             toInt(s.endLineNumber, 1), toInt(s.endColumn, 1),
             minVisLine, maxVisLine, anyCollapsed, fStarts, fEnds, fCollapsed, lh, charWidth
@@ -1972,7 +2035,7 @@ int fastPaintEditor(
   }
 
   // Bounded local bracket match (NEVER joins all lines).
-  BracketPos br = matchBracketBounded(rawLines, posLineInt, posColInt);
+  BracketPos br = matchBracketBounded(src, posLineInt, posColInt);
   if (br.found) {
     if (!posHidden && posLineInt >= minVisLine && posLineInt <= maxVisLine) {
       int top1 = if (anyCollapsed) { (posLineInt - 1 - hiddenBeforeArr(fStarts, fEnds, fCollapsed, posLineInt)) * lh } else { (posLineInt - 1) * lh };
@@ -2090,7 +2153,10 @@ int fastPaintEditor(
     if (ctx.truthy()) {
       int darkBit = if (dark) { 1 } else { 0 };
       string mKey = `${cache.docId}:${cache.versionId}:${h}:${darkBit}:${markCount}`;
-      if (mKey != cache.minimapKey || !cache.minimapBitmap.truthy()) {
+      float nowMs = globalThis.Date.now() as JsValue as float;
+      bool structuralSame = cache.minimapBitmap.truthy() && cache.minimapDocId == cache.docId && cache.minimapH == h && cache.minimapDark == darkBit && cache.minimapMarks == markCount;
+      bool needMinimapDraw = !structuralSame || (mKey != cache.minimapKey && (nowMs - cache.lastMinimapDraw) >= 250.0);
+      if (needMinimapDraw) {
         JsValue doc = globalThis.document;
         JsValue off = cache.minimapBitmap;
         if (!off.truthy() && doc.truthy()) {
@@ -2118,7 +2184,7 @@ int fastPaintEditor(
                 if (idx >= lineCount) {
                   idx = lineCount - 1;
                 }
-                int len = minInt(60, rawLines[idx].length);
+                int len = minInt(60, src.get(idx).length);
                 if (len > 0) {
                   octx.fillRect(2, i2f(s) * rowH, len, rowH);
                 }
@@ -2138,6 +2204,11 @@ int fastPaintEditor(
           }
           cache.minimapBitmap = off;
           cache.minimapKey = mKey;
+          cache.minimapDocId = cache.docId;
+          cache.minimapH = h;
+          cache.minimapDark = darkBit;
+          cache.minimapMarks = markCount;
+          cache.lastMinimapDraw = nowMs;
         }
       }
       if (cache.minimapBitmap.truthy()) {
@@ -2215,7 +2286,7 @@ int[] fastCoordsToPosition(
       line = c.visualLines[line];
     } else {
       line = line + 1;
-      int maxL = maxInt(1, c.rawLines.length);
+      int maxL = maxInt(1, if (c.cachedLineCount > 0) { c.cachedLineCount } else { c.rawLines.length });
       if (line < 1) {
         line = 1;
       }
@@ -2223,7 +2294,12 @@ int[] fastCoordsToPosition(
         line = maxL;
       }
     }
-    if (line >= 1 && line <= c.rawLines.length) {
+    if (c.cachedModel.truthy() && c.cachedModel.getLineContent.truthy()) {
+      JsValue lineStr = c.cachedModel.getLineContent(line);
+      if (lineStr is string) {
+        lineLen = expandTabsFast(lineStr, c.tabSize).length + 1;
+      }
+    } else if (line >= 1 && line <= c.rawLines.length) {
       lineLen = expandTabsFast(c.rawLines[line - 1], c.tabSize).length + 1;
     }
   } else {

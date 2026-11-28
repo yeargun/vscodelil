@@ -26,7 +26,7 @@ version = "1.2.8"
 abi = 1
 source = "../minimistlil"
 entry = "src/index.lil"
-checksum = "sha256:d59c584a6dac5355185ae5f50030a4a82492610e4ad8d67b3115f696392b19e6"
+checksum = "sha256:4dd85c64289a3d4dd295c8209d7afb728c51812a39e06e604039e68ce018843b"
 
 [packages.dependencies]
 

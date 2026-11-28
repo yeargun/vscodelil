@@ -21,6 +21,24 @@ class TabCursor {
   int col = 0;
 }
 
+class LineTokEntry {
+  string line;
+  JsValue inStack;
+  JsValue endStack;
+  string html;
+  int tabSize;
+  int themeGen;
+
+  init(string line, JsValue inStack, JsValue endStack, string html, int tabSize, int themeGen) {
+    this.line = line;
+    this.inStack = inStack;
+    this.endStack = endStack;
+    this.html = html;
+    this.tabSize = tabSize;
+    this.themeGen = themeGen;
+  }
+}
+
 class DocTokenState {
   string langId;
   int versionId;
@@ -30,6 +48,7 @@ class DocTokenState {
   int lastLineIdx;
   JsValue lastEndStack;
   bool lastStackExact;
+  Map<int, LineTokEntry> lineEntries;
 
   init(string langId, int versionId, int themeGen, JsValue initialStack) {
     this.langId = langId;
@@ -40,6 +59,7 @@ class DocTokenState {
     this.lastLineIdx = -1;
     this.lastEndStack = null as JsValue;
     this.lastStackExact = false;
+    this.lineEntries = new Map();
   }
 
   void reset(string langId, int versionId, int themeGen, JsValue initialStack) {
@@ -51,6 +71,7 @@ class DocTokenState {
     this.lastLineIdx = -1;
     this.lastEndStack = null as JsValue;
     this.lastStackExact = false;
+    this.lineEntries = new Map();
   }
 }
 
@@ -763,7 +784,7 @@ string renderBinaryTokens(string line, JsValue tokens, int tabSize) {
 }
 
 string readLineAt(JsValue rawLines, int idx) {
-  JsValue v = rawLines[idx];
+  JsValue v = if (rawLines.getLineContent.truthy()) { rawLines.getLineContent(idx + 1) } else { rawLines[idx] };
   if (typeof v != "string") {
     return "";
   }
@@ -795,12 +816,31 @@ void cachePut(string key, string html) {
   tmState.htmlCacheCur.set(key, html);
 }
 
+bool stacksEqual(JsValue a, JsValue b) {
+  if (a == b) {
+    return true;
+  }
+  if (!a.truthy() || !b.truthy()) {
+    return false;
+  }
+  if (a.equals.truthy()) {
+    return (a.equals(b) as JsValue).truthy();
+  }
+  return false;
+}
+
 DocTokenState getDocState(int docId, string langId, int versionId) {
   DocTokenState? hit = tmState.docStates.get(docId);
   if (hit != null) {
     DocTokenState st = hit;
-    if (st.langId != langId || st.versionId != versionId || st.themeGen != tmState.themeGen) {
+    if (st.langId != langId || st.themeGen != tmState.themeGen) {
       st.reset(langId, versionId, tmState.themeGen, tmState.initialStack);
+    } else if (st.versionId != versionId) {
+      // Preserve per-line content-verified entries across edits so typing 1 char only
+      // re-tokenizes the edited line instead of all ~47 visible lines!
+      st.versionId = versionId;
+      st.lastLineIdx = -1;
+      st.lastEndStack = null as JsValue;
     }
     return st;
   }
@@ -829,7 +869,7 @@ string? tokenizeLineHtmlInternal(string langId, int docId, int versionId, int li
   if (lineIdx < 0 || !rawLines.truthy()) {
     return null;
   }
-  int totalLines = rawLines.length as JsValue as int;
+  int totalLines = if (rawLines.getLineCount.truthy()) { rawLines.getLineCount() as JsValue as int } else { rawLines.length as JsValue as int };
   if (lineIdx >= totalLines) {
     return null;
   }
@@ -868,37 +908,52 @@ string? tokenizeLineHtmlInternal(string langId, int docId, int versionId, int li
   int startLine = 0;
   bool exact = true;
 
-  // Fast path: sequential viewport painting reuses the previous line's ruleStack in O(1).
+  // Fast path 1: sequential viewport painting reuses the previous line's ruleStack in O(1).
   if (doc.lastLineIdx == lineIdx - 1 && doc.lastEndStack.truthy()) {
     stack = doc.lastEndStack;
     startLine = lineIdx;
     exact = doc.lastStackExact;
-  } else if (lineIdx > doc.farthestLine + JUMP_BUDGET) {
-    // Jump-scroll budget: never synchronously tokenize tens of thousands of lines on a jump.
-    startLine = lineIdx - WARMUP_LINES;
-    if (startLine < 0) {
-      startLine = 0;
-    }
-    stack = tmState.initialStack;
-    exact = false;
   } else {
-    int slot = lineIdx / CHECKPOINT_INTERVAL;
-    if (slot >= doc.checkpoints.length) {
-      slot = doc.checkpoints.length - 1;
+    // Fast path 2: on an edit (versionId changed), reuse the previously verified inStack for
+    // the top line of the viewport if the line itself is unchanged — avoids 8-line warmup re-lex!
+    LineTokEntry? existingTop = doc.lineEntries.get(lineIdx);
+    if (existingTop != null && existingTop.line == targetLine && existingTop.tabSize == ts && existingTop.themeGen == tmState.themeGen) {
+      doc.lastLineIdx = lineIdx;
+      doc.lastEndStack = existingTop.endStack;
+      doc.lastStackExact = false;
+      cachePut(cacheKey, existingTop.html);
+      return existingTop.html;
     }
-    if (slot < 0) {
-      slot = 0;
+    if (lineIdx > doc.farthestLine + JUMP_BUDGET) {
+      // Jump-scroll budget: never synchronously tokenize tens of thousands of lines on a jump.
+      startLine = lineIdx - WARMUP_LINES;
+      if (startLine < 0) {
+        startLine = 0;
+      }
+      stack = tmState.initialStack;
+      exact = false;
+    } else {
+      int slot = lineIdx / CHECKPOINT_INTERVAL;
+      if (slot >= doc.checkpoints.length) {
+        slot = doc.checkpoints.length - 1;
+      }
+      if (slot < 0) {
+        slot = 0;
+      }
+      stack = doc.checkpoints[slot];
+      startLine = slot * CHECKPOINT_INTERVAL;
+      exact = true;
     }
-    stack = doc.checkpoints[slot];
-    startLine = slot * CHECKPOINT_INTERVAL;
-    exact = true;
   }
 
   // Advance state stack from startLine up to lineIdx - 1.
   int cur = startLine;
   while (cur < lineIdx) {
     string prevLine = readLineAt(rawLines, cur);
-    if (prevLine.length <= MAX_LINE_LEN) {
+    LineTokEntry? prevEntry = doc.lineEntries.get(cur);
+    if (prevEntry != null && prevEntry.line == prevLine && stacksEqual(prevEntry.inStack, stack)) {
+      stack = prevEntry.endStack;
+    } else if (prevLine.length <= MAX_LINE_LEN) {
       JsValue prevRes = grammar.tokenizeLine2(prevLine, stack, TOKENIZE_TIME_LIMIT_MS);
       stack = prevRes.ruleStack;
     }
@@ -906,6 +961,20 @@ string? tokenizeLineHtmlInternal(string langId, int docId, int versionId, int li
     if (exact) {
       saveCheckpoint(doc, cur, stack);
     }
+  }
+
+  // Content + ruleStack cache hit: if this line's text and incoming ruleStack are unchanged
+  // (46 of 47 visible lines on a single-line keystroke!), skip Oniguruma WASM completely!
+  LineTokEntry? lineHit = doc.lineEntries.get(lineIdx);
+  if (lineHit != null && lineHit.line == targetLine && lineHit.tabSize == ts && lineHit.themeGen == tmState.themeGen && stacksEqual(lineHit.inStack, stack)) {
+    doc.lastLineIdx = lineIdx;
+    doc.lastEndStack = lineHit.endStack;
+    doc.lastStackExact = exact;
+    if (exact) {
+      saveCheckpoint(doc, lineIdx + 1, lineHit.endStack);
+    }
+    cachePut(cacheKey, lineHit.html);
+    return lineHit.html;
   }
 
   JsValue res = grammar.tokenizeLine2(targetLine, stack, TOKENIZE_TIME_LIMIT_MS);
@@ -918,6 +987,10 @@ string? tokenizeLineHtmlInternal(string langId, int docId, int versionId, int li
   }
 
   string html = renderBinaryTokens(targetLine, res.tokens, ts);
+  if (doc.lineEntries.size >= HTML_CACHE_BUCKET_LIMIT) {
+    doc.lineEntries = new Map();
+  }
+  doc.lineEntries.set(lineIdx, new LineTokEntry(targetLine, stack, endStack, html, ts, tmState.themeGen));
   cachePut(cacheKey, html);
   return html;
 }

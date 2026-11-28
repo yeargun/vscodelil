@@ -927,14 +927,25 @@ void dispatchExtHostMessage(JsValue msg) {
 
 // ---- Editor / Document Synchronization -----------------------------------------------------
 
+int MAX_EXTHOST_SYNC_LINES = 5000;
+
+string safeModelTextForExtHost(TextFile tf) {
+  if (tf.model.getLineCount() > MAX_EXTHOST_SYNC_LINES) {
+    return "";
+  }
+  return tf.model.getValue();
+}
+
 JsValue buildDocSnapshot(string path) {
   string text = "";
   string lang = languageForPath(path);
   int version = 1;
   bool dirty = false;
+  bool largeFile = false;
   TextFile? tf = getTextFile(path);
   if (tf != null) {
-    text = tf.model.getValue();
+    largeFile = tf.model.getLineCount() > MAX_EXTHOST_SYNC_LINES;
+    text = safeModelTextForExtHost(tf);
     lang = tf.model.getLanguageId();
     version = tf.model.getVersionId();
     dirty = tf.dirty;
@@ -944,7 +955,8 @@ JsValue buildDocSnapshot(string path) {
     languageId: lang,
     text: text,
     version: version,
-    isDirty: dirty
+    isDirty: dirty,
+    isLargeFile: largeFile
   };
 }
 
@@ -1056,7 +1068,7 @@ export void initExtHostService() {
       sendToExtHost(object {
         type: "docChanged",
         path: path,
-        text: tf.model.getValue(),
+        text: safeModelTextForExtHost(tf),
         version: tf.model.getVersionId(),
         isDirty: true,
         contentChanges: [] as JsValue
@@ -1066,7 +1078,7 @@ export void initExtHostService() {
       sendToExtHost(object {
         type: "docSaved",
         path: path,
-        text: tf.model.getValue(),
+        text: safeModelTextForExtHost(tf),
         version: tf.model.getVersionId()
       });
     }
