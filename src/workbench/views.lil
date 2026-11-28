@@ -342,9 +342,9 @@ export class PaneView {
     this.element = div(parent, "monaco-pane-view");
     this.split = new SplitView(true, "");
     this.element.appendChild(this.split.element);
+    this.decor = new ScrollbarDecor(this.split.scrollable);
   }
-  // Panel and secondary side bar pane views: panes side by side in the panel, plus the
-  // split view's scrollbars. Call before adding panes.
+  // Panel pane views lay panes side by side. Call before adding panes.
   void setOrientation(bool horizontal) {
     this.horizontal = horizontal;
     this.split.element.remove();
