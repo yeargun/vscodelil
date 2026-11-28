@@ -1,5 +1,252 @@
-// Title bar: command center, navigation, layout controls (vs/workbench/browser/parts/titlebar).
-// Placeholder until its owner implements it.
+// Title bar (vs/workbench/browser/parts/titlebar/titlebarPart.ts): room for the traffic
+// lights, the command center with back / forward, and the layout controls on the right.
+
+import { HTMLElement, Event, el, append, div, span, clearNode, toggleClass, setTimeout } from "vscode-base/src/browser/dom";
+import { MenuEntry, menuItem, menuSeparator, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { sendHost, onHost } from "../../../base/host";
+import { executeCommand, keybindingFor, labelForKey, onDidChangeContext } from "../../../platform/commands";
+import { titlebarPart, sidebarPart, panelPart, auxiliarybarPart, isVisible, onDidChangePartVisibility, isPanelMaximized } from "../../layout";
+import { workspace, onDidChangeWorkspace } from "../../services/workspace";
+import { onDidActiveEditorChange } from "../../services/editorService";
+import { canGoBack, canGoForward, goBack, goForward, onDidChangeHistory, activeEditorName } from "../editor/editor";
+
+class TitleButton {
+  HTMLElement li;
+  HTMLElement a;
+  string command;
+  string label;
+  init(HTMLElement ul, string icon, string label, string command) {
+    this.command = command;
+    this.label = label;
+    this.li = append(ul, el("li", "action-item menu-entry"));
+    this.li.setAttribute("role", "presentation");
+    this.li.setAttribute("custom-hover", "true");
+    this.a = append(this.li, el("a", "action-label codicon codicon-" + icon));
+    this.a.setAttribute("role", "button");
+    this.a.tabIndex = -1;
+    this.refreshLabel();
+    this.a.addEventListener("mousedown", (Event e) => { e.preventDefault(); });
+    this.a.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!this.li.classList.contains("disabled")) {
+        executeCommand(this.command, null as JsValue);
+      }
+    });
+    this.a.addEventListener("dblclick", (Event e) => { e.stopPropagation(); });
+  }
+  void refreshLabel() {
+    string kb = labelForKey(keybindingFor(this.command));
+    string text = this.label + (if (kb.length > 0) { " (" + kb + ")" } else { "" });
+    this.a.setAttribute("aria-label", text);
+    this.a.title = text;
+  }
+  void setIcon(string icon) {
+    string cls = "action-label";
+    if (this.a.classList.contains("checked")) {
+      cls = cls + " checked";
+    }
+    if (this.a.classList.contains("disabled")) {
+      cls = cls + " disabled";
+    }
+    this.a.className = cls + " codicon codicon-" + icon;
+  }
+  void setEnabled(bool enabled) {
+    toggleClass(this.li, "disabled", !enabled);
+    toggleClass(this.a, "disabled", !enabled);
+    if (enabled) {
+      this.a.removeAttribute("aria-disabled");
+    } else {
+      this.a.setAttribute("aria-disabled", "true");
+    }
+  }
+  void setChecked(bool checked) {
+    toggleClass(this.a, "checked", checked);
+    this.a.setAttribute("aria-pressed", if (checked) { "true" } else { "false" });
+  }
+}
+
+// Roving tabindex: the first enabled button of a toolbar is the tab stop.
+void rove(TitleButton[] buttons) {
+  bool given = false;
+  for (TitleButton b of buttons) {
+    if (!given && !b.li.classList.contains("disabled")) {
+      b.a.tabIndex = 0;
+      given = true;
+    } else {
+      b.a.tabIndex = -1;
+    }
+  }
+}
+
+HTMLElement toolbarUl(HTMLElement parent, string label) {
+  HTMLElement tb = div(parent, "monaco-toolbar");
+  HTMLElement bar = div(tb, "monaco-action-bar");
+  HTMLElement ul = append(bar, el("ul", "actions-container"));
+  ul.setAttribute("role", "toolbar");
+  if (label.length > 0) {
+    ul.setAttribute("aria-label", label);
+  }
+  return ul;
+}
+
+TitleButton? back = null;
+TitleButton? forward = null;
+HTMLElement? quickPick = null;
+HTMLElement? searchLabel = null;
+TitleButton? sidebarToggle = null;
+TitleButton? panelToggle = null;
+TitleButton? auxToggle = null;
+
+void updateHistory() {
+  TitleButton b = back as JsValue as TitleButton;
+  TitleButton f = forward as JsValue as TitleButton;
+  b.setEnabled(canGoBack());
+  f.setEnabled(canGoForward());
+  rove([b, f]);
+}
+
+void updateCommandCenter() {
+  HTMLElement q = quickPick as JsValue as HTMLElement;
+  HTMLElement l = searchLabel as JsValue as HTMLElement;
+  string ws = workspace.name;
+  string label = if (ws.length > 0) { ws } else { "Search" };
+  l.textContent = label;
+  string editor = activeEditorName();
+  string desc = "Search " + label;
+  if (editor.length > 0) {
+    desc = desc + " — " + editor;
+  }
+  if (ws.length > 0) {
+    desc = desc + " — " + ws;
+  }
+  q.setAttribute("aria-description", desc);
+  string kb = labelForKey(keybindingFor("workbench.action.quickOpen"));
+  q.title = "Search " + label + (if (kb.length > 0) { " (" + kb + ")" } else { "" });
+}
+
+void updateLayoutToggles() {
+  TitleButton s = sidebarToggle as JsValue as TitleButton;
+  TitleButton p = panelToggle as JsValue as TitleButton;
+  TitleButton a = auxToggle as JsValue as TitleButton;
+  bool sv = isVisible(sidebarPart);
+  bool pv = isVisible(panelPart);
+  bool av = isVisible(auxiliarybarPart);
+  s.setIcon(if (sv) { "panel-left" } else { "panel-left-off" });
+  s.setChecked(sv);
+  p.setIcon(if (pv) { "panel-layout-icon" } else { "panel-layout-icon-off" });
+  p.setChecked(pv);
+  a.setIcon(if (av) { "auxiliarybar-right-layout-icon" } else { "auxiliarybar-right-layout-icon-off" });
+  a.setChecked(av);
+}
+
+void showCustomizeLayout(HTMLElement anchor) {
+  MenuEntry[] items = [];
+  MenuEntry s = menuItem("Primary Side Bar", () => { executeCommand("workbench.action.toggleSidebarVisibility", null as JsValue); });
+  s.checkbox = true;
+  s.checked = isVisible(sidebarPart);
+  s.accelerator = "Cmd+B";
+  items.push(s);
+  MenuEntry a = menuItem("Secondary Side Bar", () => { executeCommand("workbench.action.toggleAuxiliaryBar", null as JsValue); });
+  a.checkbox = true;
+  a.checked = isVisible(auxiliarybarPart);
+  a.accelerator = "Alt+Cmd+B";
+  items.push(a);
+  MenuEntry p = menuItem("Panel", () => { executeCommand("workbench.action.togglePanel", null as JsValue); });
+  p.checkbox = true;
+  p.checked = isVisible(panelPart);
+  p.accelerator = "Cmd+J";
+  items.push(p);
+  items.push(menuSeparator());
+  MenuEntry m = menuItem("Maximize Panel", () => { executeCommand("workbench.action.toggleMaximizedPanel", null as JsValue); });
+  m.checkbox = true;
+  m.checked = isPanelMaximized();
+  items.push(m);
+  items.push(menuSeparator());
+  items.push(menuItem("Zen Mode", () => { executeCommand("workbench.action.toggleZenMode", null as JsValue); }));
+  items.push(menuItem("Full Screen", () => { sendHost("window.command", "toggleFullScreen" as JsValue); }));
+  JsValue r = anchor.getBoundingClientRect() as JsValue;
+  showContextMenu(items, r.left as JsValue as int, r.bottom as JsValue as int);
+}
+
+// Upstream writes the colours inline; inactive windows use the titleBar.inactive* colours.
+void applyTitlebarColors(bool active) {
+  HTMLElement part = titlebarPart.element;
+  string state = if (active) { "active" } else { "inactive" };
+  part.style.backgroundColor = "var(--vscode-titleBar-" + state + "Background)";
+  part.style.color = "var(--vscode-titleBar-" + state + "Foreground)";
+}
 
 export void createTitlebar() {
+  HTMLElement part = titlebarPart.element;
+  applyTitlebarColors(true);
+  part.style.setProperty("--zoom-factor", "1");
+  clearNode(part);
+  HTMLElement container = div(part, "titlebar-container has-center");
+  div(container, "titlebar-drag-region");
+  div(container, "titlebar-left");
+  HTMLElement center = div(container, "titlebar-center");
+  HTMLElement windowTitle = div(center, "window-title");
+  HTMLElement cc = div(windowTitle, "command-center");
+  HTMLElement ul = toolbarUl(cc, "");
+  TitleButton b = new TitleButton(ul, "arrow-left", "Go Back", "workbench.action.navigateBack");
+  TitleButton f = new TitleButton(ul, "arrow-right", "Go Forward", "workbench.action.navigateForward");
+  back = b;
+  forward = f;
+  HTMLElement centerLi = append(ul, el("li", "action-item command-center-center"));
+  centerLi.setAttribute("role", "presentation");
+  centerLi.setAttribute("custom-hover", "true");
+  centerLi.tabIndex = -1;
+  HTMLElement innerUl = toolbarUl(centerLi, "");
+  HTMLElement q = append(innerUl, el("li", "action-item command-center-quick-pick compact-mode"));
+  q.setAttribute("role", "button");
+  q.setAttribute("custom-hover", "true");
+  q.tabIndex = 0;
+  HTMLElement sl = span(q, "search-label", "");
+  quickPick = q;
+  searchLabel = sl;
+  q.addEventListener("mousedown", (Event e) => { e.preventDefault(); });
+  q.addEventListener("click", (Event e) => {
+    e.preventDefault();
+    executeCommand("workbench.action.quickOpen", null as JsValue);
+  });
+  q.addEventListener("dblclick", (Event e) => { e.stopPropagation(); });
+
+  HTMLElement right = div(container, "titlebar-right");
+  HTMLElement adj = div(right, "center-adjacent-toolbar-container has-no-actions");
+  toolbarUl(adj, "");
+  HTMLElement upd = div(right, "update-toolbar-container has-no-actions");
+  toolbarUl(upd, "");
+  HTMLElement atc = div(right, "action-toolbar-container");
+  HTMLElement aul = toolbarUl(atc, "Title actions");
+  TitleButton customize = new TitleButton(aul, "configure-layout-icon", "Customize Layout...", "workbench.action.customizeLayout");
+  customize.a.tabIndex = 0;
+  sidebarToggle = new TitleButton(aul, "panel-left", "Toggle Primary Side Bar", "workbench.action.toggleSidebarVisibility");
+  panelToggle = new TitleButton(aul, "panel-layout-icon", "Toggle Panel", "workbench.action.togglePanel");
+  auxToggle = new TitleButton(aul, "auxiliarybar-right-layout-icon", "Toggle Secondary Side Bar", "workbench.action.toggleAuxiliaryBar");
+  // the customize button opens the layout menu (upstream: a quick pick)
+  customize.command = "";
+  customize.a.addEventListener("click", (Event e) => { showCustomizeLayout(customize.a); });
+
+  container.addEventListener("dblclick", (Event e) => {
+    sendHost("window.command", "maximize" as JsValue);
+  });
+
+  // keybindings are registered after the title bar exists
+  TitleButton[] all = [b, f, customize, sidebarToggle as JsValue as TitleButton, panelToggle as JsValue as TitleButton, auxToggle as JsValue as TitleButton];
+  setTimeout(() => {
+    for (TitleButton t of all) {
+      t.refreshLabel();
+    }
+    updateCommandCenter();
+  }, 0);
+  updateHistory();
+  updateCommandCenter();
+  updateLayoutToggles();
+  onDidChangeHistory.on(() => { updateHistory(); });
+  onHost("window.focus", (JsValue focused) => { applyTitlebarColors(focused.truthy()); });
+  onDidActiveEditorChange.on(() => { updateCommandCenter(); });
+  onDidChangeWorkspace.on(() => { updateCommandCenter(); });
+  onDidChangePartVisibility.on(() => { updateLayoutToggles(); });
+  onDidChangeContext.on(() => { updateLayoutToggles(); });
 }

@@ -1,0 +1,190 @@
+// Text file models (vs/workbench/services/textfile): one monaco model per file, its saved
+// version, dirty state, save / save as / revert and reload-from-disk.
+
+import { getMonaco, TextModel, languageForPath, modelVersion } from "../../../lib/monaco";
+import { readFile, writeFile, sendHost } from "../../../base/host";
+import { Emitter } from "vscode-base/src/common/event";
+import { onDidChangeDirty } from "../../services/editorService";
+
+export class TextFile {
+  string path;
+  TextModel model;
+  int savedVersion;
+  string savedText = "";
+  bool dirty = false;
+  init(string path, TextModel model) {
+    this.path = path;
+    this.model = model;
+    this.markSaved();
+  }
+  void markSaved() {
+    this.savedVersion = modelVersion(this.model);
+    this.savedText = this.model.getValue();
+  }
+  // Same version: clean. Otherwise compare text, so undoing back to the saved text is clean
+  // even when the editor has no alternative version id.
+  bool isDirty() {
+    if (modelVersion(this.model) == this.savedVersion) {
+      return false;
+    }
+    return this.model.getValue() != this.savedText;
+  }
+}
+
+Map<string, TextFile> files = new Map();
+
+// Fires the path whose dirty state changed.
+export Emitter<string> onDidChangeFileDirty = new Emitter();
+
+export TextFile? getTextFile(string path) {
+  return files.get(path);
+}
+
+void updateDirty(TextFile tf) {
+  bool d = tf.isDirty();
+  if (d != tf.dirty) {
+    tf.dirty = d;
+    onDidChangeFileDirty.fire(tf.path);
+    onDidChangeDirty.fire();
+    sendHost("window.setDocumentEdited", anyDirty() as JsValue);
+  }
+}
+
+export bool anyDirty() {
+  for (string p, TextFile f of files) {
+    if (f.dirty) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export string[] dirtyPaths() {
+  string[] out = [];
+  for (string p, TextFile f of files) {
+    if (f.dirty) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+TextFile createTextFile(string path, string text) {
+  JsValue uri = getMonaco().Uri.file(path);
+  TextModel? existing = getMonaco().editor.getModel(uri);
+  TextModel model = if (existing != null) { existing as JsValue as TextModel } else { getMonaco().editor.createModel(text, languageForPath(path), uri) };
+  if (existing != null && model.getValue() != text) {
+    model.setValue(text);
+  }
+  TextFile tf = new TextFile(path, model);
+  files.set(path, tf);
+  model.onDidChangeContent((JsValue e) => { updateDirty(tf); });
+  return tf;
+}
+
+// The model of a file, read from disk the first time.
+export async TextFile resolveTextFile(string path) {
+  TextFile? hit = files.get(path);
+  if (hit != null) {
+    return hit;
+  }
+  string text = await readFile(path);
+  TextFile? again = files.get(path);
+  if (again != null) {
+    return again;
+  }
+  return createTextFile(path, text);
+}
+
+export async bool saveTextFile(string path) {
+  TextFile? hit = files.get(path);
+  if (hit == null) {
+    return false;
+  }
+  TextFile tf = hit as JsValue as TextFile;
+  int version = modelVersion(tf.model);
+  string text = tf.model.getValue();
+  bool ok = await writeFile(path, text);
+  if (ok) {
+    tf.savedVersion = version;
+    tf.savedText = text;
+    updateDirty(tf);
+  }
+  return ok;
+}
+
+// Writes the model of `path` to `target` and returns the target's model.
+export async TextFile? saveTextFileAs(string path, string target) {
+  TextFile? hit = files.get(path);
+  if (hit == null) {
+    return null;
+  }
+  TextFile tf = hit as JsValue as TextFile;
+  string text = tf.model.getValue();
+  bool ok = await writeFile(target, text);
+  if (!ok) {
+    return null;
+  }
+  TextFile? t = files.get(target);
+  if (t != null) {
+    TextFile tt = t as JsValue as TextFile;
+    tt.model.setValue(text);
+    tt.markSaved();
+    updateDirty(tt);
+    return tt;
+  }
+  return createTextFile(target, text);
+}
+
+export async bool revertTextFile(string path) {
+  TextFile? hit = files.get(path);
+  if (hit == null) {
+    return false;
+  }
+  TextFile tf = hit as JsValue as TextFile;
+  string text = await readFile(path);
+  if (text != tf.model.getValue()) {
+    tf.model.setValue(text);
+  }
+  tf.markSaved();
+  updateDirty(tf);
+  return true;
+}
+
+// The file changed on disk: reload it unless it has unsaved changes.
+export async bool reloadTextFile(string path) {
+  TextFile? hit = files.get(path);
+  if (hit == null) {
+    return false;
+  }
+  TextFile tf = hit as JsValue as TextFile;
+  if (tf.dirty) {
+    return false;
+  }
+  string text = await readFile(path);
+  if (tf.dirty) {
+    return false;
+  }
+  if (text != tf.model.getValue()) {
+    tf.model.setValue(text);
+    tf.markSaved();
+    updateDirty(tf);
+  }
+  return true;
+}
+
+// Drops the model once no editor shows the file and it has no unsaved changes.
+export void releaseTextFile(string path) {
+  TextFile? hit = files.get(path);
+  if (hit == null) {
+    return;
+  }
+  TextFile tf = hit as JsValue as TextFile;
+  bool wasDirty = tf.dirty;
+  files.delete(path);
+  tf.model.dispose();
+  if (wasDirty) {
+    onDidChangeDirty.fire();
+    sendHost("window.setDocumentEdited", anyDirty() as JsValue);
+  }
+}

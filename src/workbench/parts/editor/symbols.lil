@@ -1,0 +1,232 @@
+// Document symbols for breadcrumbs (what the outline model gives upstream): a light scanner
+// for brace languages (functions, classes, interfaces, enums, methods, variables) and
+// markdown headings.
+
+export class DocSymbol {
+  string name;
+  string kind;            // codicon suffix: function, class, method, interface, enum, variable, constant, string, namespace
+  string kindLabel;       // "function", "class", ...
+  int startLine;
+  int endLine;
+  DocSymbol[] children = [];
+  DocSymbol? parent = null;
+  int depth = 0;          // brace depth before the declaration
+  bool opened = false;
+  init(string name, string kind, string kindLabel, int startLine) {
+    this.name = name;
+    this.kind = kind;
+    this.kindLabel = kindLabel;
+    this.startLine = startLine;
+    this.endLine = startLine;
+  }
+}
+
+Regex reFunction = new Regex("^\\s*(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?function\\s*\\*?\\s*([A-Za-z_$][\\w$]*)", "");
+Regex reClass = new Regex("^\\s*(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?class\\s+([A-Za-z_$][\\w$]*)", "");
+Regex reInterface = new Regex("^\\s*(?:export\\s+)?(?:declare\\s+)?interface\\s+([A-Za-z_$][\\w$]*)", "");
+Regex reEnum = new Regex("^\\s*(?:export\\s+)?(?:const\\s+)?enum\\s+([A-Za-z_$][\\w$]*)", "");
+Regex reNamespace = new Regex("^\\s*(?:export\\s+)?(?:declare\\s+)?(?:namespace|module)\\s+([A-Za-z_$][\\w$.]*)", "");
+Regex reVariable = new Regex("^\\s*(?:export\\s+)?(const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=]*)?=\\s*(.*)$", "");
+Regex reMethod = new Regex("^\\s*(?:(?:public|private|protected|static|async|readonly|override|get|set)\\s+)*\\*?([A-Za-z_$][\\w$]*)\\s*(?:<[^>]*>)?\\(.*\\)\\s*(?::[^{]*)?\\{?\\s*$", "");
+Regex reHeading = new Regex("^(#{1,6})\\s+(.*?)\\s*#*\\s*$", "");
+Regex reArrow = new Regex("^(?:async\\s*)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*(?::[^=]*)?=>|^(?:async\\s+)?function\\b", "");
+
+string[] notMethods = ["if", "for", "while", "switch", "catch", "function", "return", "with", "else", "do", "try", "constructor_"];
+
+bool isBraceLanguage(string lang) {
+  return lang == "typescript" || lang == "javascript" || lang == "typescriptreact" || lang == "javascriptreact" || lang == "java" || lang == "csharp" || lang == "c" || lang == "cpp" || lang == "go" || lang == "rust" || lang == "swift" || lang == "kotlin" || lang == "php" || lang == "dart" || lang == "scala";
+}
+
+export DocSymbol[] scanSymbols(string text, string lang) {
+  if (lang == "markdown") {
+    return scanMarkdown(text);
+  }
+  if (!isBraceLanguage(lang)) {
+    return [];
+  }
+  string[] lines = text.split("\n");
+  DocSymbol[] roots = [];
+  DocSymbol[] stack = [];
+  int depth = 0;
+  bool inBlockComment = false;
+  for (int i = 0; i < lines.length; i++) {
+    string line = lines[i];
+    int lineNo = i + 1;
+    DocSymbol? found = null;
+    if (!inBlockComment) {
+      found = matchDeclaration(line, if (stack.length > 0) { stack[stack.length - 1].kind } else { "" }, lineNo);
+    }
+    if (found != null) {
+      DocSymbol s = found as JsValue as DocSymbol;
+      s.depth = depth;
+      if (stack.length > 0) {
+        DocSymbol p = stack[stack.length - 1];
+        s.parent = p;
+        p.children.push(s);
+      } else {
+        roots.push(s);
+      }
+      stack.push(s);
+    }
+    // braces, skipping strings and comments
+    int k = 0;
+    string quote = "";
+    while (k < line.length) {
+      string ch = line.charAt(k);
+      if (inBlockComment) {
+        if (ch == "*" && k + 1 < line.length && line.charAt(k + 1) == "/") {
+          inBlockComment = false;
+          k = k + 1;
+        }
+      } else if (quote.length > 0) {
+        if (ch == "\\") {
+          k = k + 1;
+        } else if (ch == quote) {
+          quote = "";
+        }
+      } else if (ch == "/" && k + 1 < line.length && line.charAt(k + 1) == "/") {
+        break;
+      } else if (ch == "/" && k + 1 < line.length && line.charAt(k + 1) == "*") {
+        inBlockComment = true;
+        k = k + 1;
+      } else if (ch == "\"" || ch == "'" || ch == "`") {
+        quote = ch;
+      } else if (ch == "{") {
+        depth = depth + 1;
+        if (stack.length > 0) {
+          DocSymbol top = stack[stack.length - 1];
+          if (!top.opened && depth == top.depth + 1) {
+            top.opened = true;
+          }
+        }
+      } else if (ch == "}") {
+        depth = depth - 1;
+        while (stack.length > 0 && stack[stack.length - 1].opened && depth <= stack[stack.length - 1].depth) {
+          DocSymbol done = stack.pop() as JsValue as DocSymbol;
+          done.endLine = lineNo;
+        }
+      }
+      k = k + 1;
+    }
+    // a declaration that never opened a block ends at its line's semicolon
+    while (stack.length > 0 && !stack[stack.length - 1].opened && line.trim().endsWith(";")) {
+      DocSymbol done = stack.pop() as JsValue as DocSymbol;
+      done.endLine = lineNo;
+    }
+  }
+  while (stack.length > 0) {
+    DocSymbol done = stack.pop() as JsValue as DocSymbol;
+    done.endLine = lines.length;
+  }
+  return roots;
+}
+
+DocSymbol? matchDeclaration(string line, string parentKind, int lineNo) {
+  JsValue m = reFunction.exec(line) as JsValue;
+  if (m.truthy()) {
+    return new DocSymbol(m[1] as string, "function", "function", lineNo);
+  }
+  m = reClass.exec(line) as JsValue;
+  if (m.truthy()) {
+    return new DocSymbol(m[1] as string, "class", "class", lineNo);
+  }
+  m = reInterface.exec(line) as JsValue;
+  if (m.truthy()) {
+    return new DocSymbol(m[1] as string, "interface", "interface", lineNo);
+  }
+  m = reEnum.exec(line) as JsValue;
+  if (m.truthy()) {
+    return new DocSymbol(m[1] as string, "enum", "enum", lineNo);
+  }
+  m = reNamespace.exec(line) as JsValue;
+  if (m.truthy()) {
+    return new DocSymbol(m[1] as string, "namespace", "namespace", lineNo);
+  }
+  m = reVariable.exec(line) as JsValue;
+  if (m.truthy()) {
+    string rest = m[3] as string;
+    JsValue arrow = reArrow.exec(rest) as JsValue;
+    if (arrow.truthy()) {
+      return new DocSymbol(m[2] as string, "function", "function", lineNo);
+    }
+    if ((m[1] as string) == "const") {
+      return new DocSymbol(m[2] as string, "constant", "constant", lineNo);
+    }
+    return new DocSymbol(m[2] as string, "variable", "variable", lineNo);
+  }
+  if (parentKind == "class" || parentKind == "interface") {
+    m = reMethod.exec(line) as JsValue;
+    if (m.truthy()) {
+      string name = m[1] as string;
+      if (notMethods.indexOf(name) < 0) {
+        if (name == "constructor") {
+          return new DocSymbol(name, "method", "constructor", lineNo);
+        }
+        return new DocSymbol(name, "method", "method", lineNo);
+      }
+    }
+  }
+  return null;
+}
+
+DocSymbol[] scanMarkdown(string text) {
+  string[] lines = text.split("\n");
+  DocSymbol[] roots = [];
+  DocSymbol[] stack = [];
+  int[] levels = [];
+  bool fence = false;
+  for (int i = 0; i < lines.length; i++) {
+    string line = lines[i];
+    if (line.trimStart().startsWith("```")) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) {
+      continue;
+    }
+    JsValue m = reHeading.exec(line) as JsValue;
+    if (!m.truthy()) {
+      continue;
+    }
+    int level = (m[1] as string).length;
+    while (stack.length > 0 && levels[levels.length - 1] >= level) {
+      DocSymbol done = stack.pop() as JsValue as DocSymbol;
+      levels.pop();
+      done.endLine = i;
+    }
+    DocSymbol s = new DocSymbol(m[2] as string, "string", "string", i + 1);
+    if (stack.length > 0) {
+      DocSymbol p = stack[stack.length - 1];
+      s.parent = p;
+      p.children.push(s);
+    } else {
+      roots.push(s);
+    }
+    stack.push(s);
+    levels.push(level);
+  }
+  while (stack.length > 0) {
+    DocSymbol done = stack.pop() as JsValue as DocSymbol;
+    done.endLine = lines.length;
+  }
+  return roots;
+}
+
+// The innermost chain of symbols containing `line`, outermost first.
+export DocSymbol[] symbolPathAt(DocSymbol[] roots, int line) {
+  DocSymbol[] out = [];
+  DocSymbol[] level = roots;
+  bool more = true;
+  while (more) {
+    more = false;
+    for (DocSymbol s of level) {
+      if (s.startLine <= line && line <= s.endLine) {
+        out.push(s);
+        level = s.children;
+        more = true;
+        break;
+      }
+    }
+  }
+  return out;
+}

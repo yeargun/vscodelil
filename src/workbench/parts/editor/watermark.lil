@@ -1,0 +1,138 @@
+// Watermark of an empty editor group (vs/workbench/browser/parts/editor/editorGroupWatermark.ts):
+// the letterpress logo plus a few shortcuts when `workbench.tips.enabled` is on.
+
+import { HTMLElement, Event, el, append, div, span, clearNode } from "vscode-base/src/browser/dom";
+import { ActionBar } from "vscode-base/src/browser/ui/actionbar";
+import { keybindingFor, keyLabelParts, executeCommand, commands, contextMatches, onDidChangeContext } from "../../../platform/commands";
+import { getValue, onDidChangeConfiguration, registerSetting, schemaByKey } from "../../../platform/configuration";
+import { hasFolder } from "../../services/workspace";
+import { auxiliarybarPart, isVisible, onDidChangePartVisibility } from "../../layout";
+
+class WatermarkEntry {
+  string id;
+  string text;
+  string icon;
+  string when;
+  init(string id, string text, string icon, string when) {
+    this.id = id;
+    this.text = text;
+    this.icon = icon;
+    this.when = when;
+  }
+}
+
+WatermarkEntry openChat = new WatermarkEntry("workbench.action.chat.open", "Open Chat", "chat-sparkle", "chatSetupHidden == false && chatSetupDisabledInWorkspace == false");
+WatermarkEntry showCommands = new WatermarkEntry("workbench.action.showCommands", "Show All Commands", "list-selection", "");
+WatermarkEntry gotoFile = new WatermarkEntry("workbench.action.quickOpen", "Go to File", "go-to-file", "");
+WatermarkEntry openRecent = new WatermarkEntry("workbench.action.openRecent", "Open Recent", "history", "");
+WatermarkEntry openFileOrFolder = new WatermarkEntry("workbench.action.files.openFileFolder", "Open File or Folder", "folder-opened", "");
+WatermarkEntry newUntitledFile = new WatermarkEntry("workbench.action.files.newUntitledFile", "New Untitled Text File", "new-file", "");
+WatermarkEntry findInFiles = new WatermarkEntry("workbench.action.findInFiles", "Find in Files", "search", "");
+WatermarkEntry startDebugging = new WatermarkEntry("workbench.action.debug.start", "Start Debugging", "run", "");
+WatermarkEntry toggleTerminal = new WatermarkEntry("workbench.action.terminal.toggleTerminal", "Toggle Terminal", "terminal", "");
+WatermarkEntry openSettings = new WatermarkEntry("workbench.action.openSettings", "Open Settings", "settings", "");
+
+bool settingRegistered = false;
+
+export void registerWatermarkSetting() {
+  if (settingRegistered) {
+    return;
+  }
+  settingRegistered = true;
+  if (schemaByKey.get("workbench.tips.enabled") == null) {
+    registerSetting("workbench.tips.enabled", "boolean", true as JsValue, "When enabled, will show the watermark tips when no editor is open.", "Workbench");
+  }
+}
+
+bool tipsEnabled() {
+  JsValue v = getValue("workbench.tips.enabled");
+  // unset reads as undefined: only an explicit false hides the tips
+  return v != false as JsValue;
+}
+
+WatermarkEntry[] entriesToShow() {
+  WatermarkEntry[] base = [];
+  WatermarkEntry[] candidates = if (hasFolder()) { [openChat, showCommands] } else { [openChat, showCommands, openRecent, openFileOrFolder, newUntitledFile] };
+  for (WatermarkEntry e of candidates) {
+    if (contextMatches(e.when)) {
+      base.push(e);
+    }
+  }
+  if (base.length < 3) {
+    for (WatermarkEntry e of [gotoFile, findInFiles, startDebugging, toggleTerminal, openSettings]) {
+      if (base.length >= 3) {
+        break;
+      }
+      if (keybindingFor(e.id).length > 0 && base.indexOf(e) < 0) {
+        base.push(e);
+      }
+    }
+  }
+  return base;
+}
+
+export void renderKeybinding(HTMLElement parent, string key) {
+  HTMLElement kb = div(parent, "monaco-keybinding");
+  for (string part of keyLabelParts(key)) {
+    if (part == " ") {
+      span(kb, "monaco-keybinding-key-chord-separator", " ");
+    } else {
+      span(kb, "monaco-keybinding-key", part);
+    }
+  }
+}
+
+export class Watermark {
+  HTMLElement element;
+  HTMLElement shortcuts;
+  init(HTMLElement container) {
+    this.element = div(container, "editor-group-watermark-wrapper");
+    HTMLElement tc = div(this.element, "editor-group-watermark-toolbar-container has-no-actions");
+    HTMLElement tb = div(tc, "monaco-toolbar");
+    ActionBar bar = new ActionBar(tb, false, "toolbar");
+    bar.container.classList.add("highlight-toggled");
+    HTMLElement wm = div(this.element, "editor-group-watermark");
+    HTMLElement wc = div(wm, "watermark-container");
+    div(wc, "letterpress");
+    this.shortcuts = div(wc, "shortcuts");
+    this.render();
+    onDidChangeConfiguration.event((string key) => {
+      if (key == "workbench.tips.enabled" || key.length == 0) {
+        this.render();
+      }
+    });
+    onDidChangeContext.on(() => { this.render(); });
+    onDidChangePartVisibility.on(() => { this.render(); });
+  }
+  void render() {
+    clearNode(this.shortcuts);
+    // 1.149 leaves the shortcuts out while the chat (secondary side bar) is showing
+    if (!tipsEnabled() || isVisible(auxiliarybarPart)) {
+      return;
+    }
+    HTMLElement box = div(this.shortcuts, "watermark-box");
+    HTMLElement bar = div(box, "monaco-action-bar vertical");
+    HTMLElement ul = append(bar, el("ul", "actions-container"));
+    ul.setAttribute("role", "toolbar");
+    for (WatermarkEntry e of entriesToShow()) {
+      HTMLElement li = append(ul, el("li", "action-item"));
+      li.setAttribute("role", "presentation");
+      HTMLElement a = append(li, el("a", "action-label watermark-entry"));
+      a.setAttribute("role", "button");
+      a.tabIndex = 0;
+      a.setAttribute("aria-label", e.text);
+      span(a, "codicon codicon-" + e.icon + " watermark-icon", "");
+      span(a, "watermark-label", e.text);
+      HTMLElement k = span(a, "watermark-keybinding", "");
+      string key = keybindingFor(e.id);
+      if (key.length > 0) {
+        renderKeybinding(k, key);
+      }
+      string id = e.id;
+      a.addEventListener("click", (Event ev) => {
+        ev.preventDefault();
+        executeCommand(id, null as JsValue);
+      });
+    }
+  }
+}

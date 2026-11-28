@@ -3,7 +3,7 @@
 
 import extern { monaco, ready } from "./monaco/monaco.esm.js";
 import extern { themes } from "./themes.js";
-import { HTMLElement } from "vscode-base/src/browser/dom";
+import { HTMLElement, Event } from "vscode-base/src/browser/dom";
 
 export extern class Position {
   int lineNumber;
@@ -70,9 +70,17 @@ export extern class CodeEditor {
   Disposer onDidFocusEditorWidget(func(JsValue)->void cb);
 }
 
+export extern class DiffEditor {
+  CodeEditor getOriginalEditor();
+  CodeEditor getModifiedEditor();
+  void setModel(JsValue model);     // { original, modified }
+  void layout();
+  void dispose();
+}
+
 export extern class EditorApi {
   CodeEditor create(HTMLElement el, JsValue options);
-  JsValue createDiffEditor(HTMLElement el, JsValue options);
+  DiffEditor createDiffEditor(HTMLElement el, JsValue options);
   TextModel createModel(string value, string language, JsValue uri);
   TextModel? getModel(JsValue uri);
   JsValue getModels();
@@ -149,6 +157,37 @@ export string languageForPath(string path) {
       }
     }
   }
+  return builtinLanguageForName(name);
+}
+
+// The bundled editor registers its languages without extensions: VS Code's own extension
+// table for the common ones (the language extensions' package.json contributions).
+string[][] builtinExtensions = [
+  [".ts", "typescript"], [".mts", "typescript"], [".cts", "typescript"], [".tsx", "typescriptreact"],
+  [".js", "javascript"], [".mjs", "javascript"], [".cjs", "javascript"], [".jsx", "javascriptreact"],
+  [".json", "json"], [".jsonc", "jsonc"], [".md", "markdown"], [".markdown", "markdown"],
+  [".py", "python"], [".html", "html"], [".htm", "html"], [".css", "css"], [".scss", "scss"], [".less", "less"],
+  [".yml", "yaml"], [".yaml", "yaml"], [".xml", "xml"], [".svg", "xml"], [".sh", "shellscript"], [".zsh", "shellscript"],
+  [".c", "c"], [".h", "c"], [".cpp", "cpp"], [".cc", "cpp"], [".hpp", "cpp"], [".cs", "csharp"], [".java", "java"],
+  [".go", "go"], [".rs", "rust"], [".rb", "ruby"], [".php", "php"], [".swift", "swift"], [".kt", "kotlin"],
+  [".lua", "lua"], [".sql", "sql"], [".ini", "ini"], [".toml", "toml"], [".txt", "plaintext"]
+];
+
+string builtinLanguageForName(string name) {
+  if (name == "package.json" || name == "tsconfig.json" || name == "jsconfig.json") {
+    return if (name == "package.json") { "json" } else { "jsonc" };
+  }
+  if (name == "dockerfile") {
+    return "dockerfile";
+  }
+  if (name == "makefile") {
+    return "makefile";
+  }
+  for (string[] e of builtinExtensions) {
+    if (name.endsWith(e[0])) {
+      return e[1];
+    }
+  }
   return "plaintext";
 }
 
@@ -169,4 +208,75 @@ export string languageName(string id) {
     return "Plain Text";
   }
   return id;
+}
+
+// The bundled editor implements a subset of the monaco API; these helpers use the full API
+// when present and fall back to what the subset offers.
+
+// Version that returns to an earlier value on undo when the editor tracks one, else getVersionId.
+export int modelVersion(TextModel m) {
+  JsValue j = m as JsValue;
+  if (j.getAlternativeVersionId.truthy()) {
+    return m.getAlternativeVersionId();
+  }
+  return m.getVersionId();
+}
+
+// Cursor, selection and scroll of an editor, as an opaque value.
+export JsValue saveEditorViewState(CodeEditor ce) {
+  JsValue j = ce as JsValue;
+  if (j.saveViewState.truthy()) {
+    return ce.saveViewState();
+  }
+  return object { selection: ce.getSelection() as JsValue, position: ce.getPosition() as JsValue };
+}
+
+export void restoreEditorViewState(CodeEditor ce, JsValue state) {
+  if (!state.truthy()) {
+    return;
+  }
+  JsValue j = ce as JsValue;
+  if (j.restoreViewState.truthy()) {
+    ce.restoreViewState(state);
+    return;
+  }
+  if (state.selection.truthy()) {
+    ce.setSelection(state.selection);
+    ce.revealLineInCenter(state.selection.startLineNumber as int);
+  } else if (state.position.truthy()) {
+    ce.setPosition(state.position);
+  }
+}
+
+// Focus of the editor's text (onDidFocusEditorText), or of its DOM node.
+export void onEditorFocus(CodeEditor ce, func()->void cb) {
+  JsValue j = ce as JsValue;
+  if (j.onDidFocusEditorText.truthy()) {
+    ce.onDidFocusEditorText((JsValue e) => { cb(); });
+    return;
+  }
+  HTMLElement n = ce.getDomNode() as JsValue as HTMLElement;
+  n.addEventListener("focusin", (Event e) => { cb(); });
+}
+
+export void setDiffModels(DiffEditor de, TextModel original, TextModel modified) {
+  JsValue j = de as JsValue;
+  if (j.setModel.truthy()) {
+    de.setModel(object { original: original, modified: modified });
+    return;
+  }
+  de.getOriginalEditor().setModel(original);
+  de.getModifiedEditor().setModel(modified);
+}
+
+// The bundled editor paints only vs / vs-dark inline and ignores defineTheme: these rules bridge
+// the workbench theme's editor colours and VS Code's macOS editor font onto it.
+export string editorThemeCss() {
+  string sel = ".part.editor .monaco-editor";
+  return sel + " { background: var(--vscode-editor-background) !important; color: var(--vscode-editor-foreground) !important; font-family: Menlo, Monaco, \"Courier New\", monospace !important; }\n"
+    + sel + " .margin { background: var(--vscode-editorGutter-background, var(--vscode-editor-background)) !important; border-right: none !important; }\n"
+    + sel + " .mtk { color: var(--vscode-editor-foreground); }\n"
+    + sel + " canvas.minimap { filter: invert(1) hue-rotate(180deg) brightness(0.55); opacity: 0.6; }\n"
+    + sel + " .cursor { background: var(--vscode-editorCursor-foreground) !important; }\n"
+    + sel + " .current-line { border: 2px solid var(--vscode-editor-lineHighlightBorder, transparent); background: var(--vscode-editor-lineHighlightBackground, transparent); box-sizing: border-box; }\n";
 }

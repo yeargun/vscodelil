@@ -1,0 +1,1636 @@
+// One editor group (vs/workbench/browser/parts/editor/editorGroupView.ts with its tabs title
+// control, breadcrumbs and editor pane): the tab bar, editor actions, breadcrumbs and the
+// editor that shows the active input. Text files share one monaco model per file
+// (textFiles.lil); each group has one code editor and swaps models, keeping view state per
+// input.
+
+import { HTMLElement, Event, MouseEvent, WheelEvent, DragEvent, DataTransfer, el, append, div, span, clearNode, toggleClass, asMouse, asWheel, asDrag, eventTarget, navigator, document, requestAnimationFrame } from "vscode-base/src/browser/dom";
+import { Action, Toolbar } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, menuSeparator, menuItem, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { basename, dirname, relativePath, tildify } from "vscode-base/src/common/strings";
+import { getMonaco, CodeEditor, DiffEditor, TextModel, Position, languageForPath, modelVersion, saveEditorViewState, restoreEditorViewState, onEditorFocus, setDiffModels } from "../../../lib/monaco";
+import { invoke, readDir, FileStat } from "../../../base/host";
+import { executeCommand, keybindingFor, labelForKey, menuItems, MenuItem, contextMatches } from "../../../platform/commands";
+import { OpenOptions, CustomEditorInput } from "../../services/editorService";
+import { workspace } from "../../services/workspace";
+import { iconClassString, FILE, FOLDER } from "../../services/fileIcons";
+import { classesFor, labelDecorationClasses, DecorationClasses } from "../../services/decorations";
+import { EditorInput, KIND_FILE, KIND_CUSTOM, KIND_DIFF } from "./editorInput";
+import { TextFile, resolveTextFile, getTextFile } from "./textFiles";
+import { DocSymbol, scanSymbols, symbolPathAt } from "./symbols";
+import { Watermark } from "./watermark";
+
+// What a group asks of the editor part.
+export class GroupHost {
+  func(EditorGroupView)->void activate;
+  func(EditorGroupView, EditorInput[])->void close;          // confirms unsaved changes, then closeInputs
+  func(EditorGroupView, string)->void split;                 // "right" | "down" | "left" | "up"
+  func(EditorGroupView)->void changed;                       // tabs or active editor changed
+  func(EditorGroupView)->void empty;                         // the last editor left the group
+  func(EditorGroupView, EditorInput, int)->void cursorMoved; // for navigation history
+  func(string)->void released;                               // a file input left this group
+  init() {
+    this.activate = (EditorGroupView g) => {};
+    this.close = (EditorGroupView g, EditorInput[] l) => {};
+    this.split = (EditorGroupView g, string d) => {};
+    this.changed = (EditorGroupView g) => {};
+    this.empty = (EditorGroupView g) => {};
+    this.cursorMoved = (EditorGroupView g, EditorInput i, int line) => {};
+    this.released = (string p) => {};
+  }
+}
+
+// The tab being dragged (within or between groups).
+EditorGroupView? dragGroup = null;
+EditorInput? dragInput = null;
+
+// Option held: the split action splits down.
+bool altDown = false;
+bool altTrackerInstalled = false;
+EditorGroupView[] altListeners = [];
+
+void installAltTracker() {
+  if (altTrackerInstalled) {
+    return;
+  }
+  altTrackerInstalled = true;
+  func(Event)->void update = (Event e) => {
+    bool alt = (e as JsValue).altKey.truthy();
+    if (alt != altDown) {
+      altDown = alt;
+      for (EditorGroupView g of altListeners) {
+        g.updateSplitAction();
+      }
+    }
+  };
+  document.addEventListener("keydown", update, true);
+  document.addEventListener("keyup", update, true);
+  (document as JsValue as HTMLElement).addEventListener("mousemove", update, true);
+}
+
+string symbolIcon(DocSymbol s) {
+  if (s.kindLabel == "constructor") {
+    return "symbol-constructor";
+  }
+  return "symbol-" + s.kind;
+}
+
+export class EditorGroupView {
+  GroupHost host;
+  int index = 1;                    // 1-based label ("Editor Group 1")
+  HTMLElement element;
+  HTMLElement emptyToolbarUl;
+  HTMLElement progress;
+  HTMLElement title;
+  HTMLElement tabsAndActions;
+  HTMLElement tabsScrollable;
+  HTMLElement tabsContainer;
+  HTMLElement hScrollbar;
+  HTMLElement hSlider;
+  HTMLElement overflowEdge;
+  HTMLElement editorActions;
+  Toolbar toolbar;
+  HTMLElement breadcrumbsBelow;
+  HTMLElement breadcrumbsControl;
+  HTMLElement breadcrumbs;
+  HTMLElement breadcrumbStyle;
+  HTMLElement editorContainer;
+  Watermark watermark;
+  Action splitAction;
+  EditorInput[] inputs = [];
+  EditorInput? active = null;
+  EditorInput[] mru = [];
+  bool isActiveGroup = false;
+  bool locked = false;
+  int width = 0;
+  int height = 0;
+  CodeEditor? codeEditor = null;
+  HTMLElement? codeHost = null;
+  DiffEditor? diffEditor = null;
+  HTMLElement? diffHost = null;
+  TextModel? diffOriginal = null;
+  int openToken = 0;
+  DocSymbol[] symbols = [];
+  string symbolsKey = "";
+  int lastCursorLine = 1;
+
+  init(GroupHost host) {
+    this.host = host;
+    installAltTracker();
+    this.element = el("div", "editor-group-container");
+    this.element.tabIndex = 0;
+    HTMLElement tb = div(this.element, "editor-group-container-toolbar");
+    HTMLElement tbBar = div(tb, "monaco-action-bar");
+    this.emptyToolbarUl = append(tbBar, el("ul", "actions-container highlight-toggled"));
+    this.emptyToolbarUl.setAttribute("role", "toolbar");
+    this.emptyToolbarUl.setAttribute("aria-label", "Empty editor group actions");
+    this.watermark = new Watermark(this.element);
+
+    this.progress = div(this.element, "monaco-progress-container done");
+    this.progress.setAttribute("role", "progressbar");
+    this.progress.setAttribute("aria-valuemin", "0");
+    this.progress.setAttribute("aria-label", "Progress");
+    this.progress.setAttribute("aria-hidden", "true");
+    this.progress.style.display = "none";
+    this.progress.style.top = "27px";
+    HTMLElement bit = div(this.progress, "progress-bit");
+    bit.style.backgroundColor = "var(--vscode-progressBar-background)";
+
+    this.title = div(this.element, "title tab-actions-reserve-space tabs show-file-icons");
+    this.title.style.setProperty("--editor-group-tab-height", "35px");
+    this.title.style.backgroundColor = "var(--vscode-editorGroupHeader-tabsBackground)";
+    this.tabsAndActions = div(this.title, "tabs-and-actions-container empty tabs-border-bottom");
+    this.tabsAndActions.style.setProperty("--tabs-border-bottom-color", "var(--vscode-editorGroupHeader-tabsBorder)");
+    // the vendored CSS is newer than 1.149: its single-row rule adds a second 4px inset, 1.149 rows are 28px
+    this.tabsAndActions.style.setProperty("--modern-ui-connected-tab-row-height", "calc(var(--editor-group-tab-height, var(--vscode-spacing-size240)) + var(--vscode-spacing-size40))");
+    this.tabsScrollable = div(this.tabsAndActions, "monaco-scrollable-element  mac");
+    this.tabsScrollable.setAttribute("role", "presentation");
+    this.tabsScrollable.style.position = "relative";
+    this.tabsScrollable.style.overflow = "hidden";
+    this.tabsContainer = div(this.tabsScrollable, "tabs-container");
+    this.tabsContainer.setAttribute("role", "tablist");
+    this.tabsContainer.setAttribute("aria-multiselectable", "true");
+    this.tabsContainer.draggable = true;
+    this.tabsContainer.style.overflow = "hidden";
+    this.hScrollbar = div(this.tabsScrollable, "invisible scrollbar horizontal");
+    this.hScrollbar.setAttribute("role", "presentation");
+    this.hScrollbar.setAttribute("aria-hidden", "true");
+    this.hScrollbar.style.position = "absolute";
+    this.hSlider = div(this.hScrollbar, "slider");
+    this.hSlider.style.cssText = "position: absolute; top: 0px; left: 0px; height: 3px; transform: translate3d(0px, 0px, 0px); contain: strict;";
+    HTMLElement vs = div(this.tabsScrollable, "invisible scrollbar vertical");
+    vs.setAttribute("role", "presentation");
+    vs.setAttribute("aria-hidden", "true");
+    vs.style.position = "absolute";
+    HTMLElement vsl = div(vs, "slider");
+    vsl.style.cssText = "position: absolute; top: 0px; left: 0px; width: 8px; transform: translate3d(0px, 0px, 0px); contain: strict;";
+    HTMLElement stickyBg = div(this.tabsScrollable, "sticky-tabs-background");
+    stickyBg.setAttribute("aria-hidden", "true");
+    this.overflowEdge = div(this.tabsScrollable, "tab-connected-overflow-edge");
+    this.overflowEdge.setAttribute("aria-hidden", "true");
+    HTMLElement oer = div(this.overflowEdge, "tab-connected-overflow-right");
+    div(oer, "tab-connected-overflow-right-edge");
+
+    this.editorActions = div(this.tabsAndActions, "editor-actions");
+    this.toolbar = new Toolbar(this.editorActions, false, "toolbar");
+    this.toolbar.bar.container.classList.add("highlight-toggled");
+    this.toolbar.bar.container.setAttribute("aria-label", "Editor actions");
+    HTMLElement sep = div(this.tabsAndActions, "editor-actions-separator");
+    sep.setAttribute("aria-hidden", "true");
+    sep.style.display = "none";
+    HTMLElement layoutActions = div(this.tabsAndActions, "editor-layout-actions");
+    layoutActions.setAttribute("aria-hidden", "true");
+    layoutActions.style.display = "none";
+    Toolbar lt = new Toolbar(layoutActions, false, "toolbar");
+    lt.bar.container.classList.add("highlight-toggled");
+    lt.bar.container.setAttribute("aria-label", "Editor layout actions");
+
+    this.breadcrumbsBelow = div(this.title, "breadcrumbs-below-tabs hidden");
+    this.breadcrumbsControl = div(this.breadcrumbsBelow, "breadcrumbs-control with-editor-type hidden");
+    HTMLElement bscroll = div(this.breadcrumbsControl, "monaco-scrollable-element  mac");
+    bscroll.setAttribute("role", "presentation");
+    bscroll.style.position = "relative";
+    bscroll.style.overflow = "hidden";
+    this.breadcrumbs = div(bscroll, "monaco-breadcrumbs");
+    this.breadcrumbs.tabIndex = 0;
+    this.breadcrumbs.setAttribute("role", "list");
+    this.breadcrumbs.style.overflow = "hidden";
+    this.breadcrumbStyle = append(this.breadcrumbs, el("style", ""));
+    this.breadcrumbStyle.setAttribute("type", "text/css");
+    this.breadcrumbStyle.setAttribute("media", "screen");
+    this.breadcrumbStyle.textContent = ".monaco-breadcrumbs { background-color: var(--vscode-breadcrumb-background)}\n.monaco-breadcrumbs .monaco-breadcrumb-item { color: var(--vscode-breadcrumb-foreground)}\n.monaco-breadcrumbs .monaco-breadcrumb-item.focused { color: var(--vscode-breadcrumb-focusForeground)}\n.monaco-breadcrumbs .monaco-breadcrumb-item.focused.selected { color: var(--vscode-breadcrumb-activeSelectionForeground)}\n.monaco-breadcrumbs:not(.disabled) .monaco-breadcrumb-item:hover:not(.focused):not(.selected) { color: var(--vscode-breadcrumb-focusForeground)}\n";
+    this.breadcrumbs.addEventListener("wheel", (Event e) => {
+      WheelEvent w = asWheel(e);
+      this.breadcrumbs.scrollLeft = this.breadcrumbs.scrollLeft + w.deltaY + w.deltaX;
+    });
+
+    this.editorContainer = div(this.element, "editor-container");
+    this.editorContainer.style.backgroundColor = "var(--vscode-editor-background)";
+
+    this.splitAction = new Action("workbench.action.splitEditor", "Split Editor Right", "split-horizontal", () => {
+      this.host.split(this, if (altDown) { "down" } else { "right" });
+    });
+    altListeners.push(this);
+
+    this.element.addEventListener("mousedown", (Event e) => {
+      this.host.activate(this);
+    }, true);
+    this.element.addEventListener("focusin", (Event e) => {
+      this.host.activate(this);
+    });
+    this.installTabsContainerHandlers();
+    this.installEditorDrop();
+    this.renderTitle();
+  }
+
+  // ---- state ------------------------------------------------------------------------
+
+  bool isEmpty() {
+    return this.inputs.length == 0;
+  }
+
+  int indexOfKey(string key) {
+    for (int i = 0; i < this.inputs.length; i++) {
+      if (this.inputs[i].key == key) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  EditorInput? find(string key) {
+    int i = this.indexOfKey(key);
+    if (i < 0) {
+      return null;
+    }
+    return this.inputs[i];
+  }
+
+  bool showsPath(string path) {
+    for (EditorInput i of this.inputs) {
+      if (i.path == path && i.kind != KIND_CUSTOM) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int stickyCount() {
+    int n = 0;
+    for (EditorInput i of this.inputs) {
+      if (i.sticky) {
+        n = n + 1;
+      }
+    }
+    return n;
+  }
+
+  void setActiveGroup(bool active) {
+    this.isActiveGroup = active;
+    toggleClass(this.element, "active", active);
+    toggleClass(this.element, "inactive", !active);
+    this.renderTabs();
+  }
+
+  void touchMru(EditorInput input) {
+    int i = this.mru.indexOf(input);
+    if (i >= 0) {
+      this.mru.splice(i, 1);
+    }
+    insertInput(this.mru, 0, input);
+  }
+
+  // ---- opening ----------------------------------------------------------------------
+
+  // Adds `input` (or focuses the open one with the same key) and shows it.
+  EditorInput addInput(EditorInput input, OpenOptions o) {
+    EditorInput? existing = this.find(input.key);
+    if (existing != null) {
+      EditorInput ex = existing as JsValue as EditorInput;
+      if (!o.preview || o.pinned) {
+        ex.preview = false;
+      }
+      if (input.kind == KIND_DIFF) {
+        ex.diff = input.diff;
+      }
+      if (input.kind == KIND_CUSTOM) {
+        ex.custom = input.custom;
+      }
+      return ex;
+    }
+    input.preview = o.preview && !o.pinned;
+    int at = this.insertIndex();
+    // a preview open replaces the current preview tab
+    if (input.preview) {
+      for (int i = 0; i < this.inputs.length; i++) {
+        EditorInput p = this.inputs[i];
+        if (p.preview && !this.isDirtyInput(p)) {
+          this.inputs.splice(i, 1);
+          this.dropInput(p);
+          at = i;
+          break;
+        }
+      }
+    }
+    if (at > this.inputs.length) {
+      at = this.inputs.length;
+    }
+    if (at < this.stickyCount()) {
+      at = this.stickyCount();
+    }
+    insertInput(this.inputs, at, input);
+    return input;
+  }
+
+  int insertIndex() {
+    EditorInput? a = this.active;
+    if (a == null) {
+      return this.inputs.length;
+    }
+    return this.inputs.indexOf(a as JsValue as EditorInput) + 1;
+  }
+
+  void dropInput(EditorInput p) {
+    int m = this.mru.indexOf(p);
+    if (m >= 0) {
+      this.mru.splice(m, 1);
+    }
+    this.disposeCustom(p);
+    if (p.kind != KIND_CUSTOM) {
+      this.host.released(p.path);
+    }
+  }
+
+  void disposeCustom(EditorInput p) {
+    if (p.kind == KIND_CUSTOM) {
+      HTMLElement? ce = p.customElement;
+      if (ce != null) {
+        ce.remove();
+        p.customElement = null;
+      }
+      CustomEditorInput c = p.custom as JsValue as CustomEditorInput;
+      (func()->void)? d = c.onDispose;
+      if (d != null) {
+        func()->void f = d as JsValue as func()->void;
+        f();
+      }
+    }
+  }
+
+  async void open(EditorInput input, OpenOptions o) {
+    EditorInput target = this.addInput(input, o);
+    await this.setActive(target, o);
+  }
+
+  bool isDirtyInput(EditorInput i) {
+    if (i.kind == KIND_CUSTOM) {
+      return false;
+    }
+    TextFile? tf = getTextFile(i.path);
+    if (tf == null) {
+      return false;
+    }
+    TextFile t = tf as JsValue as TextFile;
+    return t.dirty;
+  }
+
+  void pin(EditorInput input) {
+    if (input.preview) {
+      input.preview = false;
+      this.renderTabs();
+      this.host.changed(this);
+    }
+  }
+
+  void setSticky(EditorInput input, bool sticky) {
+    if (input.sticky == sticky) {
+      return;
+    }
+    input.preview = false;
+    int i = this.inputs.indexOf(input);
+    this.inputs.splice(i, 1);
+    if (sticky) {
+      int n = this.stickyCount();
+      input.sticky = true;
+      insertInput(this.inputs, n, input);
+    } else {
+      input.sticky = false;
+      int n2 = this.stickyCount();
+      insertInput(this.inputs, n2, input);
+    }
+    this.renderTabs();
+    this.host.changed(this);
+  }
+
+  // Makes `input` the visible editor of the group.
+  async void setActive(EditorInput input, OpenOptions o) {
+    EditorInput? prev = this.active;
+    if (prev != null && prev != input) {
+      this.saveViewState(prev as JsValue as EditorInput);
+    }
+    this.active = input;
+    this.touchMru(input);
+    this.openToken = this.openToken + 1;
+    int token = this.openToken;
+    this.renderTitle();
+    this.renderTabs();
+    this.revealActiveTab();
+    if (input.kind == KIND_FILE) {
+      TextFile tf = await resolveTextFile(input.path);
+      if (token != this.openToken) {
+        return;
+      }
+      this.showText(input, tf, o);
+    } else if (input.kind == KIND_DIFF) {
+      TextFile tf2 = await resolveTextFile(input.path);
+      if (token != this.openToken) {
+        return;
+      }
+      this.showDiff(input, tf2, o);
+    } else {
+      this.showCustom(input, o);
+    }
+    this.renderBreadcrumbs();
+    this.renderActions();
+    this.host.changed(this);
+  }
+
+  void saveViewState(EditorInput input) {
+    if (input.kind == KIND_FILE) {
+      CodeEditor? ce = this.codeEditor;
+      if (ce != null) {
+        input.viewState = saveEditorViewState(ce as JsValue as CodeEditor);
+      }
+    }
+  }
+
+  CodeEditor ensureCodeEditor() {
+    CodeEditor? existing = this.codeEditor;
+    if (existing != null) {
+      return existing;
+    }
+    HTMLElement hostEl = div(this.editorContainer, "editor-instance");
+    this.codeHost = hostEl;
+    CodeEditor ce = getMonaco().editor.create(hostEl, object { model: null as JsValue, automaticLayout: false, fontSize: 12, lineHeight: 18 });
+    this.codeEditor = ce;
+    ce.onDidChangeCursorPosition((JsValue e) => {
+      Position? p = ce.getPosition();
+      if (p != null) {
+        Position pos = p as JsValue as Position;
+        EditorInput? a = this.active;
+        if (a != null) {
+          this.host.cursorMoved(this, a as JsValue as EditorInput, pos.lineNumber);
+        }
+        if (pos.lineNumber != this.lastCursorLine) {
+          this.lastCursorLine = pos.lineNumber;
+          this.renderBreadcrumbs();
+        }
+      }
+    });
+    ce.onDidChangeModelContent((JsValue e) => {
+      this.symbolsKey = "";
+    });
+    onEditorFocus(ce, () => { this.host.activate(this); });
+    return ce;
+  }
+
+  void hideAllEditors() {
+    HTMLElement? ch = this.codeHost;
+    if (ch != null) {
+      ch.style.display = "none";
+    }
+    HTMLElement? dh = this.diffHost;
+    if (dh != null) {
+      dh.style.display = "none";
+    }
+    for (EditorInput i of this.inputs) {
+      HTMLElement? ce = i.customElement;
+      if (ce != null) {
+        ce.style.display = "none";
+      }
+    }
+  }
+
+  void showText(EditorInput input, TextFile tf, OpenOptions o) {
+    this.hideAllEditors();
+    CodeEditor ce = this.ensureCodeEditor();
+    HTMLElement hostEl = this.codeHost as JsValue as HTMLElement;
+    hostEl.style.display = "";
+    hostEl.setAttribute("data-mode-id", tf.model.getLanguageId());
+    hostEl.setAttribute("aria-label", input.name);
+    TextModel? current = ce.getModel();
+    if (current == null || current != tf.model) {
+      ce.setModel(tf.model);
+      restoreEditorViewState(ce, input.viewState);
+    }
+    this.layoutEditors();
+    this.applySelection(ce, o);
+    Position? p = ce.getPosition();
+    if (p != null) {
+      this.lastCursorLine = (p as JsValue as Position).lineNumber;
+    }
+    if (!o.preserveFocus) {
+      ce.focus();
+    }
+  }
+
+  void applySelection(CodeEditor ce, OpenOptions o) {
+    if (o.line > 0) {
+      int col = if (o.column > 0) { o.column } else { 1 };
+      if (o.endLine > 0) {
+        ce.setSelection(object { startLineNumber: o.line, startColumn: col, endLineNumber: o.endLine, endColumn: if (o.endColumn > 0) { o.endColumn } else { col } });
+      } else {
+        ce.setPosition(object { lineNumber: o.line, column: col });
+      }
+      ce.revealLineInCenter(o.line);
+    }
+  }
+
+  void showDiff(EditorInput input, TextFile tf, OpenOptions o) {
+    this.hideAllEditors();
+    HTMLElement? dh = this.diffHost;
+    if (dh == null) {
+      HTMLElement h = div(this.editorContainer, "editor-instance");
+      this.diffHost = h;
+      this.diffEditor = getMonaco().editor.createDiffEditor(h, object { automaticLayout: false, originalEditable: false });
+      dh = h;
+    }
+    HTMLElement hostEl = dh as JsValue as HTMLElement;
+    hostEl.style.display = "";
+    hostEl.setAttribute("aria-label", input.name);
+    DiffEditor de = this.diffEditor as JsValue as DiffEditor;
+    TextModel? old = this.diffOriginal;
+    string lang = languageForPath(input.path);
+    if (input.diff != null) {
+      string l2 = (input.diff as JsValue).language as string;
+      if (l2.length > 0) {
+        lang = l2;
+      }
+    }
+    hostEl.setAttribute("data-mode-id", lang);
+    TextModel original = getMonaco().editor.createModel((input.diff as JsValue).leftText as string, lang, null as JsValue);
+    setDiffModels(de, original, tf.model);
+    this.diffOriginal = original;
+    if (old != null) {
+      (old as JsValue as TextModel).dispose();
+    }
+    this.layoutEditors();
+    CodeEditor me = de.getModifiedEditor();
+    this.applySelection(me, o);
+    if (!o.preserveFocus) {
+      me.focus();
+    }
+  }
+
+  void showCustom(EditorInput input, OpenOptions o) {
+    this.hideAllEditors();
+    CustomEditorInput c = input.custom as JsValue as CustomEditorInput;
+    HTMLElement? existing = input.customElement;
+    if (existing == null) {
+      HTMLElement h = div(this.editorContainer, "editor-instance");
+      h.setAttribute("aria-label", input.name);
+      input.customElement = h;
+      c.render(h);
+    } else {
+      HTMLElement e = existing as JsValue as HTMLElement;
+      e.style.display = "";
+      if (e.parentElement != this.editorContainer) {
+        this.editorContainer.appendChild(e);
+      }
+    }
+    this.layoutEditors();
+    (func()->void)? f = c.onFocus;
+    if (f != null && !o.preserveFocus) {
+      func()->void ff = f as JsValue as func()->void;
+      ff();
+    }
+  }
+
+  // ---- closing ----------------------------------------------------------------------
+
+  // Removes inputs (already confirmed) and shows the next editor.
+  void closeInputs(EditorInput[] list) {
+    EditorInput? a = this.active;
+    bool activeClosed = false;
+    int activeIndex = -1;
+    if (a != null) {
+      activeIndex = this.inputs.indexOf(a as JsValue as EditorInput);
+    }
+    for (EditorInput input of list) {
+      int i = this.inputs.indexOf(input);
+      if (i < 0) {
+        continue;
+      }
+      if (input == a) {
+        activeClosed = true;
+      }
+      this.inputs.splice(i, 1);
+      this.dropInput(input);
+    }
+    this.afterRemoval(activeClosed, activeIndex);
+  }
+
+  // Takes `input` out of this group without releasing its model (a move to another group).
+  void detach(EditorInput input) {
+    int i = this.inputs.indexOf(input);
+    if (i < 0) {
+      return;
+    }
+    EditorInput? a = this.active;
+    bool wasActive = a != null && a == input;
+    this.saveViewState(input);
+    this.inputs.splice(i, 1);
+    int m = this.mru.indexOf(input);
+    if (m >= 0) {
+      this.mru.splice(m, 1);
+    }
+    HTMLElement? ce = input.customElement;
+    if (ce != null) {
+      ce.style.display = "none";
+    }
+    this.afterRemoval(wasActive, i);
+  }
+
+  void afterRemoval(bool activeClosed, int activeIndex) {
+    if (this.inputs.length == 0) {
+      this.active = null;
+      this.openToken = this.openToken + 1;
+      CodeEditor? ce = this.codeEditor;
+      if (ce != null) {
+        ce.setModel(null);
+      }
+      this.hideAllEditors();
+      this.renderTitle();
+      this.renderTabs();
+      this.renderBreadcrumbs();
+      this.renderActions();
+      this.host.changed(this);
+      this.host.empty(this);
+      return;
+    }
+    if (activeClosed) {
+      EditorInput next = if (this.mru.length > 0) { this.mru[0] } else { this.inputs[if (activeIndex < this.inputs.length) { activeIndex } else { this.inputs.length - 1 }] };
+      OpenOptions o = new OpenOptions();
+      o.preserveFocus = !this.isActiveGroup;
+      this.active = null;
+      this.setActive(next, o);
+    } else {
+      this.renderTabs();
+      this.host.changed(this);
+    }
+  }
+
+  void requestClose(EditorInput[] list) {
+    if (list.length > 0) {
+      this.host.close(this, list);
+    }
+  }
+
+  EditorInput[] othersThan(EditorInput input) {
+    EditorInput[] out = [];
+    for (EditorInput i of this.inputs) {
+      if (i != input && !i.sticky) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  EditorInput[] rightOf(EditorInput input) {
+    EditorInput[] out = [];
+    int at = this.inputs.indexOf(input);
+    for (int k = at + 1; k < this.inputs.length; k++) {
+      if (!this.inputs[k].sticky) {
+        out.push(this.inputs[k]);
+      }
+    }
+    return out;
+  }
+
+  EditorInput[] saved() {
+    EditorInput[] out = [];
+    for (EditorInput i of this.inputs) {
+      if (!i.sticky && !this.isDirtyInput(i)) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  EditorInput[] allClosable() {
+    EditorInput[] out = [];
+    for (EditorInput i of this.inputs) {
+      if (!i.sticky) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+
+  // ---- title: tabs ------------------------------------------------------------------
+
+  void renderTitle() {
+    bool empty = this.inputs.length == 0;
+    toggleClass(this.element, "empty", empty);
+    toggleClass(this.title, "connected-tabs-labels", !empty);
+    toggleClass(this.tabsAndActions, "empty", empty);
+    if (empty) {
+      this.element.setAttribute("aria-label", `Editor Group ${this.index} (empty)`);
+    } else {
+      this.element.removeAttribute("aria-label");
+    }
+    if (empty) {
+      this.overflowEdge.className = "tab-connected-overflow-edge";
+      this.overflowEdge.removeAttribute("style");
+    } else {
+      this.overflowEdge.className = "tab-connected-overflow-edge connected-tab-top-row";
+      this.overflowEdge.style.cssText = "--modern-ui-connected-tab-border: var(--vscode-tab-border); --modern-ui-connected-tab-overflow-top-border: var(--vscode-tab-border); --modern-ui-connected-tab-overflow-top-background: none; inset: 2px 0px 0px;";
+    }
+  }
+
+  void renderTabs() {
+    float scroll = this.tabsContainer.scrollLeft;
+    clearNode(this.tabsContainer);
+    for (int i = 0; i < this.inputs.length; i++) {
+      this.renderTab(this.inputs[i], i);
+    }
+    this.tabsContainer.scrollLeft = scroll;
+    this.updateScrollbar();
+  }
+
+  void renderTab(EditorInput input, int i) {
+    EditorInput? a = this.active;
+    bool isActive = a != null && a == input;
+    bool dirty = this.isDirtyInput(input);
+    HTMLElement tab = div(this.tabsContainer, "tab tab-actions-right sizing-fit has-icon");
+    if (isActive) {
+      tab.classList.add("active");
+      tab.classList.add("selected");
+    }
+    tab.classList.add("tab-border-bottom");
+    if (isActive) {
+      tab.classList.add("tab-border-top");
+    }
+    if (i == this.inputs.length - 1) {
+      tab.classList.add("connected-tab-last");
+    }
+    tab.classList.add("connected-tab-top-row");
+    if (isActive && i == 0) {
+      tab.classList.add("connected-tab-left-edge");
+    }
+    if (dirty) {
+      tab.classList.add("dirty");
+    }
+    if (input.sticky) {
+      tab.classList.add("sticky");
+      tab.classList.add("sticky-normal");
+      if (i == this.stickyCount() - 1) {
+        tab.classList.add("last-sticky");
+      }
+    }
+    tab.draggable = true;
+    tab.setAttribute("role", "tab");
+    string aria = input.name;
+    if (input.preview) {
+      aria = aria + ", preview";
+    }
+    if (input.sticky) {
+      aria = aria + ", pinned";
+    }
+    tab.setAttribute("aria-label", aria);
+    tab.setAttribute("aria-description", "");
+    tab.setAttribute("custom-hover", "true");
+    tab.setAttribute("data-resource-name", input.name);
+    tab.setAttribute("aria-selected", if (isActive) { "true" } else { "false" });
+    tab.tabIndex = if (isActive) { 0 } else { -1 };
+    string top = if (isActive) { if (this.isActiveGroup) { " --tab-border-top-color: var(--vscode-tab-activeBorderTop);" } else { " --tab-border-top-color: var(--vscode-tab-unfocusedActiveBorderTop);" } } else { "" };
+    string bottom = if (this.isActiveGroup) { "var(--vscode-tab-activeBorder)" } else { "var(--vscode-tab-unfocusedActiveBorder)" };
+    tab.style.cssText = "left: auto; border-right: 1px solid var(--vscode-tab-border); --tab-border-bottom-color: " + bottom + ";" + top;
+    HTMLElement f1 = div(tab, "tab-fill");
+    f1.setAttribute("aria-hidden", "true");
+    HTMLElement f2 = div(tab, "tab-connected-edge");
+    f2.setAttribute("aria-hidden", "true");
+    HTMLElement f3 = div(tab, "tab-divider");
+    f3.setAttribute("aria-hidden", "true");
+    div(tab, "tab-border-top-container");
+
+    string cls = "monaco-icon-label " + input.iconClasses() + " tab-label";
+    string tooltip = input.name;
+    if (input.kind != KIND_CUSTOM) {
+      DecorationClasses dc = classesFor(input.path, false);
+      string deco = labelDecorationClasses(input.path, false, true, true);
+      if (dc.badgeClass.length > 0) {
+        cls = cls + " tab-label-has-badge";
+      }
+      if (deco.length > 0) {
+        cls = cls + " " + deco;
+      }
+      tooltip = tildify(input.path, workspace.home);
+      if (input.kind == KIND_DIFF) {
+        tooltip = input.name;
+      }
+      if (dc.tooltip.length > 0) {
+        tooltip = tooltip + " • " + dc.tooltip;
+      }
+    }
+    if (input.preview) {
+      cls = cls + " italic";
+    }
+    HTMLElement label = div(tab, cls);
+    label.setAttribute("aria-label", if (isActive) { tooltip } else { input.name });
+    label.title = tooltip;
+    HTMLElement lc = div(label, "monaco-icon-label-container");
+    HTMLElement nc = span(lc, "monaco-icon-name-container", "");
+    HTMLElement ln = append(nc, el("a", "label-name"));
+    ln.textContent = input.name;
+    if (input.kind == KIND_DIFF) {
+      // nothing extra: the name carries "(Working Tree)"
+    }
+
+    HTMLElement actions = div(tab, "tab-actions");
+    HTMLElement bar = div(actions, "monaco-action-bar");
+    HTMLElement ul = append(bar, el("ul", "actions-container"));
+    ul.setAttribute("role", "toolbar");
+    ul.setAttribute("aria-label", "Tab actions");
+    HTMLElement li = append(ul, el("li", "action-item"));
+    li.setAttribute("role", "presentation");
+    li.setAttribute("custom-hover", "true");
+    string closeIcon = if (input.sticky) { "pinned" } else { "close-small" };
+    HTMLElement btn = append(li, el("a", "action-label codicon codicon-" + closeIcon));
+    btn.setAttribute("role", "button");
+    string closeKey = labelForKey(keybindingFor("workbench.action.closeActiveEditor"));
+    string unpinKey = labelForKey(keybindingFor("workbench.action.unpinEditor"));
+    string btnLabel = if (input.sticky) { "Unpin" + (if (unpinKey.length > 0) { " (" + unpinKey + ")" } else { "" }) } else { "Close" + (if (closeKey.length > 0) { " (" + closeKey + ")" } else { "" }) };
+    btn.setAttribute("aria-label", btnLabel);
+    btn.title = btnLabel;
+    btn.tabIndex = if (isActive) { 0 } else { -1 };
+    btn.addEventListener("mousedown", (Event e) => {
+      e.stopPropagation();
+      e.preventDefault();
+    });
+    btn.addEventListener("click", (Event e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      if (input.sticky) {
+        this.setSticky(input, false);
+      } else {
+        this.requestClose([input]);
+      }
+    });
+    div(tab, "tab-fade-hider");
+    div(tab, "tab-border-bottom-container");
+
+    tab.addEventListener("mousedown", (Event e) => {
+      MouseEvent m = asMouse(e);
+      if (m.button == 0) {
+        this.host.activate(this);
+        EditorInput? cur = this.active;
+        if (cur == null || cur != input) {
+          OpenOptions o = new OpenOptions();
+          o.preview = input.preview;
+          this.setActive(input, o);
+        }
+      } else if (m.button == 1) {
+        e.preventDefault();
+      }
+    });
+    tab.addEventListener("auxclick", (Event e) => {
+      MouseEvent m = asMouse(e);
+      if (m.button == 1) {
+        e.preventDefault();
+        this.requestClose([input]);
+      }
+    });
+    tab.addEventListener("dblclick", (Event e) => {
+      e.preventDefault();
+      this.pin(input);
+    });
+    tab.addEventListener("contextmenu", (Event e) => {
+      e.preventDefault();
+      MouseEvent m = asMouse(e);
+      this.host.activate(this);
+      this.showTabMenu(input, m.clientX as JsValue as int, m.clientY as JsValue as int);
+    });
+    tab.addEventListener("dragstart", (Event e) => {
+      dragGroup = this;
+      dragInput = input;
+      DragEvent d = asDrag(e);
+      DataTransfer? dt = d.dataTransfer;
+      if (dt != null) {
+        DataTransfer t = dt as JsValue as DataTransfer;
+        t.effectAllowed = "copyMove";
+        t.setData("text/plain", input.path);
+        t.setData("ResourceURLs", "[\"file://" + input.path + "\"]");
+      }
+      tab.classList.add("dragged");
+      e.stopPropagation();
+    });
+    tab.addEventListener("dragend", (Event e) => {
+      tab.classList.remove("dragged");
+      dragGroup = null;
+      dragInput = null;
+      this.clearDropFeedback();
+    });
+    tab.addEventListener("dragover", (Event e) => {
+      if (dragInput == null) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      DragEvent d = asDrag(e);
+      DataTransfer? dt = d.dataTransfer;
+      if (dt != null) {
+        (dt as JsValue as DataTransfer).dropEffect = "move";
+      }
+      bool after = this.isAfter(tab, d);
+      this.clearDropFeedback();
+      tab.classList.add(if (after) { "drop-target-right" } else { "drop-target-left" });
+    });
+    tab.addEventListener("dragleave", (Event e) => {
+      tab.classList.remove("drop-target-left");
+      tab.classList.remove("drop-target-right");
+    });
+    tab.addEventListener("drop", (Event e) => {
+      if (dragInput == null) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      int at = this.inputs.indexOf(input);
+      if (this.isAfter(tab, asDrag(e))) {
+        at = at + 1;
+      }
+      this.clearDropFeedback();
+      this.acceptDrop(at);
+    });
+  }
+
+  bool isAfter(HTMLElement tab, DragEvent d) {
+    JsValue r = tab.getBoundingClientRect() as JsValue;
+    float mid = (r.left as float) + (r.width as float) / 2.0;
+    return d.clientX > mid;
+  }
+
+  void clearDropFeedback() {
+    JsValue tabs = this.tabsContainer.querySelectorAll(".tab");
+    int n = tabs.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      HTMLElement t = tabs[i] as JsValue as HTMLElement;
+      t.classList.remove("drop-target-left");
+      t.classList.remove("drop-target-right");
+    }
+    this.tabsContainer.classList.remove("scroll");
+    this.editorContainer.classList.remove("dragged-over");
+  }
+
+  // Moves the dragged tab to `at` in this group.
+  void acceptDrop(int at) {
+    if (dragInput == null || dragGroup == null) {
+      return;
+    }
+    EditorInput input = dragInput as JsValue as EditorInput;
+    EditorGroupView src = dragGroup as JsValue as EditorGroupView;
+    dragInput = null;
+    dragGroup = null;
+    if (src == this) {
+      int from = this.inputs.indexOf(input);
+      if (from < 0) {
+        return;
+      }
+      if (at > from) {
+        at = at - 1;
+      }
+      this.inputs.splice(from, 1);
+      insertInput(this.inputs, at, input);
+      input.preview = false;
+      this.renderTabs();
+      this.host.activate(this);
+      return;
+    }
+    EditorInput? existing = this.find(input.key);
+    src.detach(input);
+    if (existing != null) {
+      OpenOptions o0 = new OpenOptions();
+      this.host.activate(this);
+      this.setActive(existing as JsValue as EditorInput, o0);
+      return;
+    }
+    if (at > this.inputs.length) {
+      at = this.inputs.length;
+    }
+    input.preview = false;
+    input.sticky = false;
+    if (at < this.stickyCount()) {
+      at = this.stickyCount();
+    }
+    insertInput(this.inputs, at, input);
+    this.host.activate(this);
+    OpenOptions o = new OpenOptions();
+    o.preview = false;
+    this.setActive(input, o);
+  }
+
+  void installTabsContainerHandlers() {
+    this.tabsContainer.addEventListener("wheel", (Event e) => {
+      WheelEvent w = asWheel(e);
+      float delta = if (w.deltaX != 0.0) { w.deltaX } else { w.deltaY };
+      if (this.tabsContainer.scrollWidth > this.tabsContainer.clientWidth) {
+        e.preventDefault();
+        this.tabsContainer.scrollLeft = this.tabsContainer.scrollLeft + delta;
+        this.updateScrollbar();
+      }
+    });
+    this.tabsContainer.addEventListener("dblclick", (Event e) => {
+      HTMLElement? t = eventTarget(e);
+      if (t == this.tabsContainer) {
+        executeCommand("workbench.action.files.newUntitledFile", null as JsValue);
+      }
+    });
+    this.tabsContainer.addEventListener("dragover", (Event e) => {
+      if (dragInput == null) {
+        return;
+      }
+      e.preventDefault();
+      this.tabsContainer.classList.add("scroll");
+    });
+    this.tabsContainer.addEventListener("dragleave", (Event e) => {
+      this.tabsContainer.classList.remove("scroll");
+    });
+    this.tabsContainer.addEventListener("drop", (Event e) => {
+      if (dragInput == null) {
+        return;
+      }
+      e.preventDefault();
+      this.clearDropFeedback();
+      this.acceptDrop(this.inputs.length);
+    });
+    this.tabsScrollable.addEventListener("mouseenter", (Event e) => {
+      if (this.tabsContainer.scrollWidth > this.tabsContainer.clientWidth) {
+        this.hScrollbar.className = "visible scrollbar horizontal";
+      }
+    });
+    this.tabsScrollable.addEventListener("mouseleave", (Event e) => {
+      this.hScrollbar.className = "invisible scrollbar horizontal fade";
+    });
+  }
+
+  void installEditorDrop() {
+    this.editorContainer.addEventListener("dragover", (Event e) => {
+      if (dragInput == null) {
+        return;
+      }
+      e.preventDefault();
+      this.editorContainer.classList.add("dragged-over");
+    });
+    this.editorContainer.addEventListener("dragleave", (Event e) => {
+      this.editorContainer.classList.remove("dragged-over");
+    });
+    this.editorContainer.addEventListener("drop", (Event e) => {
+      if (dragInput == null) {
+        return;
+      }
+      e.preventDefault();
+      this.clearDropFeedback();
+      this.acceptDrop(this.inputs.length);
+    });
+  }
+
+  void updateScrollbar() {
+    int cw = this.tabsContainer.clientWidth;
+    int sw = this.tabsContainer.scrollWidth;
+    if (this.inputs.length == 0 || cw == 0) {
+      this.hScrollbar.style.cssText = "position: absolute;";
+      return;
+    }
+    int slider = if (sw > 0) { (cw * cw / sw) as JsValue as int } else { cw };
+    int left = if (sw > 0) { (this.tabsContainer.scrollLeft * cw / sw) as JsValue as int } else { 0 };
+    this.hScrollbar.style.cssText = `position: absolute; width: ${cw}px; height: 3px; left: 0px; bottom: 0px;`;
+    this.hSlider.style.cssText = `position: absolute; top: 0px; left: ${left}px; height: 3px; transform: translate3d(0px, 0px, 0px); contain: strict; width: ${slider}px;`;
+  }
+
+  void revealActiveTab() {
+    EditorInput? a = this.active;
+    if (a == null) {
+      return;
+    }
+    int i = this.inputs.indexOf(a as JsValue as EditorInput);
+    HTMLElement? tab = elementAtIndex(this.tabsContainer, i);
+    if (tab == null) {
+      return;
+    }
+    HTMLElement t = tab as JsValue as HTMLElement;
+    float left = t.offsetLeft as JsValue as float;
+    float right = left + (t.offsetWidth as JsValue as float);
+    float sl = this.tabsContainer.scrollLeft;
+    float cw = this.tabsContainer.clientWidth as JsValue as float;
+    if (left < sl) {
+      this.tabsContainer.scrollLeft = left;
+    } else if (right > sl + cw) {
+      this.tabsContainer.scrollLeft = right - cw;
+    }
+    this.updateScrollbar();
+  }
+
+  void showTabMenu(EditorInput input, int x, int y) {
+    MenuEntry[] items = [];
+    MenuEntry close = menuItem("Close", () => { this.requestClose([input]); });
+    close.accelerator = "Cmd+W";
+    items.push(close);
+    MenuEntry others = menuItem("Close Others", () => { this.requestClose(this.othersThan(input)); });
+    others.enabled = this.othersThan(input).length > 0;
+    items.push(others);
+    MenuEntry right = menuItem("Close to the Right", () => { this.requestClose(this.rightOf(input)); });
+    right.enabled = this.rightOf(input).length > 0;
+    items.push(right);
+    items.push(menuItem("Close Saved", () => { this.requestClose(this.saved()); }));
+    items.push(menuItem("Close All", () => { this.requestClose(this.allClosable()); }));
+    items.push(menuSeparator());
+    if (input.kind != KIND_CUSTOM) {
+      string p = input.path;
+      MenuEntry cp = menuItem("Copy Path", () => { navigator.clipboard.writeText(p); });
+      cp.accelerator = "Alt+Cmd+C";
+      items.push(cp);
+      MenuEntry crp = menuItem("Copy Relative Path", () => { navigator.clipboard.writeText(relativeToWorkspace(p)); });
+      crp.accelerator = "Shift+Alt+Cmd+C";
+      items.push(crp);
+      items.push(menuSeparator());
+      MenuEntry rv = menuItem("Reveal in Finder", () => { invoke("shell.reveal", p as JsValue); });
+      rv.accelerator = "Alt+Cmd+R";
+      items.push(rv);
+      items.push(menuSeparator());
+    }
+    if (input.preview) {
+      items.push(menuItem("Keep Open", () => { this.pin(input); }));
+    }
+    if (input.sticky) {
+      items.push(menuItem("Unpin", () => { this.setSticky(input, false); }));
+    } else {
+      items.push(menuItem("Pin", () => { this.setSticky(input, true); }));
+    }
+    items.push(menuSeparator());
+    items.push(menuItem("Split Up", () => { this.splitWith(input, "up"); }));
+    items.push(menuItem("Split Down", () => { this.splitWith(input, "down"); }));
+    items.push(menuItem("Split Left", () => { this.splitWith(input, "left"); }));
+    items.push(menuItem("Split Right", () => { this.splitWith(input, "right"); }));
+    showContextMenu(items, x, y);
+  }
+
+  void splitWith(EditorInput input, string direction) {
+    EditorInput? a = this.active;
+    if (a == null || a != input) {
+      OpenOptions o = new OpenOptions();
+      o.preview = input.preview;
+      this.setActive(input, o);
+    }
+    this.host.split(this, direction);
+  }
+
+  // ---- title: editor actions --------------------------------------------------------
+
+  void updateSplitAction() {
+    string kb = labelForKey(keybindingFor("workbench.action.splitEditor"));
+    string label = if (altDown) { "Split Editor Down" } else { "Split Editor Right" };
+    this.splitAction.setIcon(if (altDown) { "split-vertical" } else { "split-horizontal" });
+    string tip = if (altDown) { "Split Editor Down" } else { "Split Editor Right" + (if (kb.length > 0) { " (" + kb + ")" } else { "" }) + "\n[⌥] Split Editor Down" };
+    this.splitAction.label = label;
+    HTMLElement? l = this.splitAction.labelEl;
+    if (l != null) {
+      l.setAttribute("aria-label", tip);
+      l.title = tip;
+    }
+  }
+
+  void renderActions() {
+    if (this.inputs.length == 0) {
+      this.toolbar.bar.clear();
+      this.toolbar.bar.element.classList.remove("has-overflow");
+      return;
+    }
+    Action[] primary = [];
+    for (MenuItem m of menuItems("editor/title")) {
+      if (m.group != "navigation" || m.icon.length == 0) {
+        continue;
+      }
+      string cmd = m.command;
+      Action a = new Action(cmd, m.label(), m.icon, () => { executeCommand(cmd, null as JsValue); });
+      if (m.toggled.length > 0) {
+        a.checked = contextMatches(m.toggled);
+      }
+      primary.push(a);
+    }
+    primary.push(this.splitAction);
+    MenuEntry[] secondary = [];
+    for (MenuItem m of menuItems("editor/title")) {
+      if (m.group == "navigation") {
+        continue;
+      }
+      string cmd2 = m.command;
+      secondary.push(menuItem(m.label(), () => { executeCommand(cmd2, null as JsValue); }));
+    }
+    if (secondary.length > 0) {
+      secondary.push(menuSeparator());
+    }
+    secondary.push(menuItem("Show Opened Editors", () => { executeCommand("workbench.action.showEditorsInActiveGroup", null as JsValue); }));
+    secondary.push(menuSeparator());
+    MenuEntry ca = menuItem("Close All", () => { this.requestClose(this.allClosable()); });
+    secondary.push(ca);
+    secondary.push(menuItem("Close Saved", () => { this.requestClose(this.saved()); }));
+    secondary.push(menuSeparator());
+    MenuEntry lock = menuItem("Lock Group", () => {
+      this.locked = !this.locked;
+      toggleClass(this.element, "locked", this.locked);
+    });
+    lock.checkbox = true;
+    lock.checked = this.locked;
+    secondary.push(lock);
+    this.toolbar.setActions(primary, secondary);
+    for (Action a of primary) {
+      if (a != this.splitAction && a.labelEl != null) {
+        (a.labelEl as JsValue as HTMLElement).removeAttribute("title");
+      }
+    }
+    this.updateSplitAction();
+  }
+
+  // ---- breadcrumbs ------------------------------------------------------------------
+
+  void renderBreadcrumbs() {
+    EditorInput? a = this.active;
+    bool show = a != null && (a as JsValue as EditorInput).kind != KIND_CUSTOM;
+    toggleClass(this.breadcrumbsBelow, "hidden", !show);
+    toggleClass(this.breadcrumbsControl, "hidden", !show);
+    toggleClass(this.breadcrumbsControl, "relative-path", show);
+    // keep the <style>, drop the items
+    while (this.breadcrumbs.childElementCount > 1) {
+      (this.breadcrumbs.lastElementChild as JsValue as HTMLElement).remove();
+    }
+    if (!show) {
+      this.breadcrumbs.style.cssText = "overflow: hidden;";
+      return;
+    }
+    EditorInput input = a as JsValue as EditorInput;
+    string path = input.path;
+    string root = workspace.folder;
+    string rel = if (root.length > 0 && path.startsWith(root + "/")) { path.slice(root.length + 1) } else { path };
+    string[] parts = rel.split("/");
+    string base = if (root.length > 0 && path.startsWith(root + "/")) { root } else { "" };
+    string acc = base;
+    for (int i = 0; i < parts.length - 1; i++) {
+      if (parts[i].length == 0) {
+        acc = acc + "/";
+        continue;
+      }
+      acc = if (acc.length == 0 || acc.endsWith("/")) { acc + parts[i] } else { acc + "/" + parts[i] };
+      this.folderItem(acc, parts[i]);
+    }
+    this.fileItem(input);
+    // symbols at the cursor
+    CodeEditor? ce = this.codeEditor;
+    if (input.kind == KIND_FILE && ce != null) {
+      CodeEditor editor = ce as JsValue as CodeEditor;
+      TextModel? m = editor.getModel();
+      if (m != null) {
+        TextModel model = m as JsValue as TextModel;
+        string key = path + "@" + `${modelVersion(model)}`;
+        if (key != this.symbolsKey) {
+          this.symbols = scanSymbols(model.getValue(), model.getLanguageId());
+          this.symbolsKey = key;
+        }
+        DocSymbol[] chain = symbolPathAt(this.symbols, this.lastCursorLine);
+        for (DocSymbol s of chain) {
+          this.symbolItem(s, editor);
+        }
+      }
+    }
+  }
+
+  HTMLElement crumb(string kind) {
+    HTMLElement item = div(this.breadcrumbs, kind + " monaco-breadcrumb-item");
+    item.draggable = true;
+    item.tabIndex = -1;
+    item.setAttribute("role", "listitem");
+    item.addEventListener("mouseenter", (Event e) => { item.classList.add("focused"); });
+    item.addEventListener("mouseleave", (Event e) => { item.classList.remove("focused"); });
+    return item;
+  }
+
+  HTMLElement iconLabel(HTMLElement parent, string cls, string name, string aria) {
+    HTMLElement l = div(parent, cls);
+    l.setAttribute("aria-label", aria);
+    l.setAttribute("custom-hover", "true");
+    l.title = aria;
+    HTMLElement c = div(l, "monaco-icon-label-container");
+    HTMLElement n = span(c, "monaco-icon-name-container", "");
+    HTMLElement a = append(n, el("a", "label-name"));
+    a.textContent = name;
+    return l;
+  }
+
+  void separator(HTMLElement item) {
+    div(item, "codicon codicon-breadcrumb-separator");
+  }
+
+  void folderItem(string folder, string name) {
+    HTMLElement item = this.crumb("folder");
+    DecorationClasses dc = classesFor(folder, true);
+    string aria = tildify(folder, workspace.home);
+    if (dc.labelClass.length > 0) {
+      aria = aria + " • Contains emphasized items";
+    }
+    this.iconLabel(item, "monaco-icon-label", name, aria);
+    this.separator(item);
+    item.addEventListener("click", (Event e) => {
+      MouseEvent m = asMouse(e);
+      this.pickInFolder(folder, item);
+    });
+  }
+
+  void fileItem(EditorInput input) {
+    HTMLElement item = this.crumb("file");
+    string aria = tildify(input.path, workspace.home);
+    DecorationClasses dc = classesFor(input.path, false);
+    if (dc.tooltip.length > 0) {
+      aria = aria + " • " + dc.tooltip;
+    }
+    this.iconLabel(item, "monaco-icon-label " + iconClassString(input.path, FILE), basename(input.path), aria);
+    this.separator(item);
+    item.addEventListener("click", (Event e) => {
+      CodeEditor? ce = this.codeEditor;
+      if (ce != null && input.kind == KIND_FILE) {
+        this.pickSymbol(this.symbols, ce as JsValue as CodeEditor, item);
+      } else {
+        this.pickInFolder(dirname(input.path), item);
+      }
+    });
+  }
+
+  void symbolItem(DocSymbol s, CodeEditor editor) {
+    HTMLElement item = this.crumb("outline-element");
+    div(item, "outline-element-icon inline codicon-colored codicon codicon-" + symbolIcon(s));
+    HTMLElement l = div(item, "monaco-icon-label nowrap");
+    l.setAttribute("aria-label", s.name + " (" + s.kindLabel + ")");
+    l.setAttribute("custom-hover", "true");
+    HTMLElement c = div(l, "monaco-icon-label-container");
+    HTMLElement n = span(c, "monaco-icon-name-container", "");
+    HTMLElement a = append(n, el("a", "label-name"));
+    span(a, "monaco-highlighted-label", s.name);
+    HTMLElement deco = div(item, "outline-element-decoration");
+    deco.setAttribute("aria-hidden", "true");
+    deco.style.display = "none";
+    this.separator(item);
+    item.addEventListener("click", (Event e) => {
+      DocSymbol[] siblings = this.symbols;
+      DocSymbol? p = s.parent;
+      if (p != null) {
+        siblings = (p as JsValue as DocSymbol).children;
+      }
+      this.pickSymbol(siblings, editor, item);
+    });
+  }
+
+  void markSelected(HTMLElement item) {
+    item.classList.add("focused");
+    item.classList.add("selected");
+  }
+
+  void clearSelected() {
+    JsValue all = this.breadcrumbs.querySelectorAll(".monaco-breadcrumb-item");
+    int n = all.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      HTMLElement it = all[i] as JsValue as HTMLElement;
+      it.classList.remove("selected");
+      it.classList.remove("focused");
+    }
+  }
+
+  async void pickInFolder(string folder, HTMLElement item) {
+    this.markSelected(item);
+    FileStat[] entries = await readDir(folder);
+    FileStat[] dirs = [];
+    FileStat[] files = [];
+    for (FileStat f of entries) {
+      if (f.name == ".git" || f.name == ".DS_Store") {
+        continue;
+      }
+      if (f.isDirectory) {
+        dirs.push(f);
+      } else {
+        files.push(f);
+      }
+    }
+    MenuEntry[] menu = [];
+    for (FileStat d of dirs) {
+      string dp = d.path;
+      MenuEntry sub = menuItem(d.name, () => {});
+      // one level of the folder as a submenu, filled lazily is not possible natively: list it now
+      FileStat[] inner = await readDir(dp);
+      for (FileStat f of inner) {
+        if (!f.isDirectory) {
+          string fp = f.path;
+          sub.submenu.push(menuItem(f.name, () => { this.openFromBreadcrumb(fp); }));
+        }
+      }
+      if (sub.submenu.length == 0) {
+        sub.enabled = false;
+      }
+      menu.push(sub);
+    }
+    if (dirs.length > 0 && files.length > 0) {
+      menu.push(menuSeparator());
+    }
+    for (FileStat f of files) {
+      string fp = f.path;
+      menu.push(menuItem(f.name, () => { this.openFromBreadcrumb(fp); }));
+    }
+    JsValue r = item.getBoundingClientRect() as JsValue;
+    showContextMenu(menu, r.left as JsValue as int, r.bottom as JsValue as int);
+    this.clearSelected();
+  }
+
+  void openFromBreadcrumb(string path) {
+    executeCommand("vscodelil.editor.openPath", path as JsValue);
+  }
+
+  void pickSymbol(DocSymbol[] list, CodeEditor editor, HTMLElement item) {
+    this.markSelected(item);
+    MenuEntry[] menu = [];
+    for (DocSymbol s of list) {
+      int line = s.startLine;
+      MenuEntry m = menuItem(s.name, () => {
+        editor.setPosition(object { lineNumber: line, column: 1 });
+        editor.revealLineInCenter(line);
+        editor.focus();
+      });
+      if (s.children.length > 0) {
+        m.submenu.push(menuItem(s.name, () => {
+          editor.setPosition(object { lineNumber: line, column: 1 });
+          editor.revealLineInCenter(line);
+          editor.focus();
+        }));
+        m.submenu.push(menuSeparator());
+        for (DocSymbol c of s.children) {
+          int cl = c.startLine;
+          m.submenu.push(menuItem(c.name, () => {
+            editor.setPosition(object { lineNumber: cl, column: 1 });
+            editor.revealLineInCenter(cl);
+            editor.focus();
+          }));
+        }
+      }
+      menu.push(m);
+    }
+    if (menu.length == 0) {
+      this.clearSelected();
+      return;
+    }
+    JsValue r = item.getBoundingClientRect() as JsValue;
+    showContextMenu(menu, r.left as JsValue as int, r.bottom as JsValue as int);
+    this.clearSelected();
+  }
+
+  // ---- layout -----------------------------------------------------------------------
+
+  void layout(int width, int height) {
+    this.width = width;
+    this.height = height;
+    this.layoutEditors();
+    this.updateScrollbar();
+  }
+
+  int titleHeight() {
+    if (this.inputs.length == 0) {
+      return 0;
+    }
+    int measured = this.title.offsetHeight;
+    if (measured > 0) {
+      return measured;
+    }
+    int h = 29;
+    if (!this.breadcrumbsBelow.classList.contains("hidden")) {
+      h = h + 22;
+    }
+    return h;
+  }
+
+  void layoutEditors() {
+    int w = this.width;
+    int bh = this.height - this.titleHeight();
+    if (bh < 0) {
+      bh = 0;
+    }
+    if (this.inputs.length > 0) {
+      this.breadcrumbsBelow.style.width = `${w}px`;
+      if (!this.breadcrumbsBelow.classList.contains("hidden")) {
+        this.breadcrumbs.style.cssText = `overflow: hidden; width: ${w}px; height: 22px;`;
+      }
+    } else {
+      this.breadcrumbsBelow.removeAttribute("style");
+    }
+    this.editorContainer.style.width = `${w}px`;
+    this.editorContainer.style.height = `${bh}px`;
+    EditorInput? a = this.active;
+    if (a == null) {
+      return;
+    }
+    EditorInput input = a as JsValue as EditorInput;
+    if (input.kind == KIND_FILE) {
+      CodeEditor? ce = this.codeEditor;
+      if (ce != null) {
+        (ce as JsValue as CodeEditor).layout(object { width: w, height: bh });
+      }
+    } else if (input.kind == KIND_DIFF) {
+      HTMLElement? dh = this.diffHost;
+      if (dh != null) {
+        HTMLElement h = dh as JsValue as HTMLElement;
+        h.style.width = `${w}px`;
+        h.style.height = `${bh}px`;
+        (this.diffEditor as JsValue as DiffEditor).layout();
+      }
+    } else {
+      HTMLElement? ce2 = input.customElement;
+      if (ce2 != null) {
+        HTMLElement h2 = ce2 as JsValue as HTMLElement;
+        h2.style.width = `${w}px`;
+        h2.style.height = `${bh}px`;
+      }
+      CustomEditorInput c = input.custom as JsValue as CustomEditorInput;
+      (func(int, int)->void)? lf = c.layout;
+      if (lf != null) {
+        func(int, int)->void f = lf as JsValue as func(int, int)->void;
+        f(w, bh);
+      }
+    }
+  }
+
+  void focus() {
+    EditorInput? a = this.active;
+    if (a == null) {
+      this.element.focus();
+      return;
+    }
+    EditorInput input = a as JsValue as EditorInput;
+    if (input.kind == KIND_FILE) {
+      CodeEditor? ce = this.codeEditor;
+      if (ce != null) {
+        (ce as JsValue as CodeEditor).focus();
+      }
+    } else if (input.kind == KIND_DIFF) {
+      (this.diffEditor as JsValue as DiffEditor).getModifiedEditor().focus();
+    } else {
+      CustomEditorInput c = input.custom as JsValue as CustomEditorInput;
+      (func()->void)? f = c.onFocus;
+      if (f != null) {
+        func()->void ff = f as JsValue as func()->void;
+        ff();
+      } else {
+        this.element.focus();
+      }
+    }
+  }
+
+  // The code editor of the active input (the modified side of a diff).
+  CodeEditor? activeCodeEditor() {
+    EditorInput? a = this.active;
+    if (a == null) {
+      return null;
+    }
+    EditorInput input = a as JsValue as EditorInput;
+    if (input.kind == KIND_FILE) {
+      return this.codeEditor;
+    }
+    if (input.kind == KIND_DIFF) {
+      DiffEditor? d = this.diffEditor;
+      if (d != null) {
+        return (d as JsValue as DiffEditor).getModifiedEditor();
+      }
+    }
+    return null;
+  }
+
+  void dispose() {
+    for (EditorInput i of this.inputs) {
+      this.disposeCustom(i);
+    }
+    CodeEditor? ce = this.codeEditor;
+    if (ce != null) {
+      (ce as JsValue as CodeEditor).dispose();
+    }
+    DiffEditor? de = this.diffEditor;
+    if (de != null) {
+      (de as JsValue as DiffEditor).dispose();
+    }
+    TextModel? o = this.diffOriginal;
+    if (o != null) {
+      (o as JsValue as TextModel).dispose();
+    }
+    int k = altListeners.indexOf(this);
+    if (k >= 0) {
+      altListeners.splice(k, 1);
+    }
+    this.element.remove();
+  }
+}
+
+// Inserts `x` at `at` in place (arrays here have no 3-argument splice).
+export void insertInput(EditorInput[] a, int at, EditorInput x) {
+  a.push(x);
+  for (int i = a.length - 1; i > at; i--) {
+    a[i] = a[i - 1];
+  }
+  a[at] = x;
+}
+
+HTMLElement? elementAtIndex(HTMLElement parent, int i) {
+  if (i < 0 || i >= parent.childElementCount) {
+    return null;
+  }
+  return parent.children[i] as JsValue as HTMLElement;
+}
+
+export string relativeToWorkspace(string path) {
+  string root = workspace.folder;
+  if (root.length > 0 && path.startsWith(root + "/")) {
+    return path.slice(root.length + 1);
+  }
+  return path;
+}
