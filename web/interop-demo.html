@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code - LilScript — JS ESM &harr; LilScript Interop Demo</title>
+  <link rel="stylesheet" href="workbench.css">
+  <link rel="stylesheet" id="vscode-theme-css" href="themes/defaults-themes-2026-dark-json.css">
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #121314; }
+  </style>
+</head>
+<body aria-label="">
+  <div id="workbench-root" style="width:100%;height:100%"></div>
+  <script type="module">
+    // Bidirectional JavaScript ESM <-> LilScript cross-existence demo:
+    // 1. Imports workbench.web.js (compiled from LilScript)
+    // 2. Imports interop-helper.mjs (plain JavaScript ES module)
+    import { mountWorkbench, registerJsExtension, createVscodeApi } from "./workbench.web.js";
+    import { analyzeTypeScript, formatSummaryHtml, HELPER_META } from "./interop-helper.mjs";
+
+    const DEMO_FILE = "/workspace/src/demo.ts";
+    const DEMO_FILES = {
+      "/workspace/README.md": "# JS ESM <-> LilScript Interop Workspace\n\nCustom virtual files injected by a plain JavaScript host application.\n",
+      "/workspace/package.json": JSON.stringify({ name: "interop-demo", version: "1.0.0", type: "module" }, null, 2) + "\n",
+      [DEMO_FILE]: [
+        "// Bidirectional JS ESM <-> LilScript interop target",
+        "// TODO: replace legacy var declaration with const",
+        "export function computeScore(base: number, bonus: number): number {",
+        "  var legacyTotal = base + bonus;",
+        "  console.log('Computed score:', legacyTotal);",
+        "  return legacyTotal;",
+        "}",
+        "",
+      ].join("\n"),
+    };
+
+    const result = {
+      ready: false,
+      helperLoaded: HELPER_META.runtime === "plain-javascript-esm",
+      helperMeta: HELPER_META,
+      extensionId: "interop.js-analyzer",
+      commandId: "interop.analyzeActiveFile",
+      commandExecuted: false,
+      runCount: 0,
+      statusText: "",
+      diagnosticCount: 0,
+      webviewOpened: false,
+      webviewTitle: "",
+      lastAnalysis: null,
+    };
+    window.__interopResult = result;
+
+    const rootEl = document.getElementById("workbench-root");
+    const handle = await mountWorkbench(rootEl, {
+      folder: "/workspace",
+      files: DEMO_FILES,
+      initialFile: DEMO_FILE,
+    });
+    window.__workbenchHandle = handle;
+
+    // Register a plain-JS extension that calls into LilScript's commands, status bar,
+    // diagnostics/Problems panel, workspace VFS, and Webview panel APIs.
+    const extHandle = registerJsExtension({
+      id: "interop.js-analyzer",
+      displayName: "JS Interop Analyzer",
+      version: "1.0.0",
+      description: "Plain JS ESM extension analyzing LilScript virtual workspace files",
+      contributes: {
+        commands: [
+          {
+            command: "interop.analyzeActiveFile",
+            title: "Analyze Workspace File",
+            category: "JS Interop Analyzer",
+          },
+        ],
+      },
+      activate(context, vscode) {
+        const statusItem = vscode.window.createStatusBarItem("interop.status.analyzer", vscode.StatusBarAlignment.Left, 900);
+        statusItem.text = "$(beaker) JS Analyzer: Ready";
+        statusItem.tooltip = "Run plain-JS interop-helper.mjs analyzer";
+        statusItem.command = "interop.analyzeActiveFile";
+        statusItem.show();
+        result.statusText = statusItem.text;
+        context.subscriptions.push(statusItem);
+
+        const diagnostics = vscode.languages.createDiagnosticCollection("js-interop-linter");
+        context.subscriptions.push(diagnostics);
+
+        let reportPanel = null;
+
+        const cmdDisp = vscode.commands.registerCommand("interop.analyzeActiveFile", async (targetArg) => {
+          const targetPath = (typeof targetArg === "string" && targetArg.length > 0) ? targetArg : DEMO_FILE;
+          const source = await vscode.workspace.readFile(targetPath);
+          const analysis = analyzeTypeScript(targetPath, source);
+
+          diagnostics.set(vscode.Uri.file(targetPath), analysis.findings);
+          result.runCount += 1;
+          result.commandExecuted = true;
+          result.diagnosticCount = analysis.findings.length;
+          result.lastAnalysis = analysis;
+
+          statusItem.text = "$(beaker) JS Lint: " + analysis.metrics.errors + "E " + analysis.metrics.warnings + "W";
+          statusItem.tooltip = "Analyzed " + targetPath + " via interop-helper.mjs (" + analysis.metrics.total + " findings)";
+          result.statusText = statusItem.text;
+
+          if (!reportPanel) {
+            reportPanel = vscode.window.createWebviewPanel("interop.report", "JS Analyzer Report", 2, { enableScripts: true });
+            reportPanel.onDidDispose(() => {
+              reportPanel = null;
+            });
+          } else {
+            reportPanel.reveal();
+          }
+          reportPanel.webview.html = formatSummaryHtml(analysis);
+          result.webviewOpened = true;
+          result.webviewTitle = reportPanel.title;
+
+          vscode.window.showInformationMessage("JS Interop Analyzer found " + analysis.metrics.total + " issues in " + targetPath);
+          return analysis;
+        });
+        context.subscriptions.push(cmdDisp);
+      },
+    });
+
+    window.__interopExtHandle = extHandle;
+    window.__createVscodeApiCheck = typeof createVscodeApi === "function";
+    result.ready = true;
+    document.body.setAttribute("data-interop-ready", "true");
+  </script>
+</body>
+</html>
