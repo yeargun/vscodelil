@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem("color-scheme") ?? "light dark";
+    } catch {}
+  </script>
+  <title>Code - LilScript vs VS Code — Honest Engineering Report</title>
+  <meta name="description" content="Honest, reproducible engineering benchmarks separating LilScript's compiler output, data-structure redesigns, and progressive boot architecture against Visual Studio Code.">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="#top">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Code - LilScript · VS Code Report</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary sections">
+        <a href="#three-layers">3 Layers</a>
+        <a href="#deep-dives">Deep Dives</a>
+        <a href="#vscode-team">For VS Code Team</a>
+        <a href="#blog-draft">Blog Post</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn btn-primary" href="./web/">Live Web Workbench →</a>
+        <button type="button" class="btn theme-toggle" id="theme-toggle">
+          <span class="when-light">
+            <span aria-hidden="true">☾</span>
+            <span>Dark</span>
+            <span class="sr-only"> — switch to dark theme</span>
+          </span>
+          <span class="when-dark">
+            <span aria-hidden="true">☀</span>
+            <span>Light</span>
+            <span class="sr-only"> — switch to light theme</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="eyebrow">Apple M3 Pro · Equal-Work Verified · Zero Unmeasured Claims</div>
+      <h1>Compiling Core VS Code with LilScript — What Actually Got Faster (and Why)</h1>
+      <p class="hero-lead">
+        An honest, reproducible engineering report separating <strong>pure compiler output</strong> (identical line-for-line code),
+        <strong>data-structure redesign</strong> (flat typed-array arenas &amp; primitives), and <strong>progressive boot architecture</strong> —
+        keeping VS Code's native Rust/WASM tools (<code>@vscode/ripgrep</code>, <code>onig.wasm</code>) and full JS/extension interoperability intact.
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="./web/">Try Live Browser Workbench</a>
+        <a class="btn" href="#deep-dives">Inspect All Raw Tables</a>
+        <a class="btn" href="#blog-draft">Read / Copy Blog Post</a>
+        <a class="btn" href="https://github.com/yeargun/vscodelil" target="_blank" rel="noopener">GitHub: yeargun/vscodelil</a>
+      </div>
+
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <span class="kpi-tag tag-compiler">Pure Compiler · Identical Code</span>
+          <div class="kpi-value">-11.8% / 1.76×</div>
+          <div class="kpi-label">Same OOP AST code vs <code>TS + esbuild</code> (<code>-8.6%</code> Br11; beats manual <code>terser</code> prop-mangle). 14 drop-in libs: <strong>-25.2%</strong> JS, <strong>1.0×–2.1×</strong>.</div>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-tag tag-data">Primitives &amp; Flat Arenas</span>
+          <div class="kpi-value">1.8× – 5.5×</div>
+          <div class="kpi-label">Equal-work speedups on ContextKey (<code>5.47×</code>, <code>-48%</code> own bytes), sync ProblemMatcher (<code>2.10×</code>), FuzzyScorer (<code>1.81×</code>). Line-only Myers: <code>0.91×</code>.</div>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-tag tag-boot">Cold Boot &amp; Idle RAM</span>
+          <div class="kpi-value">565 ms · 204 MB</div>
+          <div class="kpi-label">vs <code>2,092 ms</code> &amp; <code>971–1,234 MB</code> in VS Code (<code>3.7×</code> boot, <code>4.8×–6.4×</code> RAM). Currently ~25% of non-AI Core IDE + lazy startup.</div>
+        </article>
+        <article class="kpi-card">
+          <span class="kpi-tag tag-compiler">Full JS &amp; Extension Interop</span>
+          <div class="kpi-value">29 / 29 E2E</div>
+          <div class="kpi-label"><code>require('vscode')</code> Extension Host + Browser Web Workbench (<code>81.5 ms</code> cold load, <code>1.44 MiB</code> wire) so Copilot &amp; JS modules coexist.</div>
+        </article>
+      </div>
+    </section>
+
+    <section class="block" id="three-layers">
+      <h2>The 60-Second Summary: Three Separate Layers</h2>
+      <p class="section-sub">
+        Big benchmark headlines usually mix three different things together. Separating them shows exactly what
+        <a href="https://github.com/yeargun/lilscript" target="_blank" rel="noopener">LilScript</a> does automatically versus where engineering choices and feature scope explain the gap.
+      </p>
+
+      <div class="layers-grid">
+        <article class="layer-card">
+          <span class="kpi-tag tag-compiler">Layer 1 · Compiler Only</span>
+          <h3>Same Algorithms, Compiled into Primitives</h3>
+          <ul>
+            <li><strong>How it works:</strong> Static types let LilScript flatten internal <code>class</code> hierarchies into monomorphic plain objects, devirtualize methods into module functions, fold <code>enum</code>/<code>flags enum</code> to integers, and soundly mangle private properties automatically.</li>
+            <li><strong>Verified gain:</strong> <strong>-8% to -28% JS</strong> and <strong>1.0×–1.76× runtime</strong> on identical code &amp; drop-in npm packages (<code>eq=true</code>).</li>
+            <li><strong>Honest limit:</strong> On tiny numeric code (<code>MyersDiffAlgorithm</code>), two-step init helpers &amp; <code>|0</code> casts still trailed manual <code>terser --mangle-props</code> on Brotli (<code>739 B</code> vs <code>667 B</code>).</li>
+          </ul>
+        </article>
+
+        <article class="layer-card">
+          <span class="kpi-tag tag-data">Layer 2 · Data Structures</span>
+          <h3>Flat Arenas Instead of Object Graphs</h3>
+          <ul>
+            <li><strong>Intentional redesign:</strong> Rather than mirroring every TypeScript AST class and string-keyed map, hot subsystems use flat <code>int[]</code> / <code>Int32Array</code> arenas and zero-alloc scanners.</li>
+            <li><strong>Verified gain:</strong> ContextKey <code>when</code> engine <strong>5.47× faster</strong> (<code>-25%</code> heap); sync ProblemMatcher <strong>2.10×</strong>; FuzzyScorer <strong>1.81×</strong>; 100K-line TS open <strong>43.5 ms</strong> vs <code>176–181 ms</code>.</li>
+            <li><strong>Benchmark trap caught:</strong> Naive line-only Myers vs upstream char-refined diff looked like <code>18.5×</code> — equalizing work brought it to <strong>0.91×</strong>.</li>
+          </ul>
+        </article>
+
+        <article class="layer-card">
+          <span class="kpi-tag tag-boot">Layer 3 · Progressive Boot</span>
+          <h3>Why VS Code's Cold Boot Is Slow Even Without Extensions</h3>
+          <ul>
+            <li><strong>Fair scope disclosure:</strong> <code>Code - LilScript</code> currently covers <strong>22.8% logic (25.1% w/ generated settings)</strong> of non-AI Core Desktop VS Code, leaving Microsoft's 1.15M-line Copilot/Sessions/agentHost stack untouched to run via JS interop.</li>
+            <li><strong>The real insight:</strong> Even with <code>--disable-extensions</code>, VS Code boots in <code>1,963 ms</code> / <code>1,234 MB</code> (9 procs) because all 105 features ship eagerly in one <strong>24.26 MiB</strong> <code>workbench.desktop.main.js</code>.</li>
+            <li><strong>Where VS Code still wins:</strong> 100K-line typing latency is <code>13.4 ms</code> p50 in VS Code vs <code>16.2 ms</code> in ours (<code>-2.8 ms</code>).</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="charts-grid">
+        <div class="chart-card">
+          <div class="chart-title">Controlled 100% Identical Code — OOP AST Runtime (Lower is Better)</div>
+          <div class="chart-sub">2,000 parses + 50,000 evaluations · exact same classes &amp; loops · eq=true</div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>TS + terser (manual prop-mangle)</span><span class="val">9.91 ms</span></div>
+            <div class="bar-track"><div class="bar-fill" style="inline-size: 100%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>TS + esbuild --minify</span><span class="val">9.78 ms</span></div>
+            <div class="bar-track"><div class="bar-fill" style="inline-size: 98.7%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>TS + terser (passes=3)</span><span class="val">8.68 ms</span></div>
+            <div class="bar-track"><div class="bar-fill" style="inline-size: 87.6%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>LilScript (--effort 16 · -11.8% raw / -8.6% Br11)</span><span class="val">7.05 ms</span></div>
+            <div class="bar-track"><div class="bar-fill lil" style="inline-size: 71.1%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>LilScript (--profile fast · -11.5% raw)</span><span class="val">5.54 ms (1.76×)</span></div>
+            <div class="bar-track"><div class="bar-fill good" style="inline-size: 55.9%"></div></div>
+          </div>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-title">Desktop Cold Boot &amp; Idle Memory (Lower is Better)</div>
+          <div class="chart-sub">Packaged .app on Apple M3 Pro · includes ~25% Core IDE scope caveat</div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>VS Code Cold Boot (Full IDE)</span><span class="val">2,092 ms</span></div>
+            <div class="bar-track"><div class="bar-fill" style="inline-size: 100%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>VS Code Cold Boot (--disable-extensions)</span><span class="val">1,963 ms</span></div>
+            <div class="bar-track"><div class="bar-fill" style="inline-size: 93.8%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>Code - LilScript Cold Boot (Full IDE w/ ExtHost)</span><span class="val">565 ms (3.70×)</span></div>
+            <div class="bar-track"><div class="bar-fill good" style="inline-size: 27%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>VS Code V8 Heap @ 51 Open Tabs</span><span class="val">161.1 MB</span></div>
+            <div class="bar-track"><div class="bar-fill warn" style="inline-size: 100%"></div></div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-meta"><span>Code - LilScript V8 Heap @ 51 Open Tabs</span><span class="val">19.7 MB (8.2×)</span></div>
+            <div class="bar-track"><div class="bar-fill lil" style="inline-size: 12.2%"></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block accordion" id="deep-dives" aria-labelledby="deep-dives-heading">
+      <div class="accordion-header">
+        <div>
+          <h2 id="deep-dives-heading">Interactive Deep Dives (Every Table, Caveat &amp; Audit)</h2>
+          <p class="section-sub" style="margin-block-end:0">
+            All sections use native <code>&lt;details&gt;</code> — browser Find-in-Page (<code>Cmd+F</code>) searches inside collapsed sections automatically.
+          </p>
+        </div>
+        <button type="button" class="btn" commandfor="deep-dives" command="--toggle-all" aria-expanded="false">
+          <span class="expand">Expand all</span>
+          <span class="collapse">Collapse all</span>
+        </button>
+      </div>
+
+      <!-- Deep Dive 1 -->
+      <details id="deep-compiler" open>
+        <summary>
+          <span class="summary-title">1. Controlled 100% Identical-Code Compiler Benchmark (Zero Algorithm Changes)</span>
+          <span class="summary-meta">esbuild · terser · LilScript</span>
+        </summary>
+        <div class="detail-body">
+          <p>
+            To isolate <strong>pure compiler output</strong> without confounding rewrites, we compiled identical line-for-line TypeScript and LilScript implementations (same classes, same fields, same loops, verified <code>eq=true</code>).
+            We only report tools we actually executed (<code>esbuild</code>, <code>terser</code>, and <code>terser</code> with a hand-written unsafe property-mangling regex — no unmeasured claims against Vite 8 / Rolldown).
+          </p>
+
+          <h3>Bench B — OOP AST Parser &amp; Evaluator (<code>enum ExprKind</code>, <code>class Expr</code>, <code>class Parser</code>)</h3>
+          <div tabindex="0" role="region" aria-labelledby="cap-ast" class="table-wrapper">
+            <table style="--label-2:'Raw JS';--label-3:'Brotli-11';--label-4:'Median';--label-5:'Speedup'">
+              <caption id="cap-ast">2,000 parses + 50,000 evaluations (16,632 true), identical logic across all compilers</caption>
+              <thead>
+                <tr>
+                  <th>Compiler</th>
+                  <th class="num">Raw JS (Δ)</th>
+                  <th class="num">Brotli-11 (Δ)</th>
+                  <th class="num">Median</th>
+                  <th class="num">Speedup</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-ast-body"></tbody>
+            </table>
+          </div>
+
+          <h3>Bench A — Exact VS Code <code>MyersDiffAlgorithm</code> (<code>SnakePath</code>, <code>FastInt32Array</code>, <code>OffsetRange</code>)</h3>
+          <div tabindex="0" role="region" aria-labelledby="cap-myers" class="table-wrapper">
+            <table style="--label-2:'Raw JS';--label-3:'Brotli-11';--label-4:'Median';--label-5:'Notes'">
+              <caption id="cap-myers">100% literal port of vs/editor/.../myersDiffAlgorithm.ts (showing LilScript's current limits too)</caption>
+              <thead>
+                <tr>
+                  <th>Compiler</th>
+                  <th class="num">Raw JS (Δ)</th>
+                  <th class="num">Brotli-11 (Δ)</th>
+                  <th class="num">Median</th>
+                  <th>Engineering Note</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-myers-body"></tbody>
+            </table>
+          </div>
+
+          <div class="callout warn">
+            <strong>Honest compiler findings from emitted JS:</strong> In Bench A, LilScript emitted two-step object initialization
+            (<code>u={d:null,b:0,c:0,a:0}, f(u,null,0,0,t), u</code>) plus pervasive <code>|0</code> casts, costing ~72 B of Brotli vs manual
+            <code>terser --mangle-props</code>, and an <code>as JsValue</code> cast conservatively disabled property mangling on <code>SnakePath</code>.
+            Fixing direct object-literal lowering in LilScript is a concrete compiler improvement surfaced by this benchmark.
+          </div>
+        </div>
+      </details>
+
+      <!-- Deep Dive 2 -->
+      <details id="deep-sublibs">
+        <summary>
+          <span class="summary-title">2. All 15 Drop-In NPM Sub-Libraries (1-to-1 JS Size &amp; Runtime, eq=true)</span>
+          <span class="summary-meta">-25.2% JS · 1.0×–2.1×</span>
+        </summary>
+        <div class="detail-body">
+          <p>
+            Apples-to-apples <strong>JS-only minified bytes</strong> (WASM &amp; native binaries strictly separated) comparing published LilScript ESM vs minified upstream JS (<code>esbuild --bundle --minify --target=es2022</code> or shipped <code>.min.js</code>). Warmed-up alternating runs in the same Node process, median of 5 runs, strict output equivalence.
+          </p>
+          <div class="table-toolbar">
+            <label for="sublib-filter" class="sr-only">Filter sub-libraries</label>
+            <input type="search" id="sublib-filter" class="filter-input" placeholder="Filter libraries (e.g. xterm, base, zip, onig)…">
+            <span id="sublib-count" style="font-size:0.82rem;color:var(--muted)"></span>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="cap-sublibs" class="table-wrapper">
+            <table style="--label-2:'Lil JS (Raw/Br11)';--label-3:'Upstream JS';--label-4:'JS Δ (Raw/Br11)';--label-5:'Runtime';--label-6:'Speedup';--label-7:'Notes'">
+              <caption id="cap-sublibs">All 14 high-parity VS Code sub-libraries plus partial-scope monacolil (excluded from Σ)</caption>
+              <thead>
+                <tr>
+                  <th>Package / Upstream</th>
+                  <th class="num">Lil JS (Raw / Br11)</th>
+                  <th class="num">Upstream JS</th>
+                  <th class="num">JS Δ (Raw / Br11)</th>
+                  <th class="num">Runtime</th>
+                  <th class="num">Speedup</th>
+                  <th>Workload &amp; Caveats</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-sublibs-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+
+      <!-- Deep Dive 3 -->
+      <details id="deep-forensic">
+        <summary>
+          <span class="summary-title">3. Forensic Equal-Work Audit: Wave 1 VS Code Subsystems</span>
+          <span class="summary-meta">Catching our own benchmark traps</span>
+        </summary>
+        <div class="detail-body">
+          <p>
+            When we first benchmarked our Wave 1 VS Code subsystems standalone against <code>vendor/vscode</code> TypeScript,
+            <code>esbuild</code> showed <code>-82%</code> to <code>-94%</code> smaller JS and <code>18.5×</code> faster diffing — numbers that looked too good to be true.
+            Auditing metafiles and inner loops exposed two systematic biases:
+          </p>
+          <ul>
+            <li><strong>Shared <code>vs/base</code> double-counting:</strong> Standalone bundling of one upstream file pulls <code>27–147 KB</code> of shared <code>vs/base/common/*</code> utilities that VS Code amortizes once across the entire app.</li>
+            <li><strong>Unequal inner-loop work:</strong> Upstream <code>DefaultLinesDiffComputer</code> ran intra-line character refinement (<code>refineDiff</code>); upstream <code>ProblemMatcher.handle</code> returned async <code>Promise&lt;URI&gt;</code>.</li>
+          </ul>
+          <div tabindex="0" role="region" aria-labelledby="cap-forensic" class="table-wrapper">
+            <table style="--label-2:'Naive Standalone';--label-3:'Own-Code Bytes';--label-4:'Equal-Work Runtime';--label-5:'Honest Explanation'">
+              <caption id="cap-forensic">Naive standalone benchmark vs audited own-subsystem bytes &amp; equal-work runtime</caption>
+              <thead>
+                <tr>
+                  <th>Subsystem</th>
+                  <th class="num">Naive Standalone</th>
+                  <th class="num">Own-Subsystem JS</th>
+                  <th class="num">Equal-Work Runtime</th>
+                  <th>What Actually Caused the Delta</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-forensic-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </details>
+
+      <!-- Deep Dive 4 -->
+      <details id="deep-ide">
+        <summary>
+          <span class="summary-title">4. Full Desktop IDE, Heavy Coding Stress (100K Lines, 51 Tabs) &amp; Scope Accounting</span>
+          <span class="summary-meta">22.8% logic / 25.1% Core IDE</span>
+        </summary>
+        <div class="detail-body">
+          <div class="callout">
+            <strong>Transparent Scope Accounting (vs <code>vendor/vscode/src/vs/</code> v1.149, excl. tests):</strong>
+            Upstream has <strong>2,420,645 LOC</strong> (8,367 files) = <strong>1,147,836 LOC</strong> of Microsoft's AI/Copilot/Sessions/agentHost/MCP (47.4%, intentionally untouched so it can load via JS interop) + <strong>1,272,809 LOC</strong> of Core Desktop IDE (4,155 files).
+            Our LilScript Core IDE totals <strong>289,919 logic LOC (22.8%) / 318,995 LOC with generated settings (25.1%)</strong> across <code>vscodelil</code> (67.0K logic + 29.1K settings), <code>vscode-baselil</code> (24.0K), <code>monacolil</code> (147.4K), <code>monaco-editor-corelil</code> (33.7K), and <code>xtermlil</code> (17.8K).
+          </div>
+
+          <div tabindex="0" role="region" aria-labelledby="cap-ide" class="table-wrapper">
+            <table style="--label-2:'Code - LilScript';--label-3:'Original VS Code';--label-4:'Delta'">
+              <caption id="cap-ide">Packaged signed Code - LilScript.app vs /Applications/Visual Studio Code.app (v1.148.0) on Apple M3 Pro</caption>
+              <thead>
+                <tr>
+                  <th>Workload / Metric</th>
+                  <th class="num">Code - LilScript</th>
+                  <th class="num">Original VS Code</th>
+                  <th class="num">Delta</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-ide-body"></tbody>
+            </table>
+          </div>
+
+          <p style="font-size:0.86rem;color:var(--muted)">
+            *Note on 100K-line open: VS Code also activates its TypeScript language server (<code>tsserver</code>) when opening <code>.ts</code> files (adding cold analysis overhead and Plugin Host RAM). On pure typing latency into an already-open 100K-line file, VS Code beats our current build by ~2.8 ms p50 (<code>13.36 ms</code> vs <code>16.21 ms</code>).
+          </p>
+        </div>
+      </details>
+
+      <!-- Deep Dive 5 -->
+      <details id="deep-repro">
+        <summary>
+          <span class="summary-title">5. Reproducibility Commands &amp; All 13 Public GitHub Repositories</span>
+          <span class="summary-meta">21 Desktop + 8 Web E2E</span>
+        </summary>
+        <div class="detail-body">
+          <pre><code># Build Desktop &amp; Browser Web Workbench (LilScript --profile fast)
+git clone https://github.com/yeargun/vscodelil.git &amp;&amp; cd vscodelil
+node scripts/build.mjs --profile fast --no-lock
+node scripts/build-web.mjs --profile fast --no-lock
+
+# Verify 21 Desktop E2E + 8 pure-browser Chromium Web E2E tests (0 console errors)
+node test/e2e.mjs
+node test/web-e2e.mjs
+
+# Run matched-module TS-vs-LilScript benchmark (esbuild --minify vs LilScript fast &amp; max)
+node --expose-gc scripts/bench-ts-vs-lil.mjs</code></pre>
+          <div class="repo-grid" id="repo-grid"></div>
+        </div>
+      </details>
+    </section>
+
+    <section class="block" id="vscode-team">
+      <h2>4 Actionable Takeaways for the VS Code Engineering Team</h2>
+      <p class="section-sub">
+        Even after stripping away scope differences, comparing against VS Code's <code>--disable-extensions</code> baseline
+        (<code>1,963 ms</code> boot, <code>1,234 MB</code> footprint, 9 processes, <code>24.26 MiB</code> eager renderer bundle) highlights high-leverage wins that keep every extension and Copilot feature intact:
+      </p>
+      <div class="rec-grid">
+        <article class="rec-card">
+          <div class="rec-num">01 · PROGRESSIVE LOADING</div>
+          <h3>Split <code>workbench.desktop.main.js</code> (24.26 MiB)</h3>
+          <p>Eagerly parsing all 105 <code>contrib/*</code> features (including 621K LOC of Chat/Sessions/MCP, 67K Notebooks, 34K Debug, 22K Testing, 8.5K Merge Editor) dominates boot time &amp; V8 bytecode RAM. Dynamic <code>import()</code> by view/command activation cuts startup cost without removing a single feature.</p>
+        </article>
+        <article class="rec-card">
+          <div class="rec-num">02 · PROCESS FAN-OUT</div>
+          <h3>Defer Utility Processes Until First Use</h3>
+          <p>Even with <code>--disable-extensions</code>, VS Code idles at 9 processes (<code>81.5 MB</code> renderer heap). Spawning <code>ptyHost</code> on first terminal open and deferring non-critical background hosts until after first paint directly shrinks cold boot and idle memory.</p>
+        </article>
+        <article class="rec-card">
+          <div class="rec-num">03 · HOT-PATH DATA LAYOUT</div>
+          <h3>Flat Typed-Array Arenas &amp; Large-File Guards</h3>
+          <p>Flattening <code>ContextKeyExpr</code> from ~15 AST classes to an <code>int[]</code> arena yielded <strong>5.47×</strong> speedup &amp; <strong>-25%</strong> heap; eliminating <code>O(N)</code> <code>getValue()</code>/<code>split("\n")</code> on &gt;5K-line files cut 100K-line open from <code>198 ms → 43.5 ms</code> and <code>applyEdits</code> <strong>37×</strong>.</p>
+        </article>
+        <article class="rec-card">
+          <div class="rec-num">04 · INTERNAL COMPILATION</div>
+          <h3>Sound Property Mangling Behind Stable JS APIs</h3>
+          <p>Over 90% of VS Code's JS never crosses the public <code>vscode</code> extension API. Sound internal property mangling &amp; class devirtualization (as LilScript demonstrates) saves <strong>10%–25%</strong> JS and accelerates OOP hot paths <strong>1.1×–1.7×</strong> while keeping <code>require('vscode')</code>, ESM modules, and Copilot 100% compatible.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="block" id="blog-draft">
+      <div class="accordion-header">
+        <div>
+          <h2>Blog Post Draft (Engineer-to-Engineer, Copy-Ready)</h2>
+          <p class="section-sub" style="margin-block-end:0">
+            Concise, punchy, and backed exclusively by verified numbers above. Also saved at <code>docs/BLOG-POST.md</code> and <code>docs/VSCODE-TEAM-REPORT.md</code>.
+          </p>
+        </div>
+        <button type="button" class="btn btn-primary" id="copy-blog-btn">Copy Blog Markdown</button>
+      </div>
+
+      <article class="blog-box">
+        <div class="blog-prose">
+          <h3 style="margin-block-start:0">We Compiled Core VS Code Subsystems with LilScript — Here Is What Actually Got Faster (and What Didn't)</h3>
+          <p>
+            Every few months someone publishes a "10× smaller, 20× faster than VS Code" benchmark that quietly omits 95% of VS Code, skips half the inner-loop work, and credits a compiler for what was actually a rewrite. We wanted the <strong>real</strong> answer.
+          </p>
+          <p>
+            We ported 14 of VS Code's core JS/TS libraries and ~25% of VS Code's non-AI Core Desktop IDE into <strong>LilScript</strong>, keeping the exact same native, Rust, and WASM components (<code>Electron</code>, official <code>@vscode/ripgrep</code> <code>15.0.0</code>, identical <code>onig.wasm</code>) and keeping plain JavaScript modules, <code>require('vscode')</code> extensions, and webviews working natively so Copilot and existing extensions coexist untouched.
+          </p>
+          <p>
+            On <strong>100% line-for-line identical OOP AST code</strong> (zero algorithm changes), LilScript beat <code>TS + esbuild</code>, <code>TS + terser</code>, and even <code>terser</code> with a hand-written unsafe property-mangling regex: <strong>-11.8% raw / -8.6% Brotli</strong> and <strong>1.33×–1.76× faster runtime</strong> by lowering classes to plain objects, devirtualizing methods, and compiling enums to primitives. Across 14 complete drop-in npm packages (<code>eq=true</code>), combined minified JS dropped <strong>-25.2% raw / -25.3% Brotli</strong> at <strong>1.0×–2.1× speed</strong>. (And where LilScript fell short — tiny numeric loops like <code>MyersDiffAlgorithm</code> where <code>|0</code> casts and 2-step init helpers trailed manual <code>terser --mangle-props</code> on Brotli — we published those numbers too.)
+          </p>
+          <p>
+            When we also embraced flat typed-array arenas instead of JS object graphs, hot paths jumped further: <strong>5.47×</strong> on ContextKey <code>when</code> clauses, <strong>2.10×</strong> on sync Problem Matchers, <strong>1.81×</strong> on Fuzzy Scorer, and <strong>43.5 ms</strong> to open a 100,000-line TypeScript file. Meanwhile, even after honestly disclosing our ~25% Core IDE scope, comparing against VS Code's <code>--disable-extensions</code> baseline (<code>1,963 ms</code> boot, <code>1,234 MB</code> RAM, 9 processes, <code>24.26 MiB</code> eager bundle) proves a major progressive-enhancement opportunity: keep the core editor shell tiny and flat, and load heavy views, language servers, and AI/Copilot extensions on demand across a clean JS boundary.
+          </p>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer>
+    <span>Code - LilScript · Verified on Apple M3 Pro (macOS darwin-arm64), Node v26.13.0, Electron 43.8.12</span>
+    <span>
+      <a href="https://github.com/yeargun/vscodelil/blob/main/docs/VSCODE-TEAM-REPORT.md" target="_blank" rel="noopener">Full Markdown Report</a> ·
+      <a href="https://github.com/yeargun/vscodelil/blob/main/docs/BLOG-POST.md" target="_blank" rel="noopener">Blog Markdown</a> ·
+      <a href="./web/">Live Web Workbench</a>
+    </span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
