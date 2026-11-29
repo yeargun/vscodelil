@@ -5,7 +5,6 @@ import {
   FORENSIC_SUBSYSTEMS,
   FULL_IDE_METRICS,
   REPOS,
-  BLOG_MARKDOWN,
 } from "./data.js";
 
 // ---- 1. Two-State Dark Mode Toggle (modern-web-guidance: dark-mode-toggle) -----------
@@ -276,7 +275,8 @@ const copyBtn = document.getElementById("copy-blog-btn");
 if (copyBtn) {
   copyBtn.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(BLOG_MARKDOWN);
+      const md = await fetch("./blog.md").then((r) => r.text());
+      await navigator.clipboard.writeText(md);
       const prev = copyBtn.textContent;
       copyBtn.textContent = "Copied";
       setTimeout(() => {

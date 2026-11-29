@@ -22,7 +22,7 @@ if (!existsSync(join(webSrc, "workbench.web.js"))) {
 rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 
-cpSync(siteSrc, stage, { recursive: true });
+cpSync(siteSrc, stage, { recursive: true, dereference: true });
 cpSync(webSrc, join(stage, "web"), { recursive: true });
 // Disable Jekyll so filenames/underscores/assets serve verbatim
 writeFileSync(join(stage, ".nojekyll"), "", "utf8");
