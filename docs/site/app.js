@@ -133,11 +133,10 @@ function thRow(text, sub = "") {
   el.scope = "row";
   el.textContent = text;
   if (sub) {
-    const br = document.createElement("br");
     const small = document.createElement("span");
-    small.style.cssText = "font-weight:400;font-size:0.78rem;color:var(--muted)";
+    small.className = "row-sub";
     small.textContent = sub;
-    el.append(br, small);
+    el.append(small);
   }
   return el;
 }
@@ -206,7 +205,7 @@ function renderSublibs(query = "") {
     const sum = document.createElement("tr");
     sum.className = "summary-row";
     sum.append(
-      thRow("Σ 14 High-Parity Libraries", "Excludes partial-scope monacolil"),
+      thRow("Total, 14 high-parity libraries", "monacolil (partial scope) left out"),
       td("1,518.2 / 447.2 KB", "num"),
       td("2,029.0 / 598.4 KB", "num"),
       td(pill("-25.2% / -25.3%", "good"), "num"),
@@ -218,7 +217,7 @@ function renderSublibs(query = "") {
   }
 
   if (countEl) {
-    countEl.textContent = q ? `Showing ${rows.length} of ${SUBLIBRARIES.length} entries` : "14 high-parity packages + 1 partial-scope caveat";
+    countEl.textContent = q ? `Showing ${rows.length} of ${SUBLIBRARIES.length} entries` : "14 libraries + monacolil (partial scope)";
   }
 }
 
@@ -279,7 +278,7 @@ if (copyBtn) {
     try {
       await navigator.clipboard.writeText(BLOG_MARKDOWN);
       const prev = copyBtn.textContent;
-      copyBtn.textContent = "Copied Markdown!";
+      copyBtn.textContent = "Copied";
       setTimeout(() => {
         copyBtn.textContent = prev;
       }, 2000);
