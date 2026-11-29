@@ -3,11 +3,12 @@
 
 import { monacoReady } from "./lib/monaco";
 import { installFastPaint } from "./lib/fastPaint";
-import { document, console } from "vscode-base/src/browser/dom";
+import { document, window, Event, console } from "vscode-base/src/browser/dom";
 import { onHost } from "./base/host";
 import { installNativeContextMenu } from "./base/contextmenu";
 import { installKeyboardDispatcher, executeCommand } from "./platform/commands";
 import { loadUserSettings, loadWorkspaceSettings, getString, onDidChangeConfiguration } from "./platform/configuration";
+import { initStorage, flushStorage } from "./platform/storage";
 import { defineEditorThemes, applyTheme, findTheme, ColorTheme } from "./platform/theme";
 import { createLayout, layoutWorkbench, setTitlebarActive, setFullscreen } from "./workbench/layout";
 import { loadWorkspace, workspace } from "./workbench/services/workspace";
@@ -33,6 +34,12 @@ import { registerPreferences } from "./workbench/contrib/preferences/preferences
 import { registerThemes } from "./workbench/contrib/themes/themes";
 import { registerWelcome } from "./workbench/contrib/welcome/welcome";
 import { registerMarkdownPreview } from "./workbench/contrib/markdown/markdownPreview";
+import { registerMergeEditor } from "./workbench/contrib/mergeEditor/mergeEditor";
+import { registerMultiDiffEditor } from "./workbench/contrib/multiDiffEditor/multiDiffEditor";
+import { registerTasks } from "./workbench/contrib/tasks/tasks";
+import { onTaskOutput, TaskOutputEvent, TaskOutputKind } from "./workbench/contrib/tasks/taskService";
+import { registerLocalHistory } from "./workbench/services/localHistory";
+import { initWorkingCopyBackup } from "./workbench/services/workingCopyBackup";
 import { registerStatusbarEntries } from "./workbench/contrib/statusbarEntries";
 import { registerApiCommands } from "./workbench/contrib/apiCommands";
 import { initScm } from "./workbench/services/scm";
@@ -44,6 +51,8 @@ async void main() {
   installNativeContextMenu();
   installKeyboardDispatcher();
   await loadWorkspace();
+  await initStorage(workspace.folder);
+  window.addEventListener("beforeunload", (Event e) => { flushStorage(); });
   await loadUserSettings();
   await loadWorkspaceSettings(workspace.folder);
   await monacoReady();
@@ -53,6 +62,7 @@ async void main() {
     applyTheme(theme);
   }
   initTextMate();
+  initWorkingCopyBackup();
   createLayout(document.body);
 
   registerContainers();
@@ -70,6 +80,10 @@ async void main() {
   registerPreferences();
   registerThemes();
   registerMarkdownPreview();
+  registerMergeEditor();
+  registerMultiDiffEditor();
+  registerTasks();
+  registerLocalHistory();
   registerStatusbarEntries();
   registerApiCommands();
 
@@ -90,6 +104,10 @@ async void main() {
     string txt = if (ev.text is string) { ev.text as string } else { "" };
     bool pf = ev.preserveFocus.truthy();
     handleExtensionOutput(ch, kd, txt, pf);
+  });
+  onTaskOutput.event((TaskOutputEvent ev) => {
+    string kd = if (ev.kind == TaskOutputKind.Clear) { "clear" } else { if (ev.kind == TaskOutputKind.Show) { "show" } else { "append" } };
+    handleExtensionOutput(ev.channelName, kd, ev.text, true);
   });
   initExtHostService();
 

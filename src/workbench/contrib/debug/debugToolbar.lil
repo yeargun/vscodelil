@@ -1,0 +1,185 @@
+// Floating VS Code Debug Action Bar (vs/workbench/contrib/debug/browser/debugToolBar.ts):
+// Shown at top of the editor when a debug session is active, draggable via the gripper,
+// and tints the workbench status bar with the `debugging` class.
+
+import { HTMLElement, Event, MouseEvent, div, span, toggleClass, asMouse, document, window } from "vscode-base/src/browser/dom";
+import { Action, ActionBar } from "vscode-base/src/browser/ui/actionbar";
+import { workbench, editorPart, onDidLayout } from "../../layout";
+import { debugModel, DebugState, onDidChangeState } from "./debugModel";
+import { continueDebug, pauseDebug, stepOver, stepInto, stepOut, restartDebugging, stopDebugging } from "./debugSession";
+
+class DebugToolbar {
+  HTMLElement element;
+  HTMLElement dragArea;
+  ActionBar actionBar;
+  HTMLElement statusPill;
+  Action continueOrPauseAction;
+  Action stepOverAction;
+  Action stepIntoAction;
+  Action stepOutAction;
+  Action restartAction;
+  Action stopAction;
+  bool customPositioned = false;
+  int leftPos = 0;
+  bool dragging = false;
+  int dragStartX = 0;
+  int dragInitialLeft = 0;
+
+  init() {
+    this.element = div(workbench, "debug-toolbar hidden");
+    this.element.setAttribute("role", "toolbar");
+    this.element.setAttribute("aria-label", "Debug actions");
+
+    this.dragArea = div(this.element, "drag-area codicon codicon-gripper");
+    this.dragArea.title = "Drag to reposition debug toolbar";
+
+    this.actionBar = new ActionBar(this.element, false, "toolbar");
+    this.statusPill = span(this.element, "debug-toolbar-status", "");
+
+    this.continueOrPauseAction = new Action("workbench.action.debug.pause", "Pause", "debug-pause", () => {
+      if (debugModel.state == DebugState.Stopped) {
+        continueDebug();
+      } else {
+        pauseDebug();
+      }
+    });
+    this.continueOrPauseAction.keybinding = "F6";
+
+    this.stepOverAction = new Action("workbench.action.debug.stepOver", "Step Over", "debug-step-over", () => { stepOver(); });
+    this.stepOverAction.keybinding = "F10";
+
+    this.stepIntoAction = new Action("workbench.action.debug.stepInto", "Step Into", "debug-step-into", () => { stepInto(); });
+    this.stepIntoAction.keybinding = "F11";
+
+    this.stepOutAction = new Action("workbench.action.debug.stepOut", "Step Out", "debug-step-out", () => { stepOut(); });
+    this.stepOutAction.keybinding = "⇧F11";
+
+    this.restartAction = new Action("workbench.action.debug.restart", "Restart", "debug-restart", () => { restartDebugging(); });
+    this.restartAction.keybinding = "⇧⌘F5";
+
+    this.stopAction = new Action("workbench.action.debug.stop", "Stop", "debug-stop", () => { stopDebugging(); });
+    this.stopAction.keybinding = "⇧F5";
+
+    this.actionBar.pushAll([
+      this.continueOrPauseAction,
+      this.stepOverAction,
+      this.stepIntoAction,
+      this.stepOutAction,
+      this.restartAction,
+      this.stopAction
+    ], false);
+
+    DebugToolbar self = this;
+    this.dragArea.addEventListener("mousedown", (Event e) => {
+      MouseEvent m = asMouse(e);
+      if (m.button != 0) {
+        return;
+      }
+      e.preventDefault();
+      self.dragging = true;
+      self.customPositioned = true;
+      self.dragStartX = m.clientX as JsValue as int;
+      self.dragInitialLeft = self.element.offsetLeft;
+      self.dragArea.classList.add("dragged");
+    });
+    document.addEventListener("mousemove", (Event e) => {
+      if (!self.dragging) {
+        return;
+      }
+      MouseEvent m = asMouse(e);
+      int dx = (m.clientX as JsValue as int) - self.dragStartX;
+      self.setLeft(self.dragInitialLeft + dx);
+    });
+    document.addEventListener("mouseup", (Event e) => {
+      if (self.dragging) {
+        self.dragging = false;
+        self.dragArea.classList.remove("dragged");
+      }
+    });
+
+    onDidChangeState.event((DebugState st) => { self.update(st); });
+    onDidLayout.on(() => { self.positionToolbar(); });
+    this.update(debugModel.state);
+  }
+
+  void setLeft(int x) {
+    int maxW = window.innerWidth - this.element.offsetWidth - 12;
+    int clamped = x;
+    if (clamped < 12) {
+      clamped = 12;
+    }
+    if (maxW > 12 && clamped > maxW) {
+      clamped = maxW;
+    }
+    this.leftPos = clamped;
+    this.element.style.left = `${clamped}px`;
+  }
+
+  void positionToolbar() {
+    if (debugModel.state == DebugState.Inactive) {
+      return;
+    }
+    if (this.customPositioned) {
+      this.setLeft(this.leftPos);
+      return;
+    }
+    int tbWidth = this.element.offsetWidth;
+    if (tbWidth <= 0) {
+      tbWidth = 260;
+    }
+    int edLeft = editorPart.element.getBoundingClientRect().left as JsValue as int;
+    int edWidth = editorPart.width;
+    if (edWidth <= 0) {
+      edWidth = window.innerWidth;
+      edLeft = 0;
+    }
+    int centered = edLeft + (edWidth - tbWidth) / 2;
+    this.setLeft(centered);
+  }
+
+  void update(DebugState state) {
+    bool active = state != DebugState.Inactive;
+    bool stopped = state == DebugState.Stopped;
+    bool running = state == DebugState.Running;
+
+    toggleClass(this.element, "hidden", !active);
+    toggleClass(workbench, "debugging", active);
+
+    if (!active) {
+      return;
+    }
+
+    if (stopped) {
+      this.continueOrPauseAction.setIcon("debug-continue");
+      this.continueOrPauseAction.setTooltip("Continue (F5)");
+      this.continueOrPauseAction.setEnabled(true);
+    } else {
+      this.continueOrPauseAction.setIcon("debug-pause");
+      this.continueOrPauseAction.setTooltip("Pause (F6)");
+      this.continueOrPauseAction.setEnabled(running);
+    }
+    this.stepOverAction.setEnabled(stopped);
+    this.stepIntoAction.setEnabled(stopped);
+    this.stepOutAction.setEnabled(stopped);
+    this.restartAction.setEnabled(active);
+    this.stopAction.setEnabled(active);
+
+    string pillText = match (state) {
+      DebugState.Initializing => "Starting...",
+      DebugState.Running => "Running",
+      DebugState.Stopped => if (debugModel.stopReason.length > 0) { debugModel.stopReason } else { "Paused" },
+      DebugState.Inactive => ""
+    };
+    this.statusPill.textContent = pillText;
+    toggleClass(this.statusPill, "paused", stopped);
+    this.positionToolbar();
+  }
+}
+
+DebugToolbar? toolbarInstance = null;
+
+export void initDebugToolbar() {
+  if (toolbarInstance == null) {
+    toolbarInstance = new DebugToolbar();
+  }
+}

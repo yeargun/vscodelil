@@ -1,30 +1,69 @@
 // Run and Debug view container (vs/workbench/contrib/debug/browser: debugViewlet.ts, welcomeView.ts,
 // variablesView.ts, watchExpressionsView.ts, callStackView.ts, breakpointsView.ts).
 //
-// Two layouts, as upstream's CONTEXT_DEBUG_UX: "simple" (no launch configurations) shows the merged
-// Run welcome view; "default" (a .vscode/launch.json with configurations) shows Variables, Watch,
-// Call Stack and Breakpoints. There are no debug adapters, so every tree is empty.
+// Two layouts, as upstream's CONTEXT_DEBUG_UX: "simple" (no launch configurations & inactive) shows
+// the merged Run welcome view; "default" (a .vscode/launch.json with configurations or an active
+// debug session) shows interactive Variables, Watch, Call Stack and Breakpoints trees plus the
+// launch configuration picker.
 
-import { HTMLElement, Event, el, append, div, span, clearNode } from "vscode-base/src/browser/dom";
+import { HTMLElement, HTMLInputElement, HTMLSelectElement, Event, el, append, div, span, clearNode, toggleClass, queueMicrotask } from "vscode-base/src/browser/dom";
 import { Action } from "vscode-base/src/browser/ui/actionbar";
 import { MenuEntry, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
 import { SplitItem } from "vscode-base/src/browser/ui/splitview";
-import { ViewDescriptor, ViewPane, PaneView, ViewContainer, viewContainers, ScrollbarDecor, PANE_HEADER_SIZE } from "../../views";
-import { registerCommand, executeCommand } from "../../../platform/commands";
+import { basename, dirname, relativePath } from "vscode-base/src/common/strings";
+import { ViewDescriptor, ViewPane, PaneView, ViewContainer, viewContainers, ScrollbarDecor, PANE_HEADER_SIZE, actionViewItems } from "../../views";
+import { registerCommand, registerKeybinding, executeCommand } from "../../../platform/commands";
 import { invoke } from "../../../base/host";
 import { workspace, onDidChangeWorkspace } from "../../services/workspace";
+import { openFile, defaultOpenOptions, OpenOptions } from "../../services/editorService";
 import { renderWelcome } from "../../welcomeView";
-import { notifyInfo } from "../../services/notification";
+import { notifyInfo, notifyError } from "../../services/notification";
+import { showInputBox, InputBoxOptions } from "../../services/quickInput";
+import {
+  debugModel,
+  DebugState,
+  BreakpointKind,
+  WatchStatus,
+  SourceBreakpoint,
+  StackFrame,
+  DebugThread,
+  DebugScope,
+  DebugVariable,
+  WatchExpression,
+  LaunchConfig,
+  onDidChangeState,
+  onDidChangeBreakpoints,
+  onDidChangeCallStack,
+  onDidChangeVariables,
+  onDidChangeWatch,
+  onDidChangeConfigs
+} from "./debugModel";
+import {
+  initDapTransport,
+  startDebugging,
+  stopDebugging,
+  restartDebugging,
+  continueDebug,
+  pauseDebug,
+  stepOver,
+  stepInto,
+  stepOut,
+  toggleBreakpointAtActiveLine,
+  expandVariable,
+  evaluateWatch,
+  selectStackFrame
+} from "./debugSession";
+import { initDebugToolbar } from "./debugToolbar";
 
 extern JsValue globalThis;
 
 string CONTAINER_ID = "workbench.view.debug";
 string WELCOME_VIEW_ID = "workbench.debug.welcome";
+string START_PICKER_ACTION_ID = "workbench.action.debug.selectandstart";
 string CONFIGURE_HREF = "command:workbench.action.debug.configure?%5B%7B%22addNew%22%3Atrue%7D%5D";
+int ROW_HEIGHT = 22;
 
 enum DebugUx { Unknown, Simple, Default }
-
-// One empty debug tree (variables, watch, call stack, breakpoints).
 enum TreeKind { Variables, Watch, CallStack, Breakpoints }
 
 void noop() {
@@ -62,19 +101,58 @@ void styleHeader(ViewPane p) {
   p.titleEl.removeAttribute("title");
 }
 
-// An empty WorkbenchAsyncDataTree / WorkbenchList body (listWidget.ts DOM, no rows).
-void renderEmptyTree(HTMLElement body, string cls, string ariaLabel) {
-  HTMLElement list = div(body, "monaco-list list_id_debug " + cls);
-  list.tabIndex = 0;
-  list.setAttribute("role", "tree");
-  list.setAttribute("aria-label", ariaLabel);
-  list.setAttribute("aria-multiselectable", "true");
-  HTMLElement rows = div(list, "monaco-scrollable-element  mac");
-  rows.setAttribute("role", "presentation");
-  rows.setAttribute("style", "position: relative; overflow: hidden;");
-  HTMLElement inner = div(rows, "monaco-list-rows");
-  inner.setAttribute("style", "transform: translate3d(0px, 0px, 0px); overflow: hidden; contain: strict; height: 0px; top: 0px;");
-  new ScrollbarDecor(rows);
+string valueClassForType(string typeName) {
+  string t = typeName.toLowerCase();
+  if (t == "string") { return "value string"; }
+  if (t == "number" || t == "bigint") { return "value number"; }
+  if (t == "boolean") { return "value boolean"; }
+  return "value";
+}
+
+// A lightweight scrollable tree container keeping upstream's exact .monaco-list DOM classes.
+class DebugTreeHost {
+  HTMLElement list;
+  HTMLElement scroll;
+  HTMLElement rows;
+  ScrollbarDecor decor;
+  init(HTMLElement body, string ariaLabel) {
+    this.list = div(body, "monaco-list list_id_debug debug-tree-list");
+    this.list.tabIndex = 0;
+    this.list.setAttribute("role", "tree");
+    this.list.setAttribute("aria-label", ariaLabel);
+    this.list.setAttribute("aria-multiselectable", "true");
+    this.scroll = div(this.list, "monaco-scrollable-element  mac");
+    this.scroll.setAttribute("role", "presentation");
+    this.scroll.setAttribute("style", "position: relative; overflow-x: hidden; overflow-y: auto; height: 100%;");
+    this.rows = div(this.scroll, "monaco-list-rows");
+    this.rows.setAttribute("style", "transform: translate3d(0px, 0px, 0px); position: relative; height: 0px; top: 0px;");
+    this.decor = new ScrollbarDecor(this.scroll);
+  }
+  void clear() {
+    clearNode(this.rows);
+    this.rows.style.height = "0px";
+  }
+  HTMLElement addRow(int index, int level, bool selected, string ariaLabel) {
+    HTMLElement row = div(this.rows, if (selected) { "monaco-list-row selected focused" } else { "monaco-list-row" });
+    row.setAttribute("role", "treeitem");
+    row.setAttribute("data-index", "" + index);
+    row.setAttribute("aria-level", "" + level);
+    row.setAttribute("aria-selected", if (selected) { "true" } else { "false" });
+    row.setAttribute("aria-label", ariaLabel);
+    row.style.top = `${index * ROW_HEIGHT}px`;
+    row.style.height = `${ROW_HEIGHT}px`;
+    this.rows.style.height = `${(index + 1) * ROW_HEIGHT}px`;
+    return row;
+  }
+}
+
+void collapseVariablesList(DebugVariable[] vars) {
+  for (DebugVariable v of vars) {
+    v.expanded = false;
+    if (v.children.length > 0) {
+      collapseVariablesList(v.children);
+    }
+  }
 }
 
 class DebugViewlet {
@@ -87,14 +165,49 @@ class DebugViewlet {
   ViewPane? welcome = null;
   HTMLElement? welcomeContent = null;
   ScrollbarDecor? welcomeDecor = null;
-  bool breakpointsActivated = true;
+  DebugTreeHost? varsTree = null;
+  DebugTreeHost? watchTree = null;
+  DebugTreeHost? stackTree = null;
+  DebugTreeHost? bpsTree = null;
+  Action? collapseVarsAction = null;
+  Action? collapseWatchAction = null;
+  Action? removeWatchAction = null;
+  Action? collapseStackAction = null;
+  Action? toggleBpsAction = null;
+  Action? removeBpsAction = null;
   bool sized = false;
   int width = 0;
   int height = 0;
+
   init(HTMLElement root, ViewContainer container) {
     this.root = root;
     this.container = container;
     root.classList.add("debug-viewlet");
+    root.classList.add("debug-pane");
+
+    DebugViewlet self = this;
+    onDidChangeState.event((DebugState st) => {
+      if (st != DebugState.Inactive && self.ux != DebugUx.Default) {
+        self.build(DebugUx.Default);
+      } else if (st == DebugState.Inactive && debugModel.configs.length == 0 && debugModel.breakpoints.length == 0 && debugModel.watches.length == 0) {
+        self.build(DebugUx.Simple);
+      } else {
+        self.renderAllTrees();
+      }
+    });
+    onDidChangeVariables.on(() => { self.renderVariables(); });
+    onDidChangeWatch.on(() => { self.renderWatch(); });
+    onDidChangeCallStack.on(() => { self.renderCallStack(); });
+    onDidChangeBreakpoints.on(() => { self.renderBreakpoints(); });
+    onDidChangeConfigs.on(() => {
+      bool wantDefault = debugModel.configs.length > 0 || debugModel.isActive();
+      DebugUx nextUx = if (wantDefault) { DebugUx.Default } else { DebugUx.Simple };
+      if (self.ux != nextUx) {
+        self.build(nextUx);
+      } else if (self.ux == DebugUx.Default) {
+        self.updateTitleActions();
+      }
+    });
   }
 
   ViewPane addPane(PaneView pv, string id, string name, string icon, int order, int weight) {
@@ -109,6 +222,7 @@ class DebugViewlet {
 
   void build(DebugUx ux) {
     if (this.ux == ux) {
+      this.renderAllTrees();
       return;
     }
     this.ux = ux;
@@ -118,6 +232,10 @@ class DebugViewlet {
     this.welcome = null;
     this.welcomeContent = null;
     this.welcomeDecor = null;
+    this.varsTree = null;
+    this.watchTree = null;
+    this.stackTree = null;
+    this.bpsTree = null;
     this.sized = false;
     PaneView pv = new PaneView(this.root);
     pv.setOrientation(false);
@@ -131,6 +249,7 @@ class DebugViewlet {
     if (this.width > 0) {
       this.layout(this.width, this.height);
     }
+    this.renderAllTrees();
   }
 
   void buildSimple(PaneView pv) {
@@ -174,62 +293,447 @@ class DebugViewlet {
 
   void buildDefault(PaneView pv) {
     ViewPane vars = this.addPane(pv, "workbench.debug.variablesView", "Variables", "variables-view-icon", 10, 40);
-    ViewPane watch = this.addPane(pv, "workbench.debug.watchExpressionsView", "Watch", "watch-view-icon", 20, 10);
-    ViewPane stack = this.addPane(pv, "workbench.debug.callStackView", "Call Stack", "callstack-view-icon", 30, 30);
+    ViewPane watch = this.addPane(pv, "workbench.debug.watchExpressionsView", "Watch", "watch-view-icon", 20, 15);
+    ViewPane stack = this.addPane(pv, "workbench.debug.callStackView", "Call Stack", "callstack-view-icon", 30, 25);
     ViewPane bps = this.addPane(pv, "workbench.debug.breakPointsView", "Breakpoints", "breakpoints-view-icon", 40, 20);
     this.renderTree(vars, TreeKind.Variables);
     this.renderTree(watch, TreeKind.Watch);
     this.renderTree(stack, TreeKind.CallStack);
     this.renderTree(bps, TreeKind.Breakpoints);
+
     DebugViewlet self = this;
-    Action collapse = new Action("workbench.debug.viewlet.action.collapseVariables", "Collapse All", "collapse-all", noop);
-    collapse.setEnabled(false);
-    vars.setActions([collapse], []);
-    Action addWatch = new Action("workbench.debug.viewlet.action.addWatchExpression", "Add Expression", "watch-expressions-add", noop);
-    Action collapseWatch = new Action("watch.collapse", "Collapse All", "collapse-all", noop);
-    collapseWatch.setEnabled(false);
-    Action removeWatch = new Action("workbench.debug.viewlet.action.removeAllWatchExpressions", "Remove All Expressions", "watch-expressions-remove-all", noop);
-    removeWatch.setEnabled(false);
-    watch.setActions([addWatch, collapseWatch, removeWatch], []);
-    Action collapseStack = new Action("callStack.collapse", "Collapse All", "collapse-all", noop);
-    collapseStack.setEnabled(false);
-    stack.setActions([collapseStack], []);
-    Action addFn = new Action("workbench.debug.viewlet.action.addFunctionBreakpointAction", "Add Function Breakpoint", "watch-expressions-add-function-breakpoint", () => {
-      notifyInfo("Function breakpoints need a debug adapter, and none is available.");
+
+    Action collapseVars = new Action("workbench.debug.viewlet.action.collapseVariables", "Collapse All", "collapse-all", () => {
+      for (DebugScope sc of debugModel.scopes) {
+        sc.expanded = false;
+        collapseVariablesList(sc.children);
+      }
+      self.renderVariables();
     });
-    Action toggle = new Action("workbench.debug.viewlet.action.toggleBreakpointsActivatedAction", "Toggle Activate Breakpoints", "breakpoints-activate", noop);
-    toggle.run = () => {
-      self.breakpointsActivated = !self.breakpointsActivated;
-      toggle.setChecked(!self.breakpointsActivated);
+    collapseVars.setEnabled(false);
+    this.collapseVarsAction = collapseVars;
+    vars.setActions([collapseVars], []);
+
+    Action addWatch = new Action("workbench.debug.viewlet.action.addWatchExpression", "Add Expression", "watch-expressions-add", () => {
+      executeCommand("workbench.debug.viewlet.action.addWatchExpression", null as JsValue);
+    });
+    Action collapseWatch = new Action("watch.collapse", "Collapse All", "collapse-all", () => {
+      for (WatchExpression w of debugModel.watches) {
+        w.expanded = false;
+        collapseVariablesList(w.children);
+      }
+      self.renderWatch();
+    });
+    collapseWatch.setEnabled(false);
+    this.collapseWatchAction = collapseWatch;
+    Action removeWatch = new Action("workbench.debug.viewlet.action.removeAllWatchExpressions", "Remove All Expressions", "watch-expressions-remove-all", () => {
+      debugModel.removeAllWatches();
+    });
+    removeWatch.setEnabled(false);
+    this.removeWatchAction = removeWatch;
+    watch.setActions([addWatch, collapseWatch, removeWatch], []);
+
+    Action collapseStack = new Action("callStack.collapse", "Collapse All", "collapse-all", () => {
+      for (DebugThread t of debugModel.threads) {
+        t.expanded = false;
+      }
+      self.renderCallStack();
+    });
+    collapseStack.setEnabled(false);
+    this.collapseStackAction = collapseStack;
+    stack.setActions([collapseStack], []);
+
+    Action addBp = new Action("workbench.debug.viewlet.action.addFunctionBreakpointAction", "Toggle Breakpoint at Current Line", "add", () => {
+      toggleBreakpointAtActiveLine();
+    });
+    Action toggleBps = new Action("workbench.debug.viewlet.action.toggleBreakpointsActivatedAction", "Toggle Activate Breakpoints", "breakpoints-activate", noop);
+    toggleBps.run = () => {
+      debugModel.setBreakpointsActivated(!debugModel.breakpointsActivated);
+      toggleBps.setChecked(!debugModel.breakpointsActivated);
     };
-    Action removeAll = new Action("workbench.debug.viewlet.action.removeAllBreakpoints", "Remove All Breakpoints", "breakpoints-remove-all", noop);
-    removeAll.setEnabled(false);
-    bps.setActions([addFn, toggle, removeAll], []);
+    toggleBps.setChecked(!debugModel.breakpointsActivated);
+    this.toggleBpsAction = toggleBps;
+    Action removeAllBps = new Action("workbench.debug.viewlet.action.removeAllBreakpoints", "Remove All Breakpoints", "breakpoints-remove-all", () => {
+      debugModel.removeAllBreakpoints();
+    });
+    removeAllBps.setEnabled(false);
+    this.removeBpsAction = removeAllBps;
+    bps.setActions([addBp, toggleBps, removeAllBps], []);
   }
 
   void renderTree(ViewPane p, TreeKind kind) {
     p.rendered = true;
     if (kind == TreeKind.Variables) {
       p.body.classList.add("debug-variables");
-      renderEmptyTree(p.body, "", "Debug Variables");
+      this.varsTree = new DebugTreeHost(p.body, "Debug Variables");
     } else if (kind == TreeKind.Watch) {
       p.body.classList.add("debug-watch");
-      renderEmptyTree(p.body, "", "Debug Watch Expressions");
+      this.watchTree = new DebugTreeHost(p.body, "Debug Watch Expressions");
     } else if (kind == TreeKind.CallStack) {
       p.body.classList.add("debug-call-stack");
-      renderEmptyTree(p.body, "", "Debug Call Stack");
+      this.stackTree = new DebugTreeHost(p.body, "Debug Call Stack");
     } else {
       p.body.classList.add("debug-breakpoints");
-      renderEmptyTree(p.body, "", "Breakpoints");
+      this.bpsTree = new DebugTreeHost(p.body, "Breakpoints");
     }
+  }
+
+  void renderAllTrees() {
+    if (this.ux != DebugUx.Default) {
+      return;
+    }
+    this.renderVariables();
+    this.renderWatch();
+    this.renderCallStack();
+    this.renderBreakpoints();
+  }
+
+  // ---- Variables tree ----------------------------------------------------------------
+
+  void renderVariables() {
+    DebugTreeHost? treeOpt = this.varsTree;
+    if (treeOpt == null) {
+      return;
+    }
+    DebugTreeHost tree = treeOpt;
+    tree.clear();
+    Action? collapseAct = this.collapseVarsAction;
+    if (collapseAct != null) {
+      collapseAct.setEnabled(debugModel.scopes.length > 0);
+    }
+    int[] rowIdx = [0];
+    DebugViewlet self = this;
+    for (DebugScope sc of debugModel.scopes) {
+      DebugScope scope = sc;
+      int idx = rowIdx[0];
+      rowIdx[0] = idx + 1;
+      HTMLElement row = tree.addRow(idx, 1, false, scope.name);
+      HTMLElement wrap = div(row, "debug-tree-row");
+      wrap.style.paddingLeft = "4px";
+      string twIcon = if (scope.expanded) { "codicon-chevron-down" } else { "codicon-chevron-right" };
+      div(wrap, "debug-twistie codicon " + twIcon);
+      span(wrap, "scope-label", scope.name);
+      row.addEventListener("click", (Event e) => {
+        e.stopPropagation();
+        self.toggleScope(scope);
+      });
+      if (scope.expanded) {
+        self.renderVariableChildren(tree, scope.children, 2, rowIdx, () => { self.renderVariables(); });
+      }
+    }
+  }
+
+  async void toggleScope(DebugScope scope) {
+    scope.expanded = !scope.expanded;
+    if (scope.expanded && !scope.loaded && scope.variablesReference > 0) {
+      scope.children = await expandVariable(scope.variablesReference);
+      scope.loaded = true;
+    }
+    this.renderVariables();
+  }
+
+  void renderVariableChildren(DebugTreeHost tree, DebugVariable[] vars, int level, int[] rowIdx, func()->void rerender) {
+    DebugViewlet self = this;
+    for (DebugVariable v of vars) {
+      DebugVariable item = v;
+      int idx = rowIdx[0];
+      rowIdx[0] = idx + 1;
+      bool expandable = item.variablesReference > 0;
+      HTMLElement row = tree.addRow(idx, level, false, item.name + ": " + item.value);
+      HTMLElement wrap = div(row, "debug-tree-row");
+      wrap.style.paddingLeft = `${4 + (level - 1) * 12}px`;
+      if (expandable) {
+        string twIcon = if (item.expanded) { "codicon-chevron-down" } else { "codicon-chevron-right" };
+        div(wrap, "debug-twistie codicon " + twIcon);
+      } else {
+        div(wrap, "debug-twistie");
+      }
+      HTMLElement exprEl = div(wrap, "expression");
+      span(exprEl, "name", item.name + ": ");
+      HTMLElement valEl = span(exprEl, valueClassForType(item.typeName), item.value);
+      valEl.title = item.value;
+      if (expandable) {
+        row.addEventListener("click", (Event e) => {
+          e.stopPropagation();
+          self.toggleVariable(item, rerender);
+        });
+      }
+      if (item.expanded && item.children.length > 0) {
+        self.renderVariableChildren(tree, item.children, level + 1, rowIdx, rerender);
+      }
+    }
+  }
+
+  async void toggleVariable(DebugVariable item, func()->void rerender) {
+    item.expanded = !item.expanded;
+    if (item.expanded && !item.loaded && item.variablesReference > 0) {
+      item.children = await expandVariable(item.variablesReference);
+      item.loaded = true;
+    }
+    rerender();
+  }
+
+  // ---- Watch expressions tree --------------------------------------------------------
+
+  void renderWatch() {
+    DebugTreeHost? treeOpt = this.watchTree;
+    if (treeOpt == null) {
+      return;
+    }
+    DebugTreeHost tree = treeOpt;
+    tree.clear();
+    bool hasWatches = debugModel.watches.length > 0;
+    Action? cw = this.collapseWatchAction;
+    if (cw != null) { cw.setEnabled(hasWatches); }
+    Action? rw = this.removeWatchAction;
+    if (rw != null) { rw.setEnabled(hasWatches); }
+
+    int[] rowIdx = [0];
+    DebugViewlet self = this;
+    for (WatchExpression w of debugModel.watches) {
+      WatchExpression watch = w;
+      int idx = rowIdx[0];
+      rowIdx[0] = idx + 1;
+      bool expandable = watch.variablesReference > 0;
+      HTMLElement row = tree.addRow(idx, 1, false, watch.expression + ": " + watch.value);
+      HTMLElement wrap = div(row, "debug-tree-row");
+      wrap.style.paddingLeft = "4px";
+      if (expandable) {
+        string twIcon = if (watch.expanded) { "codicon-chevron-down" } else { "codicon-chevron-right" };
+        div(wrap, "debug-twistie codicon " + twIcon);
+      } else {
+        div(wrap, "debug-twistie");
+      }
+      HTMLElement exprEl = div(wrap, "expression");
+      span(exprEl, "name", watch.expression + ": ");
+      string vcls = valueClassForType(watch.typeName);
+      if (watch.status == WatchStatus.Error) {
+        vcls = "value error";
+      } else if (watch.status == WatchStatus.Pending) {
+        vcls = "value unavailable";
+      }
+      HTMLElement valEl = span(exprEl, vcls, watch.value);
+      valEl.title = watch.value;
+
+      HTMLElement del = div(wrap, "row-delete-btn codicon codicon-close");
+      del.title = "Remove Expression";
+      del.addEventListener("click", (Event e) => {
+        e.stopPropagation();
+        debugModel.removeWatch(watch.id);
+      });
+
+      if (expandable) {
+        row.addEventListener("click", (Event e) => {
+          e.stopPropagation();
+          self.toggleWatch(watch);
+        });
+      }
+      if (watch.expanded && watch.children.length > 0) {
+        self.renderVariableChildren(tree, watch.children, 2, rowIdx, () => { self.renderWatch(); });
+      }
+    }
+  }
+
+  async void toggleWatch(WatchExpression watch) {
+    watch.expanded = !watch.expanded;
+    if (watch.expanded && !watch.loaded && watch.variablesReference > 0) {
+      watch.children = await expandVariable(watch.variablesReference);
+      watch.loaded = true;
+    }
+    this.renderWatch();
+  }
+
+  // ---- Call Stack tree ---------------------------------------------------------------
+
+  void renderCallStack() {
+    DebugTreeHost? treeOpt = this.stackTree;
+    if (treeOpt == null) {
+      return;
+    }
+    DebugTreeHost tree = treeOpt;
+    tree.clear();
+    Action? cs = this.collapseStackAction;
+    if (cs != null) { cs.setEnabled(debugModel.threads.length > 0); }
+
+    int rowIdx = 0;
+    StackFrame? focused = debugModel.focusedFrame;
+    DebugViewlet self = this;
+    for (DebugThread t of debugModel.threads) {
+      DebugThread thread = t;
+      HTMLElement tRow = tree.addRow(rowIdx, 1, false, thread.name);
+      rowIdx = rowIdx + 1;
+      HTMLElement wrap = div(tRow, "debug-tree-row");
+      wrap.style.paddingLeft = "4px";
+      string twIcon = if (thread.expanded) { "codicon-chevron-down" } else { "codicon-chevron-right" };
+      div(wrap, "debug-twistie codicon " + twIcon);
+      HTMLElement tBody = div(wrap, "callstack-thread");
+      span(tBody, "thread-name", thread.name);
+      string stateLabel = if (thread.stopped) { "PAUSED" } else { "RUNNING" };
+      span(tBody, "state-badge", stateLabel);
+      tRow.addEventListener("click", (Event e) => {
+        e.stopPropagation();
+        thread.expanded = !thread.expanded;
+        self.renderCallStack();
+      });
+
+      if (thread.expanded) {
+        for (StackFrame f of thread.frames) {
+          StackFrame frame = f;
+          bool isFocused = focused != null && focused.id == frame.id && focused.threadId == frame.threadId;
+          HTMLElement fRow = tree.addRow(rowIdx, 2, isFocused, frame.name + " " + frame.sourceName + ":" + frame.line);
+          rowIdx = rowIdx + 1;
+          HTMLElement fWrap = div(fRow, "debug-tree-row");
+          fWrap.style.paddingLeft = "22px";
+          HTMLElement fBody = div(fWrap, "stack-frame-row");
+          span(fBody, "frame-name", frame.name);
+          HTMLElement src = div(fBody, "frame-source");
+          span(src, "file-name", frame.sourceName);
+          span(src, "frame-line", `${frame.line}:${frame.column}`);
+          fRow.addEventListener("click", (Event e) => {
+            e.stopPropagation();
+            selectStackFrame(frame);
+          });
+        }
+      }
+    }
+  }
+
+  // ---- Breakpoints list --------------------------------------------------------------
+
+  void renderBreakpoints() {
+    DebugTreeHost? treeOpt = this.bpsTree;
+    if (treeOpt == null) {
+      return;
+    }
+    DebugTreeHost tree = treeOpt;
+    tree.clear();
+    bool hasBps = debugModel.breakpoints.length > 0;
+    Action? rb = this.removeBpsAction;
+    if (rb != null) { rb.setEnabled(hasBps); }
+    Action? tb = this.toggleBpsAction;
+    if (tb != null) { tb.setChecked(!debugModel.breakpointsActivated); }
+
+    int rowIdx = 0;
+    for (SourceBreakpoint bp of debugModel.breakpoints) {
+      SourceBreakpoint item = bp;
+      string fname = basename(item.path);
+      string relDir = if (workspace.folder.length > 0) { relativePath(workspace.folder, dirname(item.path)) } else { dirname(item.path) };
+      HTMLElement row = tree.addRow(rowIdx, 1, false, fname + ":" + item.line);
+      rowIdx = rowIdx + 1;
+      HTMLElement wrap = div(row, "debug-tree-row");
+      HTMLElement bpRow = div(wrap, "breakpoint-row");
+
+      HTMLInputElement cb = append(bpRow, el("input", "")) as JsValue as HTMLInputElement;
+      cb.type = "checkbox";
+      cb.checked = item.enabled;
+      cb.addEventListener("click", (Event e) => {
+        e.stopPropagation();
+      });
+      cb.addEventListener("change", (Event e) => {
+        e.stopPropagation();
+        debugModel.setBreakpointEnabled(item.id, cb.checked);
+      });
+
+      bool active = item.enabled && debugModel.breakpointsActivated;
+      string iconCls = "bp-icon codicon codicon-debug-breakpoint-unverified";
+      if (!active) {
+        iconCls = "bp-icon codicon codicon-debug-breakpoint-disabled disabled";
+      } else if (item.kind == BreakpointKind.Conditional) {
+        iconCls = "bp-icon codicon codicon-debug-breakpoint-conditional verified";
+      } else if (item.verified) {
+        iconCls = "bp-icon codicon codicon-debug-breakpoint verified";
+      }
+      span(bpRow, iconCls, "");
+      span(bpRow, "bp-name", fname);
+      string detail = if (item.condition.length > 0) { "when: " + item.condition } else { relDir };
+      span(bpRow, "bp-path", detail);
+      span(bpRow, "bp-line", "" + item.line);
+
+      HTMLElement del = div(bpRow, "row-delete-btn codicon codicon-close");
+      del.title = "Remove Breakpoint";
+      del.addEventListener("click", (Event e) => {
+        e.stopPropagation();
+        debugModel.removeBreakpoint(item.id);
+      });
+
+      row.addEventListener("click", (Event e) => {
+        e.stopPropagation();
+        OpenOptions opts = defaultOpenOptions();
+        opts.line = item.line;
+        opts.column = 1;
+        openFile(item.path, opts);
+      });
+    }
+  }
+
+  // ---- Title actions + Launch Config Picker ------------------------------------------
+
+  void registerStartPickerViewItem() {
+    actionViewItems.set(START_PICKER_ACTION_ID, (HTMLElement li) => {
+      HTMLElement box = div(li, "start-debug-action-item");
+      HTMLElement playBtn = append(box, el("a", "debug-start-btn action-label codicon codicon-debug-start"));
+      playBtn.setAttribute("role", "button");
+      playBtn.setAttribute("aria-label", "Start Debugging");
+      playBtn.title = "Start Debugging (F5)";
+      playBtn.tabIndex = 0;
+      playBtn.addEventListener("click", (Event e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        executeCommand("workbench.action.debug.start", null as JsValue);
+      });
+
+      HTMLSelectElement sel = append(box, el("select", "monaco-select-box debug-config-select")) as JsValue as HTMLSelectElement;
+      sel.setAttribute("aria-label", "Launch Configuration");
+      if (debugModel.configs.length == 0) {
+        HTMLElement opt = append(sel, el("option", ""));
+        opt.setAttribute("value", "-1");
+        opt.textContent = "Run Active File";
+      } else {
+        for (int i = 0; i < debugModel.configs.length; i++) {
+          LaunchConfig cfg = debugModel.configs[i];
+          HTMLElement opt = append(sel, el("option", ""));
+          opt.setAttribute("value", "" + i);
+          opt.textContent = cfg.name;
+        }
+      }
+      HTMLElement addOpt = append(sel, el("option", ""));
+      addOpt.setAttribute("value", "add");
+      addOpt.textContent = "Add Configuration...";
+      if (debugModel.configs.length > 0) {
+        sel.selectedIndex = debugModel.selectedConfigIndex;
+      }
+      sel.addEventListener("change", (Event e) => {
+        string val = sel.value;
+        if (val == "add") {
+          if (debugModel.configs.length > 0) {
+            sel.selectedIndex = debugModel.selectedConfigIndex;
+          } else {
+            sel.selectedIndex = 0;
+          }
+          executeCommand("workbench.action.debug.configure", null as JsValue);
+          return;
+        }
+        int parsedIdx = globalThis.parseInt(val, 10) as JsValue as int;
+        if (parsedIdx >= 0 && parsedIdx < debugModel.configs.length) {
+          debugModel.selectConfig(parsedIdx);
+        }
+      });
+    });
   }
 
   void updateTitleActions() {
     MenuEntry[] menu = [];
     Action[] actions = [];
     if (this.ux == DebugUx.Default) {
-      actions.push(new Action("workbench.action.debug.start", "Start Debugging", "debug-start", () => { executeCommand("workbench.action.debug.start", null as JsValue); }));
-      actions.push(new Action("workbench.action.debug.configure", "Open 'launch.json'", "debug-configure", () => { executeCommand("workbench.action.debug.configure", null as JsValue); }));
+      this.registerStartPickerViewItem();
+      Action picker = new Action(START_PICKER_ACTION_ID, "Start Debugging", "debug-start", () => {
+        executeCommand("workbench.action.debug.start", null as JsValue);
+      });
+      picker.cls = "start-debug-action-item";
+      actions.push(picker);
+      actions.push(new Action("workbench.action.debug.configure", "Open 'launch.json'", "debug-configure", () => {
+        executeCommand("workbench.action.debug.configure", null as JsValue);
+      }));
     }
     for (ViewPane p of this.panes) {
       ViewPane pane = p;
@@ -280,29 +784,65 @@ class DebugViewlet {
   }
 
   async void refresh() {
-    DebugUx ux = DebugUx.Simple;
-    if (workspace.folder.length > 0) {
-      string path = workspace.folder + "/.vscode/launch.json";
-      try {
-        JsValue st = await invoke("fs.stat", path as JsValue);
-        if (st.truthy()) {
-          string text = (await invoke("fs.readFile", path as JsValue)) as string;
-          Regex comments = new Regex("^\\s*//.*$", "gm");
-          Regex trailing = new Regex(",(\\s*[\\]}])", "g");
-          JsValue json = globalThis.JSON.parse(text.replace(comments, "").replace(trailing, "$1"));
-          JsValue configs = json.configurations;
-          if (configs.truthy() && (configs.length as JsValue as int) > 0) {
-            ux = DebugUx.Default;
-          }
-        }
-      } catch (auto e) {
-      }
-    }
+    bool hasConfigs = await debugModel.loadLaunchConfigs();
+    DebugUx ux = if (hasConfigs || debugModel.isActive() || debugModel.breakpoints.length > 0 || debugModel.watches.length > 0) {
+      DebugUx.Default
+    } else {
+      DebugUx.Simple
+    };
     this.build(ux);
   }
 }
 
+string defaultLaunchJsonTemplate() {
+  return "{\n"
+    + "  // Use IntelliSense to learn about possible attributes.\n"
+    + "  // Hover to view descriptions of existing attributes.\n"
+    + "  \"version\": \"0.2.0\",\n"
+    + "  \"configurations\": [\n"
+    + "    {\n"
+    + "      \"type\": \"node\",\n"
+    + "      \"request\": \"launch\",\n"
+    + "      \"name\": \"Launch Program\",\n"
+    + "      \"program\": \"${file}\",\n"
+    + "      \"cwd\": \"${workspaceFolder}\",\n"
+    + "      \"stopOnEntry\": false\n"
+    + "    }\n"
+    + "  ]\n"
+    + "}\n";
+}
+
+async void configureLaunchJson(DebugViewlet? viewlet) {
+  if (workspace.folder.length == 0) {
+    notifyInfo("Open a folder first to create a .vscode/launch.json file.");
+    return;
+  }
+  string vscodeDir = workspace.folder + "/.vscode";
+  string launchPath = vscodeDir + "/launch.json";
+  try {
+    JsValue st = await invoke("fs.stat", launchPath as JsValue);
+    if (!st.truthy()) {
+      await invoke("fs.mkdir", vscodeDir as JsValue);
+      await invoke("fs.writeFile", object { path: launchPath, content: defaultLaunchJsonTemplate() });
+    }
+    await debugModel.loadLaunchConfigs();
+    if (viewlet != null) {
+      DebugViewlet v = viewlet;
+      v.build(DebugUx.Default);
+    }
+    OpenOptions opts = defaultOpenOptions();
+    opts.preview = false;
+    opts.pinned = true;
+    openFile(launchPath, opts);
+  } catch (auto e) {
+    notifyError("Could not open or create launch.json.");
+  }
+}
+
 export void registerDebug() {
+  initDapTransport();
+  initDebugToolbar();
+
   ViewContainer? found = viewContainers.get(CONTAINER_ID);
   if (found == null) {
     return;
@@ -334,13 +874,93 @@ export void registerDebug() {
       v.refresh();
     }
   });
-  registerCommand("workbench.action.debug.run", "Run Without Debugging", "Debug", (JsValue a) => {
-    notifyInfo("No debug adapters are available, so nothing can be run or debugged yet.");
+
+  // ---- Debug Commands & Keybindings --------------------------------------------------
+
+  func()->void registerOverridingDebugCommands = () => {
+    registerCommand("workbench.action.debug.stop", "Stop Debugging", "Debug", (JsValue _a) => {
+      stopDebugging();
+    });
+    registerCommand("workbench.action.debug.restart", "Restart Debugging", "Debug", (JsValue _a) => {
+      restartDebugging();
+    });
+    registerCommand("debug.addConfiguration", "Add Configuration...", "Debug", (JsValue _a) => {
+      configureLaunchJson(viewlet);
+    });
+    registerCommand("editor.debug.action.toggleBreakpoint", "Toggle Breakpoint", "Debug", (JsValue a) => {
+      if (a.truthy() && a.path is string && typeof a.line == "number") {
+        string bpPath = a.path as string;
+        int bpLine = (a.line as float).floor().toInt();
+        if (bpPath.length > 0 && bpLine > 0) {
+          debugModel.toggleBreakpoint(bpPath, bpLine);
+          return;
+        }
+      }
+      toggleBreakpointAtActiveLine();
+    });
+  };
+
+  registerCommand("workbench.action.debug.start", "Start Debugging", "Debug", (JsValue _a) => {
+    if (debugModel.state == DebugState.Stopped) {
+      continueDebug();
+    } else {
+      startDebugging(null, false);
+    }
   });
-  registerCommand("workbench.action.debug.start", "Start Debugging", "Debug", (JsValue a) => {
-    notifyInfo("No debug adapters are available, so nothing can be run or debugged yet.");
+  registerCommand("workbench.action.debug.run", "Start Without Debugging", "Debug", (JsValue _a) => {
+    startDebugging(null, true);
   });
-  registerCommand("workbench.action.debug.configure", "Open 'launch.json'", "Debug", (JsValue a) => {
-    notifyInfo("Creating a launch.json needs a debug adapter, and none is available.");
+  registerCommand("workbench.action.debug.continue", "Continue", "Debug", (JsValue _a) => {
+    continueDebug();
   });
+  registerCommand("workbench.action.debug.pause", "Pause", "Debug", (JsValue _a) => {
+    pauseDebug();
+  });
+  registerCommand("workbench.action.debug.stepOver", "Step Over", "Debug", (JsValue _a) => {
+    stepOver();
+  });
+  registerCommand("workbench.action.debug.stepInto", "Step Into", "Debug", (JsValue _a) => {
+    stepInto();
+  });
+  registerCommand("workbench.action.debug.stepOut", "Step Out", "Debug", (JsValue _a) => {
+    stepOut();
+  });
+  registerCommand("workbench.action.debug.configure", "Open 'launch.json'", "Debug", (JsValue _a) => {
+    configureLaunchJson(viewlet);
+  });
+  registerCommand("workbench.debug.viewlet.action.addWatchExpression", "Add Watch Expression", "Debug", (JsValue _a) => {
+    InputBoxOptions opts = new InputBoxOptions();
+    opts.title = "Add Watch Expression";
+    opts.prompt = "Enter an expression to evaluate while debugging";
+    opts.placeholder = "e.g. x + 1";
+    showInputBox(opts, (string expr) => {
+      string trimmed = expr.trim();
+      if (trimmed.length > 0) {
+        WatchExpression w = debugModel.addWatch(trimmed);
+        if (debugModel.isActive()) {
+          evaluateWatch(w);
+        }
+      }
+    });
+  });
+  registerCommand("workbench.debug.viewlet.action.removeAllBreakpoints", "Remove All Breakpoints", "Debug", (JsValue _a) => {
+    debugModel.removeAllBreakpoints();
+  });
+
+  registerOverridingDebugCommands();
+  // Re-register after synchronous startup so real DAP handlers win over legacy stubs in editorCommands.lil
+  queueMicrotask(() => {
+    registerOverridingDebugCommands();
+  });
+
+  registerKeybinding("f5", "workbench.action.debug.start", "!inDebugMode");
+  registerKeybinding("f5", "workbench.action.debug.continue", "inDebugMode && debugState == 'stopped'");
+  registerKeybinding("ctrl+f5", "workbench.action.debug.run", "!inDebugMode");
+  registerKeybinding("f6", "workbench.action.debug.pause", "inDebugMode && debugState == 'running'");
+  registerKeybinding("shift+f5", "workbench.action.debug.stop", "inDebugMode");
+  registerKeybinding("cmd+shift+f5", "workbench.action.debug.restart", "inDebugMode");
+  registerKeybinding("f10", "workbench.action.debug.stepOver", "inDebugMode && debugState == 'stopped'");
+  registerKeybinding("f11", "workbench.action.debug.stepInto", "inDebugMode && debugState == 'stopped'");
+  registerKeybinding("shift+f11", "workbench.action.debug.stepOut", "inDebugMode && debugState == 'stopped'");
+  registerKeybinding("f9", "editor.debug.action.toggleBreakpoint", "");
 }

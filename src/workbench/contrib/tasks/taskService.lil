@@ -1,0 +1,752 @@
+// Renderer Task Service (vs/workbench/contrib/tasks/browser/abstractTaskService.ts):
+// Manages configured + auto-detected tasks, active executions, sequential/parallel `dependsOn`
+// prerequisites, variable resolution, live output streaming via `onTaskOutput`, live
+// `ProblemCollector` matching, and marker publishing into `services/markers.lil`.
+
+import { Emitter } from "vscode-base/src/common/event";
+import { newObject, setProp, objectKeys, toStr, toStringArray } from "vscode-base/src/common/js";
+import { invoke, onHost, hostPlatform } from "../../../base/host";
+import { setContextBool } from "../../../platform/commands";
+import { getValue } from "../../../platform/configuration";
+import { CodeEditor, TextModel, Position, Selection } from "../../../lib/monaco";
+import { workspace } from "../../services/workspace";
+import { activeFile, activeCodeEditor } from "../../services/editorService";
+import { Marker, setMarkers } from "../../services/markers";
+import { VariableContext, installVariableContextProvider, resolveVariables, resolveVariableArray, resolveVariableMap } from "../../services/variableResolver";
+import { ProblemMatcher, ProblemCollector, MatchedProblem, parseProblemMatchersFromJson, severityToMarkerSeverity } from "./problemMatcher";
+
+extern JsValue globalThis;
+
+export enum TaskGroupKind { None, Build, Test }
+export enum DependsOrder { Parallel, Sequence }
+export enum TaskOutputKind { Start, Output, Exit, Clear, Show }
+export enum TaskStateKind { Started, Exited, Terminated }
+
+export class TaskDefinition {
+  string label;
+  string type;
+  string command;
+  string[] args = [];
+  bool isShell = true;
+  TaskGroupKind group = TaskGroupKind.None;
+  bool isDefault = false;
+  JsValue problemMatcherRaw = null as JsValue;
+  string[] dependsOn = [];
+  DependsOrder dependsOrder = DependsOrder.Parallel;
+  string cwd = "";
+  Map<string, string> env = new Map();
+  bool isBackground = false;
+  bool clearOnRun = false;
+  string reveal = "always";
+  string detail = "";
+  string source = "";
+  bool configured = false;
+
+  init(string label, string type, string command) {
+    this.label = label;
+    this.type = type;
+    this.command = command;
+  }
+}
+
+export constructor TaskDefinition;
+
+export class TaskOutputEvent {
+  string channelName;
+  string taskId;
+  string label;
+  string stream;
+  string text;
+  TaskOutputKind kind;
+
+  init(string channelName, string taskId, string label, string stream, string text, TaskOutputKind kind) {
+    this.channelName = channelName;
+    this.taskId = taskId;
+    this.label = label;
+    this.stream = stream;
+    this.text = text;
+    this.kind = kind;
+  }
+}
+
+export constructor TaskOutputEvent;
+
+export class TaskStateEvent {
+  string taskId;
+  string label;
+  TaskStateKind kind;
+  int exitCode;
+  string signal;
+
+  init(string taskId, string label, TaskStateKind kind, int exitCode = 0, string signal = "") {
+    this.taskId = taskId;
+    this.label = label;
+    this.kind = kind;
+    this.exitCode = exitCode;
+    this.signal = signal;
+  }
+}
+
+export constructor TaskStateEvent;
+
+export class RunningTask {
+  string taskId;
+  TaskDefinition task;
+  string channelName;
+  int pid = 0;
+  float startedAt = 0.0;
+  ProblemCollector collector;
+  string[] owners = [];
+  string[] outputChunks = [];
+  bool exited = false;
+  bool terminated = false;
+  int exitCode = 0;
+  string signal = "";
+  (func(int)->void)[] exitWaiters = [];
+
+  init(string taskId, TaskDefinition task, string channelName, ProblemCollector collector, string[] owners) {
+    this.taskId = taskId;
+    this.task = task;
+    this.channelName = channelName;
+    this.collector = collector;
+    this.owners = owners;
+    this.startedAt = globalThis.Date.now() as JsValue as float;
+  }
+
+  void finish(int code, string sig) {
+    if (this.exited) {
+      return;
+    }
+    this.exited = true;
+    this.exitCode = code;
+    this.signal = sig;
+    (func(int)->void)[] waiters = this.exitWaiters;
+    this.exitWaiters = [];
+    for (int i = 0; i < waiters.length; i++) {
+      waiters[i](code);
+    }
+  }
+
+  Task<int> waitForExit() {
+    if (this.exited) {
+      return globalThis.Promise.resolve(this.exitCode) as Task<int>;
+    }
+    RunningTask self = this;
+    JsValue P = globalThis.Promise;
+    return new P((JsValue resolveFn, JsValue _reject) => {
+      self.exitWaiters.push((int code) => {
+        resolveFn(code as JsValue);
+      });
+    }) as Task<int>;
+  }
+}
+
+export constructor RunningTask;
+
+// ---- Module state (declared before functions that read them) ------------------------------
+
+export Emitter<TaskOutputEvent> onTaskOutput = new Emitter();
+export Emitter<TaskStateEvent> onDidTaskStateChange = new Emitter();
+
+bool serviceInitialized = false;
+int nextTaskSeq = 1;
+Map<string, RunningTask> activeTasks = new Map();
+TaskDefinition[] cachedConfigured = [];
+TaskDefinition[] cachedDetected = [];
+bool cachedHasTasksJson = false;
+string cachedTasksJsonPath = "";
+TaskDefinition? lastExecutedTask = null;
+Map<string, string> cachedHostEnv = new Map();
+// Tracks files with published task markers per marker owner ("task:" + owner) so stale
+// diagnostics from previous runs are cleared cleanly.
+Map<string, string[]> publishedResourcesByOwner = new Map();
+
+// ---- Workbench VariableContext integration ------------------------------------------------
+
+string extractEditorSelection(CodeEditor ce) {
+  Selection? selOpt = ce.getSelection();
+  TextModel? modelOpt = ce.getModel();
+  if (selOpt == null || modelOpt == null) {
+    return "";
+  }
+  Selection sel = selOpt;
+  TextModel model = modelOpt;
+  int sLine = sel.startLineNumber;
+  int sCol = sel.startColumn;
+  int eLine = sel.endLineNumber;
+  int eCol = sel.endColumn;
+  if (sLine == eLine && sCol == eCol) {
+    return "";
+  }
+  JsValue mv = model as JsValue;
+  if (mv.getValueInRange.truthy()) {
+    JsValue text = mv.getValueInRange(sel as JsValue);
+    if (text is string) {
+      return text;
+    }
+  }
+  if (sLine == eLine) {
+    string lineText = model.getLineContent(sLine);
+    return lineText.slice(sCol - 1, eCol - 1);
+  }
+  string[] out = [];
+  int totalLines = model.getLineCount();
+  int clampedEnd = if (eLine > totalLines) { totalLines } else { eLine };
+  for (int ln = sLine; ln <= clampedEnd; ln++) {
+    string content = model.getLineContent(ln);
+    if (ln == sLine) {
+      out.push(content.slice(sCol - 1));
+    } else if (ln == clampedEnd) {
+      out.push(content.slice(0, eCol - 1));
+    } else {
+      out.push(content);
+    }
+  }
+  return out.join(model.getEOL());
+}
+
+export VariableContext buildWorkbenchVariableContext() {
+  VariableContext ctx = new VariableContext();
+  ctx.workspaceFolder = workspace.folder;
+  ctx.cwd = workspace.folder;
+  ctx.userHome = workspace.home;
+  ctx.execInstallFolder = workspace.appRoot;
+  ctx.pathSeparator = if (hostPlatform() == "win32") { "\\" } else { "/" };
+
+  string currentFile = activeFile();
+  ctx.file = currentFile;
+  ctx.fileWorkspaceFolder = workspace.folder;
+
+  CodeEditor? ceOpt = activeCodeEditor();
+  if (ceOpt != null) {
+    CodeEditor ce = ceOpt;
+    Position? posOpt = ce.getPosition();
+    if (posOpt != null) {
+      Position pos = posOpt;
+      ctx.lineNumber = pos.lineNumber;
+      ctx.columnNumber = pos.column;
+    }
+    string selText = extractEditorSelection(ce);
+    if (selText.length > 0) {
+      ctx.selectedText = selText;
+      ctx.hasSelection = true;
+    }
+  }
+
+  ctx.env = cachedHostEnv;
+  ctx.configLookup = (string key) => {
+    JsValue v = getValue(key);
+    if (JS.strictEqual(v, null as JsValue) || JS.strictEqual(v, globalThis.undefined)) {
+      return null;
+    }
+    if (v is string) {
+      return v;
+    }
+    if (v is bool || v is float) {
+      return toStr(v);
+    }
+    return null;
+  };
+  return ctx;
+}
+
+async void loadHostEnv() {
+  try {
+    JsValue envObj = await invoke("tasks.env", null as JsValue);
+    if (envObj.truthy() && typeof envObj == "object") {
+      Map<string, string> next = new Map();
+      string[] keys = objectKeys(envObj);
+      for (int i = 0; i < keys.length; i++) {
+        string k = keys[i];
+        JsValue v = envObj[k];
+        if (v is string) {
+          next.set(k, v);
+        }
+      }
+      cachedHostEnv = next;
+    }
+  } catch (auto e) {
+  }
+}
+
+// ---- Markers publishing -------------------------------------------------------------------
+
+string markerOwnerKey(string owner) {
+  string clean = if (owner.length > 0) { owner } else { "external" };
+  return "task:" + clean;
+}
+
+void clearTaskMarkersForOwner(string owner) {
+  string fullOwner = markerOwnerKey(owner);
+  string[]? prev = publishedResourcesByOwner.get(fullOwner);
+  if (prev != null) {
+    string[] list = prev;
+    for (int i = 0; i < list.length; i++) {
+      setMarkers(fullOwner, list[i], []);
+    }
+    publishedResourcesByOwner.delete(fullOwner);
+  }
+}
+
+void publishCollectorMarkers(RunningTask rt) {
+  MatchedProblem[] all = rt.collector.problems;
+
+  // Group markers by fullOwner -> resource -> Marker[]
+  Map<string, Map<string, Marker[]>> grouped = new Map();
+  for (int i = 0; i < rt.owners.length; i++) {
+    string fullOwner = markerOwnerKey(rt.owners[i]);
+    if (!grouped.has(fullOwner)) {
+      grouped.set(fullOwner, new Map());
+    }
+  }
+
+  for (int i = 0; i < all.length; i++) {
+    MatchedProblem p = all[i];
+    string fullOwner = markerOwnerKey(p.owner);
+    Map<string, Marker[]>? byResOpt = grouped.get(fullOwner);
+    Map<string, Marker[]> byRes = if (byResOpt != null) { byResOpt } else { new Map() };
+    if (byResOpt == null) {
+      grouped.set(fullOwner, byRes);
+    }
+    Marker[]? listOpt = byRes.get(p.file);
+    Marker[] list = if (listOpt != null) { listOpt } else { [] };
+    if (listOpt == null) {
+      byRes.set(p.file, list);
+    }
+    Marker m = new Marker(
+      p.file,
+      fullOwner,
+      severityToMarkerSeverity(p.severity),
+      p.message,
+      p.line,
+      p.column,
+      p.endLine,
+      p.endColumn
+    );
+    m.source = if (p.source.length > 0) { p.source } else { p.owner };
+    m.code = p.code;
+    list.push(m);
+  }
+
+  // Publish current files and clear files from previous runs that now have 0 problems
+  for (string fullOwner, Map<string, Marker[]> byRes of grouped) {
+    string[]? prevOpt = publishedResourcesByOwner.get(fullOwner);
+    if (prevOpt != null) {
+      string[] prev = prevOpt;
+      for (int i = 0; i < prev.length; i++) {
+        if (!byRes.has(prev[i])) {
+          setMarkers(fullOwner, prev[i], []);
+        }
+      }
+    }
+    string[] activeResources = [];
+    for (string res, Marker[] markers of byRes) {
+      setMarkers(fullOwner, res, markers);
+      activeResources.push(res);
+    }
+    publishedResourcesByOwner.set(fullOwner, activeResources);
+  }
+}
+
+void updateTaskRunningContext() {
+  setContextBool("taskRunning", activeTasks.size > 0);
+}
+
+// ---- Deserializing detected tasks from main process ---------------------------------------
+
+TaskDefinition parseTaskDto(JsValue raw) {
+  string label = if (raw.label is string) { raw.label as string } else { "Task" };
+  string tType = if (raw.type is string) { raw.type as string } else { "shell" };
+  string cmd = if (raw.command is string) { raw.command as string } else { "" };
+  TaskDefinition td = new TaskDefinition(label, tType, cmd);
+  if (raw.args.truthy() && raw.args.isArray()) {
+    td.args = toStringArray(raw.args);
+  }
+  td.isShell = if (raw.isShell is bool) { raw.isShell as bool } else { tType != "process" };
+
+  JsValue grp = raw.group;
+  if (grp is string) {
+    string gs = grp.toLowerCase();
+    if (gs == "build") { td.group = TaskGroupKind.Build; }
+    else if (gs == "test") { td.group = TaskGroupKind.Test; }
+  } else if (grp.truthy() && typeof grp == "object") {
+    if (grp.kind is string) {
+      string gk = (grp.kind as string).toLowerCase();
+      if (gk == "build") { td.group = TaskGroupKind.Build; }
+      else if (gk == "test") { td.group = TaskGroupKind.Test; }
+    }
+    td.isDefault = grp.isDefault.truthy();
+  }
+
+  td.problemMatcherRaw = raw.problemMatcher;
+
+  JsValue deps = raw.dependsOn;
+  if (deps is string) {
+    string depStr = deps;
+    if (depStr.length > 0) {
+      td.dependsOn = [depStr];
+    }
+  } else if (deps.truthy() && deps.isArray()) {
+    td.dependsOn = toStringArray(deps);
+  }
+
+  if (raw.dependsOrder is string && (raw.dependsOrder as string).toLowerCase() == "sequence") {
+    td.dependsOrder = DependsOrder.Sequence;
+  }
+
+  JsValue opts = raw.options;
+  if (opts.truthy() && typeof opts == "object") {
+    if (opts.cwd is string) {
+      td.cwd = opts.cwd as string;
+    }
+    if (opts.env.truthy() && typeof opts.env == "object") {
+      string[] keys = objectKeys(opts.env);
+      for (int i = 0; i < keys.length; i++) {
+        string k = keys[i];
+        JsValue v = opts.env[k];
+        if (v is string) {
+          td.env.set(k, v);
+        }
+      }
+    }
+  }
+
+  JsValue pres = raw.presentation;
+  if (pres.truthy() && typeof pres == "object") {
+    td.clearOnRun = pres.clear.truthy();
+    if (pres.reveal is string) {
+      td.reveal = pres.reveal as string;
+    }
+  }
+
+  td.isBackground = raw.isBackground.truthy();
+  td.detail = if (raw.detail is string) { raw.detail as string } else { "" };
+  td.source = if (raw.source is string) { raw.source as string } else { "" };
+  td.configured = raw.configured.truthy();
+  return td;
+}
+
+// ---- Lifecycle & IPC listeners ------------------------------------------------------------
+
+export void initTaskService() {
+  if (serviceInitialized) {
+    return;
+  }
+  serviceInitialized = true;
+  installVariableContextProvider(buildWorkbenchVariableContext);
+  loadHostEnv();
+
+  onHost("tasks.output", (JsValue ev) => {
+    string taskId = if (ev.taskId is string) { ev.taskId as string } else { "" };
+    string stream = if (ev.stream is string) { ev.stream as string } else { "stdout" };
+    string text = if (ev.text is string) { ev.text as string } else { "" };
+    RunningTask? opt = activeTasks.get(taskId);
+    if (opt == null) {
+      return;
+    }
+    RunningTask rt = opt;
+    rt.outputChunks.push(text);
+    onTaskOutput.fire(new TaskOutputEvent(rt.channelName, taskId, rt.task.label, stream, text, TaskOutputKind.Output));
+    MatchedProblem[] found = rt.collector.processChunk(text);
+    if (found.length > 0) {
+      publishCollectorMarkers(rt);
+    }
+  });
+
+  onHost("tasks.exit", (JsValue ev) => {
+    string taskId = if (ev.taskId is string) { ev.taskId as string } else { "" };
+    int code = if (ev.code is float) { ev.code as JsValue as int } else { 0 };
+    string sig = if (ev.signal is string) { ev.signal as string } else { "" };
+    RunningTask? opt = activeTasks.get(taskId);
+    if (opt == null) {
+      return;
+    }
+    RunningTask rt = opt;
+    rt.collector.flush();
+    publishCollectorMarkers(rt);
+    activeTasks.delete(taskId);
+    updateTaskRunningContext();
+
+    string summary = if (rt.terminated) {
+      "\n *  Task '" + rt.task.label + "' was terminated.\n"
+    } else {
+      if (code == 0) {
+        "\n *  Task '" + rt.task.label + "' succeeded (exit code 0).\n"
+      } else {
+        "\n *  Task '" + rt.task.label + "' failed with exit code " + code + ".\n"
+      }
+    };
+    onTaskOutput.fire(new TaskOutputEvent(rt.channelName, taskId, rt.task.label, "stdout", summary, TaskOutputKind.Exit));
+    TaskStateKind stKind = if (rt.terminated) { TaskStateKind.Terminated } else { TaskStateKind.Exited };
+    onDidTaskStateChange.fire(new TaskStateEvent(taskId, rt.task.label, stKind, code, sig));
+    rt.finish(code, sig);
+  });
+}
+
+// ---- Public Task Service API --------------------------------------------------------------
+
+export async TaskDefinition[] detectTasks() {
+  initTaskService();
+  string folder = workspace.folder;
+  JsValue res = await invoke("tasks.detect", object { folder: folder });
+  TaskDefinition[] conf = [];
+  TaskDefinition[] det = [];
+  if (res.truthy() && typeof res == "object") {
+    cachedHasTasksJson = res.hasTasksJson.truthy();
+    cachedTasksJsonPath = if (res.tasksJsonPath is string) { res.tasksJsonPath as string } else { "" };
+    JsValue cList = res.configured;
+    if (cList.truthy() && cList.isArray()) {
+      int cn = cList.length as JsValue as int;
+      for (int i = 0; i < cn; i++) {
+        conf.push(parseTaskDto(cList[i]));
+      }
+    }
+    JsValue dList = res.detected;
+    if (dList.truthy() && dList.isArray()) {
+      int dn = dList.length as JsValue as int;
+      for (int i = 0; i < dn; i++) {
+        det.push(parseTaskDto(dList[i]));
+      }
+    }
+  }
+  cachedConfigured = conf;
+  cachedDetected = det;
+  TaskDefinition[] combined = [];
+  for (int i = 0; i < conf.length; i++) {
+    combined.push(conf[i]);
+  }
+  for (int i = 0; i < det.length; i++) {
+    combined.push(det[i]);
+  }
+  return combined;
+}
+
+export TaskDefinition[] getConfiguredTasks() {
+  return cachedConfigured.slice(0);
+}
+
+export TaskDefinition[] getDetectedTasks() {
+  return cachedDetected.slice(0);
+}
+
+export bool hasWorkspaceTasksJson() {
+  return cachedHasTasksJson;
+}
+
+export string workspaceTasksJsonPath() {
+  if (cachedTasksJsonPath.length > 0) {
+    return cachedTasksJsonPath;
+  }
+  if (workspace.folder.length > 0) {
+    return workspace.folder + "/.vscode/tasks.json";
+  }
+  return "";
+}
+
+export RunningTask[] getActiveTasks() {
+  RunningTask[] list = [];
+  for (string id, RunningTask rt of activeTasks) {
+    list.push(rt);
+  }
+  return list;
+}
+
+export TaskDefinition? getLastExecutedTask() {
+  return lastExecutedTask;
+}
+
+export TaskDefinition? findTaskByLabel(TaskDefinition[] tasks, string label) {
+  for (int i = 0; i < tasks.length; i++) {
+    if (tasks[i].label == label) {
+      return tasks[i];
+    }
+  }
+  return null;
+}
+
+JsValue envMapToJs(Map<string, string> env) {
+  JsValue obj = newObject();
+  for (string k, string v of env) {
+    setProp(obj, k, v as JsValue);
+  }
+  return obj;
+}
+
+async RunningTask? runSingleTaskInternal(TaskDefinition task, TaskDefinition[] allTasks, Map<string, bool> visiting) {
+  if (visiting.has(task.label)) {
+    return null;
+  }
+  visiting.set(task.label, true);
+
+  // Run `dependsOn` prerequisites first (parallel or sequential)
+  if (task.dependsOn.length > 0) {
+    if (task.dependsOrder == DependsOrder.Sequence) {
+      for (int i = 0; i < task.dependsOn.length; i++) {
+        TaskDefinition? dep = findTaskByLabel(allTasks, task.dependsOn[i]);
+        if (dep != null) {
+          RunningTask? depRun = await runSingleTaskInternal(dep, allTasks, visiting);
+          if (depRun != null) {
+            RunningTask dr = depRun;
+            int depCode = await dr.waitForExit();
+            if (depCode != 0) {
+              visiting.delete(task.label);
+              return null;
+            }
+          }
+        }
+      }
+    } else {
+      RunningTask[] depRuns = [];
+      for (int i = 0; i < task.dependsOn.length; i++) {
+        TaskDefinition? dep = findTaskByLabel(allTasks, task.dependsOn[i]);
+        if (dep != null) {
+          RunningTask? depRun = await runSingleTaskInternal(dep, allTasks, visiting);
+          if (depRun != null) {
+            depRuns.push(depRun);
+          }
+        }
+      }
+      for (int i = 0; i < depRuns.length; i++) {
+        int depCode = await depRuns[i].waitForExit();
+        if (depCode != 0) {
+          visiting.delete(task.label);
+          return null;
+        }
+      }
+    }
+  }
+
+  // Resolve variables for this execution
+  VariableContext ctx = buildWorkbenchVariableContext();
+  string rawCwd = if (task.cwd.length > 0) { task.cwd } else { workspace.folder };
+  string resolvedCwd = resolveVariables(rawCwd, ctx);
+  ctx.cwd = resolvedCwd;
+
+  // Compound task (dependsOn only, no command): done once prerequisites completed
+  if (task.command.length == 0) {
+    visiting.delete(task.label);
+    return null;
+  }
+
+  string resolvedCommand = resolveVariables(task.command, ctx);
+  string[] resolvedArgs = resolveVariableArray(task.args, ctx);
+  Map<string, string> resolvedEnv = resolveVariableMap(task.env, ctx);
+
+  // Build ProblemCollector for this task
+  ProblemMatcher[] matchers = parseProblemMatchersFromJson(task.problemMatcherRaw, resolvedCwd, ctx);
+  string[] owners = [];
+  for (int i = 0; i < matchers.length; i++) {
+    string ow = matchers[i].owner;
+    if (owners.indexOf(ow) < 0) {
+      owners.push(ow);
+    }
+  }
+  ProblemCollector collector = new ProblemCollector(matchers, resolvedCwd);
+  collector.onBackgroundBegin = (string owner) => {
+    clearTaskMarkersForOwner(owner);
+  };
+
+  int seq = nextTaskSeq;
+  nextTaskSeq = seq + 1;
+  string taskId = "task-" + seq;
+  string channelName = "Tasks - " + task.label;
+
+  RunningTask rt = new RunningTask(taskId, task, channelName, collector, owners);
+  activeTasks.set(taskId, rt);
+  updateTaskRunningContext();
+
+  // Clear stale markers for this task's owners at task start
+  for (int i = 0; i < owners.length; i++) {
+    clearTaskMarkersForOwner(owners[i]);
+  }
+
+  if (task.clearOnRun) {
+    onTaskOutput.fire(new TaskOutputEvent(channelName, taskId, task.label, "stdout", "", TaskOutputKind.Clear));
+  }
+  string banner = " *  Executing task: " + resolvedCommand + (if (resolvedArgs.length > 0) { " " + resolvedArgs.join(" ") } else { "" }) + "\n\n";
+  onTaskOutput.fire(new TaskOutputEvent(channelName, taskId, task.label, "stdout", banner, TaskOutputKind.Start));
+  onDidTaskStateChange.fire(new TaskStateEvent(taskId, task.label, TaskStateKind.Started));
+
+  JsValue res = await invoke("tasks.run", object {
+    taskId: taskId,
+    type: task.type,
+    command: resolvedCommand,
+    args: resolvedArgs as JsValue,
+    cwd: resolvedCwd,
+    env: envMapToJs(resolvedEnv),
+    isShell: task.isShell
+  });
+
+  if (!res.truthy() || !res.ok.truthy()) {
+    string err = if (res.truthy() && res.error is string) { res.error as string } else { "Failed to start task" };
+    onTaskOutput.fire(new TaskOutputEvent(channelName, taskId, task.label, "stderr", err + "\n", TaskOutputKind.Output));
+    activeTasks.delete(taskId);
+    updateTaskRunningContext();
+    onDidTaskStateChange.fire(new TaskStateEvent(taskId, task.label, TaskStateKind.Exited, 1, ""));
+    rt.finish(1, "");
+    visiting.delete(task.label);
+    return rt;
+  }
+
+  if (res.pid is float) {
+    rt.pid = res.pid as JsValue as int;
+  }
+  visiting.delete(task.label);
+  return rt;
+}
+
+export async RunningTask? runTask(TaskDefinition task) {
+  initTaskService();
+  lastExecutedTask = task;
+  TaskDefinition[] allTasks = [];
+  for (int i = 0; i < cachedConfigured.length; i++) {
+    allTasks.push(cachedConfigured[i]);
+  }
+  for (int i = 0; i < cachedDetected.length; i++) {
+    allTasks.push(cachedDetected[i]);
+  }
+  if (allTasks.length == 0 && task.dependsOn.length > 0) {
+    allTasks = await detectTasks();
+  }
+  Map<string, bool> visiting = new Map();
+  return await runSingleTaskInternal(task, allTasks, visiting);
+}
+
+export async RunningTask? runTaskByLabel(string label) {
+  TaskDefinition[] all = await detectTasks();
+  TaskDefinition? found = findTaskByLabel(all, label);
+  if (found == null) {
+    return null;
+  }
+  return await runTask(found);
+}
+
+export async RunningTask? rerunLastTask() {
+  TaskDefinition? last = lastExecutedTask;
+  if (last == null) {
+    return null;
+  }
+  return await runTask(last);
+}
+
+export async bool terminateRunningTask(string taskId) {
+  RunningTask? opt = activeTasks.get(taskId);
+  if (opt != null) {
+    RunningTask rt = opt;
+    rt.terminated = true;
+  }
+  JsValue res = await invoke("tasks.terminate", object { taskId: taskId });
+  return res.truthy() && res.ok.truthy();
+}
+
+export async int terminateAllTasks() {
+  RunningTask[] running = getActiveTasks();
+  int count = 0;
+  for (int i = 0; i < running.length; i++) {
+    bool ok = await terminateRunningTask(running[i].taskId);
+    if (ok) {
+      count = count + 1;
+    }
+  }
+  return count;
+}

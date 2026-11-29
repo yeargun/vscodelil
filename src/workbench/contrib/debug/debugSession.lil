@@ -1,0 +1,719 @@
+// Renderer Debug Session & DAP Client (vs/workbench/contrib/debug/browser/debugSession.ts + debugService.ts):
+// Speaks DAP over host IPC (`dap.start`, `dap.send`, `dap.stop`, `dap.message`) and drives
+// `debugModel`, editor navigation, breakpoint sync, variable expansion and watch evaluation.
+
+import { invoke, onHost } from "../../../base/host";
+import { setContext, setContextBool } from "../../../platform/commands";
+import { openFile, activeFile, activeCodeEditor, OpenOptions, defaultOpenOptions } from "../../services/editorService";
+import { workspace } from "../../services/workspace";
+import { notifyInfo, notifyError } from "../../services/notification";
+import { CodeEditor, Position } from "../../../lib/monaco";
+import { setTimeout, clearTimeout } from "vscode-base/src/browser/dom";
+import { toStr } from "vscode-base/src/common/js";
+import { basename } from "vscode-base/src/common/strings";
+import {
+  debugModel,
+  DebugState,
+  OutputCategory,
+  WatchStatus,
+  SourceBreakpoint,
+  StackFrame,
+  DebugThread,
+  DebugScope,
+  DebugVariable,
+  WatchExpression,
+  LaunchConfig,
+  resolveLaunchConfig,
+  onDidChangeBreakpoints,
+  onDidChangeWatch
+} from "./debugModel";
+
+extern JsValue globalThis;
+
+// ---- Helpers -------------------------------------------------------------------------
+
+int toIntSafe(JsValue v, int fallback) {
+  if (typeof v == "number") {
+    return (v as float).floor().toInt();
+  }
+  return fallback;
+}
+
+string toStrOr(JsValue v, string fallback) {
+  if (v is string) {
+    return v;
+  }
+  return fallback;
+}
+
+// ---- Pending DAP request tracking ----------------------------------------------------
+
+class PendingDapRequest {
+  int seq;
+  string command;
+  JsValue resolve;
+  int timer;
+  init(int seq, string command, JsValue resolve, int timer) {
+    this.seq = seq;
+    this.command = command;
+    this.resolve = resolve;
+    this.timer = timer;
+  }
+}
+
+bool transportInitialized = false;
+int nextSessionCounter = 1;
+int nextRequestSeq = 1;
+Map<int, PendingDapRequest> pendingRequests = new Map();
+LaunchConfig? lastLaunchedConfig = null;
+bool lastLaunchedNoDebug = false;
+bool suppressBpSync = false;
+
+void updateDebugContextKeys(DebugState st) {
+  bool active = st != DebugState.Inactive;
+  setContextBool("inDebugMode", active);
+  string name = match (st) {
+    DebugState.Inactive => "inactive",
+    DebugState.Initializing => "initializing",
+    DebugState.Running => "running",
+    DebugState.Stopped => "stopped"
+  };
+  setContext("debugState", name);
+}
+
+void resolveAllPending(string reason) {
+  PendingDapRequest[] list = [];
+  for (int k, PendingDapRequest p of pendingRequests) {
+    list.push(p);
+  }
+  pendingRequests = new Map();
+  for (PendingDapRequest p of list) {
+    if (p.timer >= 0) {
+      clearTimeout(p.timer);
+    }
+    try {
+      p.resolve(object { success: false, message: reason, body: object {} });
+    } catch (auto e) {
+    }
+  }
+}
+
+async void dispatchDapSend(string sid, int seq, string command, JsValue args) {
+  try {
+    JsValue sendRes = await invoke("dap.send", object {
+      sessionId: sid,
+      seq: seq,
+      command: command,
+      arguments: args
+    });
+    if (!sendRes.truthy() || !sendRes.ok.truthy()) {
+      PendingDapRequest? found = pendingRequests.get(seq);
+      if (found != null) {
+        pendingRequests.delete(seq);
+        clearTimeout(found.timer);
+        string err = if (sendRes.truthy()) { toStrOr(sendRes.error, "Failed to send DAP request") } else { "Failed to send DAP request" };
+        found.resolve(object { success: false, message: err, body: object {} });
+      }
+    }
+  } catch (auto err) {
+    PendingDapRequest? found = pendingRequests.get(seq);
+    if (found != null) {
+      pendingRequests.delete(seq);
+      clearTimeout(found.timer);
+      found.resolve(object { success: false, message: toStr(err as JsValue), body: object {} });
+    }
+  }
+}
+
+Task<JsValue> sendDapRequest(string command, JsValue args) {
+  string sid = debugModel.activeSessionId;
+  JsValue P = globalThis.Promise;
+  if (sid.length == 0) {
+    return P.resolve(object { success: false, message: "No active debug session", body: object {} }) as Task<JsValue>;
+  }
+  int seq = nextRequestSeq;
+  nextRequestSeq = seq + 1;
+  return new P((JsValue res, JsValue _rej) => {
+    int t = setTimeout(() => {
+      PendingDapRequest? found = pendingRequests.get(seq);
+      if (found != null) {
+        pendingRequests.delete(seq);
+        res(object { success: false, message: "DAP request timed out: " + command, body: object {} });
+      }
+    }, 15000);
+    pendingRequests.set(seq, new PendingDapRequest(seq, command, res, t));
+    dispatchDapSend(sid, seq, command, args);
+  }) as Task<JsValue>;
+}
+
+// ---- Breakpoint syncing --------------------------------------------------------------
+
+export async void syncBreakpointsForPath(string filePath) {
+  if (!debugModel.isActive() || filePath.length == 0) {
+    return;
+  }
+  JsValue[] bpsPayload = [];
+  if (debugModel.breakpointsActivated) {
+    SourceBreakpoint[] list = debugModel.breakpointsForPath(filePath);
+    for (SourceBreakpoint bp of list) {
+      if (bp.enabled) {
+        if (bp.condition.length > 0) {
+          bpsPayload.push(object { line: bp.line, condition: bp.condition });
+        } else {
+          bpsPayload.push(object { line: bp.line });
+        }
+      }
+    }
+  }
+  JsValue resp = await sendDapRequest("setBreakpoints", object {
+    source: object { path: filePath, name: basename(filePath) },
+    breakpoints: bpsPayload as JsValue
+  });
+  if (resp.truthy() && resp.success.truthy() && resp.body.truthy() && resp.body.breakpoints.truthy() && resp.body.breakpoints.isArray()) {
+    JsValue arr = resp.body.breakpoints;
+    int n = arr.length as JsValue as int;
+    bool[] verified = [];
+    int[] actualLines = [];
+    for (int i = 0; i < n; i++) {
+      JsValue b = arr[i];
+      verified.push(b.verified.truthy());
+      actualLines.push(toIntSafe(b.line, 0));
+    }
+    suppressBpSync = true;
+    debugModel.updateBreakpointsVerification(filePath, verified, actualLines);
+    suppressBpSync = false;
+  }
+}
+
+export async void syncAllBreakpoints() {
+  if (!debugModel.isActive()) {
+    return;
+  }
+  for (string p of debugModel.breakpointPaths()) {
+    await syncBreakpointsForPath(p);
+  }
+}
+
+// ---- Variable expansion & evaluation -------------------------------------------------
+
+export async DebugVariable[] expandVariable(int variablesReference) {
+  DebugVariable[] out = [];
+  if (variablesReference <= 0 || !debugModel.isActive()) {
+    return out;
+  }
+  JsValue resp = await sendDapRequest("variables", object {
+    variablesReference: variablesReference
+  });
+  if (!resp.truthy() || !resp.success.truthy() || !resp.body.truthy()) {
+    return out;
+  }
+  JsValue list = resp.body.variables;
+  if (list.truthy() && list.isArray()) {
+    int n = list.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue v = list[i];
+      string vname = toStrOr(v.name, "");
+      string vval = toStrOr(v.value, "");
+      string vtype = toStrOr(v.type, "");
+      int vref = toIntSafe(v.variablesReference, 0);
+      out.push(new DebugVariable(vname, vval, vtype, vref));
+    }
+  }
+  return out;
+}
+
+export async JsValue evaluateExpression(string expr) {
+  if (!debugModel.isActive()) {
+    return object { ok: false, error: "No active debug session" };
+  }
+  JsValue evalArgs = object {
+    expression: expr,
+    context: "repl"
+  };
+  StackFrame? frame = debugModel.focusedFrame;
+  if (frame != null) {
+    JS.set(evalArgs, "frameId", frame.id as JsValue);
+  }
+  JsValue resp = await sendDapRequest("evaluate", evalArgs);
+  if (!resp.truthy() || !resp.success.truthy()) {
+    string msg = if (resp.truthy()) { toStrOr(resp.message, "") } else { "" };
+    string err = if (msg.length > 0) { msg } else { "Evaluation failed" };
+    return object { ok: false, error: err };
+  }
+  JsValue body = resp.body;
+  string result = if (body.truthy()) { toStrOr(body.result, "") } else { "" };
+  string rtype = if (body.truthy()) { toStrOr(body.type, "") } else { "" };
+  int vref = if (body.truthy()) { toIntSafe(body.variablesReference, 0) } else { 0 };
+  return object {
+    ok: true,
+    result: result,
+    type: rtype,
+    variablesReference: vref
+  };
+}
+
+export async void evaluateWatch(WatchExpression w) {
+  if (!debugModel.isActive() || w.expression.length == 0) {
+    w.value = "not available";
+    w.typeName = "";
+    w.variablesReference = 0;
+    w.status = WatchStatus.Pending;
+    w.children = [];
+    w.loaded = false;
+    onDidChangeWatch.fire();
+    return;
+  }
+  JsValue evalArgs = object {
+    expression: w.expression,
+    context: "watch"
+  };
+  StackFrame? frame = debugModel.focusedFrame;
+  if (frame != null) {
+    JS.set(evalArgs, "frameId", frame.id as JsValue);
+  }
+  JsValue resp = await sendDapRequest("evaluate", evalArgs);
+  if (!resp.truthy() || !resp.success.truthy()) {
+    string msg = if (resp.truthy()) { toStrOr(resp.message, "") } else { "" };
+    w.value = if (msg.length > 0) { msg } else { "not available" };
+    w.typeName = "";
+    w.variablesReference = 0;
+    w.status = WatchStatus.Error;
+    w.children = [];
+    w.loaded = false;
+  } else {
+    JsValue body = resp.body;
+    w.value = if (body.truthy()) { toStrOr(body.result, "") } else { "" };
+    w.typeName = if (body.truthy()) { toStrOr(body.type, "") } else { "" };
+    w.variablesReference = if (body.truthy()) { toIntSafe(body.variablesReference, 0) } else { 0 };
+    w.status = WatchStatus.Evaluated;
+    w.children = [];
+    w.loaded = false;
+  }
+  onDidChangeWatch.fire();
+}
+
+export async void evaluateAllWatches() {
+  for (WatchExpression w of debugModel.watches) {
+    await evaluateWatch(w);
+  }
+}
+
+// ---- Stack frame selection & scopes --------------------------------------------------
+
+export async void selectStackFrame(StackFrame frame) {
+  debugModel.setFocusedFrame(frame);
+  if (frame.sourcePath.length > 0) {
+    OpenOptions opts = defaultOpenOptions();
+    opts.line = frame.line;
+    opts.column = frame.column;
+    opts.preserveFocus = true;
+    opts.preview = true;
+    openFile(frame.sourcePath, opts);
+  }
+  JsValue resp = await sendDapRequest("scopes", object { frameId: frame.id });
+  DebugScope[] scopes = [];
+  if (resp.truthy() && resp.success.truthy() && resp.body.truthy() && resp.body.scopes.truthy() && resp.body.scopes.isArray()) {
+    JsValue arr = resp.body.scopes;
+    int n = arr.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue s = arr[i];
+      string sname = toStrOr(s.name, "Scope");
+      int sref = toIntSafe(s.variablesReference, 0);
+      bool exp = s.expensive.truthy();
+      scopes.push(new DebugScope(sname, sref, exp));
+    }
+  }
+  // Auto-expand the first non-expensive scope (typically Local) so Variables shows values immediately
+  for (DebugScope sc of scopes) {
+    if (!sc.expensive && sc.variablesReference > 0) {
+      sc.expanded = true;
+      sc.children = await expandVariable(sc.variablesReference);
+      sc.loaded = true;
+      break;
+    }
+  }
+  debugModel.setScopes(scopes);
+  await evaluateAllWatches();
+}
+
+// ---- Incoming DAP events from main process -------------------------------------------
+
+async void onInitializedEvent() {
+  await syncAllBreakpoints();
+  await sendDapRequest("setExceptionBreakpoints", object { filters: [] as JsValue });
+  await sendDapRequest("configurationDone", object {});
+}
+
+async void onStoppedEvent(JsValue body) {
+  int threadId = if (body.truthy()) { toIntSafe(body.threadId, 1) } else { 1 };
+  string reason = if (body.truthy()) { toStrOr(body.reason, "pause") } else { "pause" };
+  string desc = if (body.truthy()) { toStrOr(body.description, "") } else { "" };
+  debugModel.activeThreadId = threadId;
+  debugModel.stopReason = if (desc.length > 0) { desc } else { reason };
+  debugModel.setState(DebugState.Stopped);
+  updateDebugContextKeys(DebugState.Stopped);
+
+  // Fetch threads
+  JsValue thResp = await sendDapRequest("threads", object {});
+  DebugThread[] threads = [];
+  if (thResp.truthy() && thResp.success.truthy() && thResp.body.truthy() && thResp.body.threads.truthy() && thResp.body.threads.isArray()) {
+    JsValue arr = thResp.body.threads;
+    int n = arr.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue t = arr[i];
+      threads.push(new DebugThread(toIntSafe(t.id, 1), toStrOr(t.name, "Thread")));
+    }
+  }
+  if (threads.length == 0) {
+    threads.push(new DebugThread(threadId, "Main Thread"));
+  }
+  debugModel.setThreads(threads);
+
+  // Fetch stack trace for stopped thread
+  JsValue stResp = await sendDapRequest("stackTrace", object {
+    threadId: threadId,
+    startFrame: 0,
+    levels: 40
+  });
+  StackFrame[] frames = [];
+  if (stResp.truthy() && stResp.success.truthy() && stResp.body.truthy() && stResp.body.stackFrames.truthy() && stResp.body.stackFrames.isArray()) {
+    JsValue arr = stResp.body.stackFrames;
+    int n = arr.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue f = arr[i];
+      int fid = toIntSafe(f.id, i + 1);
+      string fname = toStrOr(f.name, "(anonymous)");
+      string spath = "";
+      string sname = "";
+      if (f.source.truthy()) {
+        spath = toStrOr(f.source.path, "");
+        sname = toStrOr(f.source.name, if (spath.length > 0) { basename(spath) } else { "" });
+      }
+      int fline = toIntSafe(f.line, 1);
+      int fcol = toIntSafe(f.column, 1);
+      frames.push(new StackFrame(fid, fname, spath, sname, fline, fcol, threadId));
+    }
+  }
+  debugModel.setThreadFrames(threadId, frames, true, reason);
+  if (frames.length > 0) {
+    await selectStackFrame(frames[0]);
+  }
+}
+
+void onOutputEvent(JsValue body) {
+  if (!body.truthy()) {
+    return;
+  }
+  string text = toStrOr(body.output, "");
+  if (text.length == 0) {
+    return;
+  }
+  string catStr = toStrOr(body.category, "console").toLowerCase();
+  OutputCategory cat = OutputCategory.Console;
+  bool isErr = false;
+  if (catStr == "stdout") {
+    cat = OutputCategory.Stdout;
+  } else if (catStr == "stderr") {
+    cat = OutputCategory.Stderr;
+    isErr = true;
+  } else if (catStr == "important") {
+    cat = OutputCategory.Important;
+  }
+  string spath = "";
+  if (body.source.truthy()) {
+    spath = toStrOr(body.source.path, "");
+  }
+  int sline = toIntSafe(body.line, 0);
+  // Split multi-line stdout/stderr chunks into clean REPL rows while preserving blank lines minimally
+  string trimmed = text;
+  if (text.endsWith("\r\n")) {
+    trimmed = text.slice(0, text.length - 2);
+  } else if (text.endsWith("\n")) {
+    trimmed = text.slice(0, text.length - 1);
+  }
+  string[] lines = trimmed.split("\n");
+  for (string ln of lines) {
+    string clean = if (ln.endsWith("\r")) { ln.slice(0, ln.length - 1) } else { ln };
+    debugModel.addReplEntry(cat, clean, "", "", 0, spath, sline, isErr, false);
+  }
+}
+
+void handleDapMessage(JsValue payload) {
+  if (!payload.truthy()) {
+    return;
+  }
+  string sid = toStrOr(payload.sessionId, "");
+  if (sid.length == 0 || sid != debugModel.activeSessionId) {
+    return;
+  }
+  JsValue msg = payload.message;
+  if (!msg.truthy()) {
+    return;
+  }
+  string msgType = toStrOr(msg.type, "");
+  if (msgType == "response") {
+    int reqSeq = toIntSafe(msg.request_seq, -1);
+    PendingDapRequest? found = pendingRequests.get(reqSeq);
+    if (found != null) {
+      pendingRequests.delete(reqSeq);
+      clearTimeout(found.timer);
+      found.resolve(msg);
+    }
+    return;
+  }
+  if (msgType == "event") {
+    string evName = toStrOr(msg.event, "");
+    JsValue body = msg.body;
+    if (evName == "initialized") {
+      onInitializedEvent();
+    } else if (evName == "stopped") {
+      onStoppedEvent(body);
+    } else if (evName == "continued") {
+      debugModel.stopReason = "";
+      debugModel.clearExecutionState();
+      debugModel.setState(DebugState.Running);
+      updateDebugContextKeys(DebugState.Running);
+    } else if (evName == "output") {
+      onOutputEvent(body);
+    } else if (evName == "exited") {
+      int code = if (body.truthy()) { toIntSafe(body.exitCode, 0) } else { 0 };
+      debugModel.addReplEntry(OutputCategory.Important, "Process exited with code " + code, "", "", 0, "", 0, code != 0, false);
+    } else if (evName == "terminated") {
+      resolveAllPending("Debug session terminated");
+      debugModel.resetSessionState();
+      updateDebugContextKeys(DebugState.Inactive);
+    }
+  }
+}
+
+export void initDapTransport() {
+  if (transportInitialized) {
+    return;
+  }
+  transportInitialized = true;
+  updateDebugContextKeys(DebugState.Inactive);
+  onHost("dap.message", (JsValue payload) => {
+    handleDapMessage(payload);
+  });
+  onDidChangeBreakpoints.on(() => {
+    if (!suppressBpSync && debugModel.isActive()) {
+      syncAllBreakpoints();
+    }
+  });
+}
+
+// ---- Public session lifecycle & stepping API -----------------------------------------
+
+LaunchConfig? defaultConfigForActiveEditor() {
+  string file = activeFile();
+  if (file.length == 0) {
+    return null;
+  }
+  LaunchConfig cfg = new LaunchConfig("Run " + basename(file), "node", "launch", file);
+  cfg.cwd = workspace.folder;
+  return cfg;
+}
+
+export async bool startDebugging(LaunchConfig? cfg, bool noDebug = false) {
+  initDapTransport();
+  LaunchConfig? chosen = cfg;
+  if (chosen == null) {
+    chosen = debugModel.selectedConfig();
+  }
+  if (chosen == null) {
+    chosen = defaultConfigForActiveEditor();
+  }
+  if (chosen == null) {
+    notifyInfo("Open a file or create a .vscode/launch.json configuration to start debugging.");
+    return false;
+  }
+  LaunchConfig target = chosen;
+  lastLaunchedConfig = target;
+  lastLaunchedNoDebug = noDebug;
+
+  LaunchConfig resolved = resolveLaunchConfig(target, workspace.folder, activeFile());
+  bool runWithoutDebug = noDebug || resolved.noDebug;
+
+  if (debugModel.isActive()) {
+    await stopDebugging();
+  }
+
+  string sid = "dap-" + nextSessionCounter;
+  nextSessionCounter = nextSessionCounter + 1;
+
+  debugModel.activeSessionId = sid;
+  debugModel.activeSessionName = resolved.name;
+  debugModel.stopReason = "";
+  debugModel.setState(DebugState.Initializing);
+  updateDebugContextKeys(DebugState.Initializing);
+
+  string startBanner = if (runWithoutDebug) {
+    "Running '" + resolved.name + "'..."
+  } else {
+    "Debugging '" + resolved.name + "'..."
+  };
+  debugModel.addReplEntry(OutputCategory.Important, startBanner, "", "", 0, "", 0, false, false);
+
+  JsValue startRes = null as JsValue;
+  try {
+    startRes = await invoke("dap.start", object {
+      sessionId: sid,
+      type: resolved.typeName,
+      program: resolved.program,
+      args: resolved.args as JsValue,
+      cwd: resolved.cwd,
+      env: resolved.env,
+      runtimeExecutable: resolved.runtimeExecutable,
+      adapterCommand: resolved.adapterCommand,
+      adapterArgs: resolved.adapterArgs as JsValue,
+      stopOnEntry: resolved.stopOnEntry,
+      noDebug: runWithoutDebug
+    });
+  } catch (auto e) {
+    notifyError("Debug adapter failed to start: " + toStr(e as JsValue));
+    debugModel.resetSessionState();
+    updateDebugContextKeys(DebugState.Inactive);
+    return false;
+  }
+
+  if (!startRes.truthy() || !startRes.ok.truthy()) {
+    string errMsg = if (startRes.truthy() && startRes.error is string) {
+      startRes.error as string
+    } else {
+      "Debug adapter is unavailable in this environment."
+    };
+    notifyError(errMsg);
+    debugModel.addReplEntry(OutputCategory.Stderr, errMsg, "", "", 0, "", 0, true, false);
+    debugModel.resetSessionState();
+    updateDebugContextKeys(DebugState.Inactive);
+    return false;
+  }
+
+  JsValue initResp = await sendDapRequest("initialize", object {
+    clientID: "vscodelil",
+    clientName: "Code - LilScript",
+    adapterID: resolved.typeName,
+    pathFormat: "path",
+    linesStartAt1: true,
+    columnsStartAt1: true,
+    supportsVariableType: true,
+    supportsVariablePaging: false,
+    supportsRunInTerminalRequest: false
+  });
+  if (!initResp.truthy() || !initResp.success.truthy()) {
+    string msg = if (initResp.truthy()) { toStrOr(initResp.message, "") } else { "" };
+    string errMsg = if (msg.length > 0) { msg } else { "DAP initialize failed" };
+    notifyError(errMsg);
+    await stopDebugging();
+    return false;
+  }
+
+  await sendDapRequest("launch", object {
+    name: resolved.name,
+    type: resolved.typeName,
+    request: resolved.request,
+    program: resolved.program,
+    args: resolved.args as JsValue,
+    cwd: resolved.cwd,
+    stopOnEntry: resolved.stopOnEntry,
+    noDebug: runWithoutDebug,
+    env: resolved.env
+  });
+
+  if (debugModel.state == DebugState.Initializing) {
+    debugModel.setState(DebugState.Running);
+    updateDebugContextKeys(DebugState.Running);
+  }
+  return true;
+}
+
+export async bool stopDebugging() {
+  string sid = debugModel.activeSessionId;
+  if (sid.length == 0) {
+    debugModel.resetSessionState();
+    updateDebugContextKeys(DebugState.Inactive);
+    return true;
+  }
+  try {
+    await sendDapRequest("disconnect", object { restart: false, terminateDebuggee: true });
+  } catch (auto e) {
+  }
+  try {
+    await invoke("dap.stop", object { sessionId: sid });
+  } catch (auto e) {
+  }
+  resolveAllPending("Debug session stopped");
+  debugModel.resetSessionState();
+  updateDebugContextKeys(DebugState.Inactive);
+  return true;
+}
+
+export async bool restartDebugging() {
+  LaunchConfig? cfg = lastLaunchedConfig;
+  bool noDbg = lastLaunchedNoDebug;
+  await stopDebugging();
+  return await startDebugging(cfg, noDbg);
+}
+
+export async void continueDebug() {
+  if (debugModel.state != DebugState.Stopped) {
+    return;
+  }
+  int tid = if (debugModel.activeThreadId > 0) { debugModel.activeThreadId } else { 1 };
+  JsValue resp = await sendDapRequest("continue", object { threadId: tid });
+  if (resp.truthy() && resp.success.truthy()) {
+    debugModel.stopReason = "";
+    debugModel.clearExecutionState();
+    debugModel.setState(DebugState.Running);
+    updateDebugContextKeys(DebugState.Running);
+  }
+}
+
+export async void pauseDebug() {
+  if (debugModel.state != DebugState.Running) {
+    return;
+  }
+  int tid = if (debugModel.activeThreadId > 0) { debugModel.activeThreadId } else { 1 };
+  await sendDapRequest("pause", object { threadId: tid });
+}
+
+export async void stepOver() {
+  if (debugModel.state != DebugState.Stopped) {
+    return;
+  }
+  int tid = if (debugModel.activeThreadId > 0) { debugModel.activeThreadId } else { 1 };
+  await sendDapRequest("next", object { threadId: tid });
+}
+
+export async void stepInto() {
+  if (debugModel.state != DebugState.Stopped) {
+    return;
+  }
+  int tid = if (debugModel.activeThreadId > 0) { debugModel.activeThreadId } else { 1 };
+  await sendDapRequest("stepIn", object { threadId: tid });
+}
+
+export async void stepOut() {
+  if (debugModel.state != DebugState.Stopped) {
+    return;
+  }
+  int tid = if (debugModel.activeThreadId > 0) { debugModel.activeThreadId } else { 1 };
+  await sendDapRequest("stepOut", object { threadId: tid });
+}
+
+export void toggleBreakpointAtActiveLine() {
+  string file = activeFile();
+  if (file.length == 0) {
+    notifyInfo("Open a file in the editor to toggle a breakpoint.");
+    return;
+  }
+  int line = 1;
+  CodeEditor? ed = activeCodeEditor();
+  if (ed != null) {
+    Position? pos = ed.getPosition();
+    if (pos != null) {
+      line = pos.lineNumber;
+    }
+  }
+  debugModel.toggleBreakpoint(file, line);
+}

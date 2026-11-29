@@ -68,7 +68,7 @@ function compileWebEntry() {
   const outJs = join(webOut, "workbench.web.js");
   execFileSync(
     lilscript,
-    ["src/web/webEntry.lil", "--target", "js-module", "--profile", profile, "-o", outJs],
+    ["src/web/webEntry.lil", "--target", "js-module", "--retained-bytes", "1073741824", "--profile", profile, "-o", outJs],
     { cwd: root, stdio: "inherit" },
   );
   // Remove any compiler manifest file from out/web/ so only browser runtime assets remain.

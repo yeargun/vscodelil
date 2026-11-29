@@ -1,0 +1,1421 @@
+// 3-Way Merge Editor (vs/workbench/contrib/mergeEditor): opens as a CustomEditorInput
+// ("workbench.editor.mergeEditor") with side-by-side Incoming (Input 1) and Current (Input 2)
+// panes on top, a resizable splitter, and a live editable Result pane with synchronized
+// conflict highlights, per-conflict checkboxes/actions, conflict navigation, and Complete Merge.
+
+import {
+  HTMLElement,
+  HTMLInputElement,
+  HTMLTextAreaElement,
+  Event,
+  MouseEvent,
+  KeyboardEvent,
+  el,
+  div,
+  span,
+  append,
+  codicon,
+  clearNode,
+  toggleClass,
+  asMouse,
+  asKey,
+  asInput,
+  document
+} from "vscode-base/src/browser/dom";
+import { basename, relativePath } from "vscode-base/src/common/strings";
+import { toStr } from "vscode-base/src/common/js";
+import { readFile, writeFile } from "../../../base/host";
+import { registerCommand, executeCommand, setContextBool } from "../../../platform/commands";
+import { CustomEditorInput, OpenOptions, pinnedOptions, openCustomEditor, activeFile, notifyFileChanged } from "../../services/editorService";
+import { iconClassString, FILE } from "../../services/fileIcons";
+import { notifyInfo, notifyWarning, notifyError } from "../../services/notification";
+import { workspace } from "../../services/workspace";
+import { Repository, repository, git, GitResult, refresh as refreshScm } from "../../services/scm";
+import {
+  WordDiffResult,
+  MergeResult,
+  MergeRegion,
+  MergeRegionKind,
+  ConflictDocument,
+  ConflictHunk,
+  splitLinesFast,
+  detectEol,
+  computeWordDiff,
+  computeThreeWayMerge,
+  parseConflictMarkers
+} from "./lineDiff";
+
+// ---- enums & data model ---------------------------------------------------------------
+
+export enum ConflictChoice {
+  Unresolved,
+  Incoming,
+  Current,
+  BothIncomingFirst,
+  BothCurrentFirst,
+  Ignored,
+  Custom
+}
+
+enum SegmentKind {
+  Unchanged,
+  AutoIncoming,
+  AutoCurrent,
+  AutoBothSame,
+  Conflict
+}
+
+class MergeSegment {
+  SegmentKind kind;
+  int conflictIndex;         // -1 if not a conflict
+  ConflictChoice choice;
+  string[] baseLines;
+  string[] incomingLines;
+  string[] currentLines;
+  string[] autoResolved;
+  bool hasBase;
+  int incomingStartLine;     // 1-based inclusive
+  int incomingEndLine;       // 1-based exclusive
+  int currentStartLine;      // 1-based inclusive
+  int currentEndLine;        // 1-based exclusive
+  int resultStartLine = 1;   // 1-based inclusive, recomputed on result assembly
+  int resultEndLine = 1;     // 1-based exclusive
+
+  init(
+    SegmentKind kind,
+    int conflictIndex,
+    string[] baseLines,
+    string[] incomingLines,
+    string[] currentLines,
+    string[] autoResolved,
+    bool hasBase,
+    int incomingStartLine,
+    int incomingEndLine,
+    int currentStartLine,
+    int currentEndLine
+  ) {
+    this.kind = kind;
+    this.conflictIndex = conflictIndex;
+    this.choice = ConflictChoice.Unresolved;
+    this.baseLines = baseLines;
+    this.incomingLines = incomingLines;
+    this.currentLines = currentLines;
+    this.autoResolved = autoResolved;
+    this.hasBase = hasBase;
+    this.incomingStartLine = incomingStartLine;
+    this.incomingEndLine = incomingEndLine;
+    this.currentStartLine = currentStartLine;
+    this.currentEndLine = currentEndLine;
+  }
+
+  bool isConflict() {
+    return this.kind == SegmentKind.Conflict;
+  }
+
+  bool isHandled() {
+    return this.choice != ConflictChoice.Unresolved;
+  }
+
+  bool includesIncoming() {
+    return this.choice == ConflictChoice.Incoming ||
+           this.choice == ConflictChoice.BothIncomingFirst ||
+           this.choice == ConflictChoice.BothCurrentFirst;
+  }
+
+  bool includesCurrent() {
+    return this.choice == ConflictChoice.Current ||
+           this.choice == ConflictChoice.BothIncomingFirst ||
+           this.choice == ConflictChoice.BothCurrentFirst;
+  }
+}
+
+class MergeSession {
+  string key;
+  string outputPath;
+  string title;
+  string incomingLabel;
+  string currentLabel;
+  string baseLabel;
+  string eol;
+  bool hasBase;
+  MergeSegment[] segments = [];
+  int conflictCount = 0;
+
+  init(
+    string key,
+    string outputPath,
+    string title,
+    string incomingLabel,
+    string currentLabel,
+    string baseLabel,
+    string eol,
+    bool hasBase
+  ) {
+    this.key = key;
+    this.outputPath = outputPath;
+    this.title = title;
+    this.incomingLabel = incomingLabel;
+    this.currentLabel = currentLabel;
+    this.baseLabel = baseLabel;
+    this.eol = eol;
+    this.hasBase = hasBase;
+  }
+}
+
+// ---- module globals (declared before functions that read them) ------------------------
+
+class MergeRegistryState {
+  bool registered = false;
+  int anonCounter = 0;
+  Map<string, MergeEditorController> controllers = new Map();
+  MergeEditorController? active = null;
+}
+
+MergeRegistryState mergeRegistry = new MergeRegistryState();
+
+// ---- helpers --------------------------------------------------------------------------
+
+HTMLTextAreaElement asTextArea(HTMLElement e) {
+  return e as JsValue as HTMLTextAreaElement;
+}
+
+bool isStartMarkerLine(string line) {
+  if (!line.startsWith("<<<<<<<")) { return false; }
+  return line.length == 7 || line.charCodeAt(7) == 32 || line.charCodeAt(7) == 9;
+}
+
+bool isSepMarkerLine(string line) {
+  return line == "=======";
+}
+
+bool isEndMarkerLine(string line) {
+  if (!line.startsWith(">>>>>>>")) { return false; }
+  return line.length == 7 || line.charCodeAt(7) == 32 || line.charCodeAt(7) == 9;
+}
+
+// Exported helper so any workbench part (SCM, Explorer, Editor) can detect Git conflict files.
+export bool hasConflictMarkers(string text) {
+  if (text.indexOf("<<<<<<<") < 0 || text.indexOf("=======") < 0 || text.indexOf(">>>>>>>") < 0) {
+    return false;
+  }
+  string[] lines = splitLinesFast(text);
+  int state = 0;
+  for (int i = 0; i < lines.length; i++) {
+    string line = lines[i];
+    if (state == 0 && isStartMarkerLine(line)) {
+      state = 1;
+    } else if (state == 1 && isSepMarkerLine(line)) {
+      state = 2;
+    } else if (state == 2 && isEndMarkerLine(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void pushLines(string[] dst, string[] src) {
+  for (int i = 0; i < src.length; i++) {
+    dst.push(src[i]);
+  }
+}
+
+string[] sliceArray(string[] arr, int start0, int end0) {
+  string[] out = [];
+  for (int i = start0; i < end0; i++) {
+    out.push(arr[i]);
+  }
+  return out;
+}
+
+string formatDisplayPath(string path) {
+  if (path.length == 0) {
+    return "Untitled Merge";
+  }
+  if (workspace.folder.length > 0) {
+    string rel = relativePath(workspace.folder, path);
+    if (rel.length > 0 && rel != path) {
+      return rel;
+    }
+  }
+  return basename(path);
+}
+
+// Builds a MergeSession from a file containing Git conflict markers.
+MergeSession sessionFromConflictDocument(ConflictDocument doc, string outputPath) {
+  string title = if (outputPath.length > 0) { basename(outputPath) } else { "Merge Conflict" };
+  string key = if (outputPath.length > 0) { "file:" + outputPath } else { "anon:" + mergeRegistry.anonCounter };
+  MergeSession s = new MergeSession(
+    key,
+    outputPath,
+    title,
+    doc.incomingLabel,
+    doc.currentLabel,
+    doc.baseLabel,
+    doc.eol,
+    doc.hasBase
+  );
+
+  int curInc = 1;
+  int curCur = 1;
+  int curBase = 1;
+
+  for (int i = 0; i < doc.hunks.length; i++) {
+    ConflictHunk h = doc.hunks[i];
+    int gapLen = h.incomingStart - curInc;
+    if (gapLen > 0) {
+      string[] eq = sliceArray(doc.incomingLines, curInc - 1, h.incomingStart - 1);
+      s.segments.push(new MergeSegment(
+        SegmentKind.Unchanged,
+        -1,
+        eq,
+        eq,
+        eq,
+        eq,
+        true,
+        curInc,
+        h.incomingStart,
+        curCur,
+        h.currentStart
+      ));
+      curInc = h.incomingStart;
+      curCur = h.currentStart;
+      curBase = h.baseStart;
+    }
+
+    s.segments.push(new MergeSegment(
+      SegmentKind.Conflict,
+      s.conflictCount,
+      h.baseChunk,
+      h.incomingChunk,
+      h.currentChunk,
+      [],
+      h.hasBase,
+      h.incomingStart,
+      h.incomingEnd,
+      h.currentStart,
+      h.currentEnd
+    ));
+    s.conflictCount = s.conflictCount + 1;
+    curInc = h.incomingEnd;
+    curCur = h.currentEnd;
+    curBase = h.baseEnd;
+  }
+
+  int tailLen = doc.incomingLines.length + 1 - curInc;
+  if (tailLen > 0) {
+    string[] tail = sliceArray(doc.incomingLines, curInc - 1, doc.incomingLines.length);
+    s.segments.push(new MergeSegment(
+      SegmentKind.Unchanged,
+      -1,
+      tail,
+      tail,
+      tail,
+      tail,
+      true,
+      curInc,
+      doc.incomingLines.length + 1,
+      curCur,
+      doc.currentLines.length + 1
+    ));
+  }
+
+  return s;
+}
+
+// Builds a MergeSession from explicit 3-way (base, incoming, current) texts via computeThreeWayMerge.
+MergeSession sessionFromThreeWay(
+  string baseText,
+  string incomingText,
+  string currentText,
+  string outputPath,
+  string baseLabel,
+  string incomingLabel,
+  string currentLabel
+) {
+  mergeRegistry.anonCounter = mergeRegistry.anonCounter + 1;
+  string eol = detectEol(if (currentText.length > 0) { currentText } else { incomingText });
+  string[] baseLines = splitLinesFast(baseText);
+  string[] incomingLines = splitLinesFast(incomingText);
+  string[] currentLines = splitLinesFast(currentText);
+
+  // computeThreeWayMerge(base, ours=current, theirs=incoming)
+  MergeResult merged = computeThreeWayMerge(baseLines, currentLines, incomingLines);
+
+  string title = if (outputPath.length > 0) { basename(outputPath) } else { "3-Way Merge" };
+  string key = if (outputPath.length > 0) { "file:" + outputPath } else { "threeway:" + mergeRegistry.anonCounter };
+
+  MergeSession s = new MergeSession(
+    key,
+    outputPath,
+    title,
+    if (incomingLabel.length > 0) { incomingLabel } else { "Incoming" },
+    if (currentLabel.length > 0) { currentLabel } else { "Current" },
+    if (baseLabel.length > 0) { baseLabel } else { "Base" },
+    eol,
+    true
+  );
+
+  for (int i = 0; i < merged.regions.length; i++) {
+    MergeRegion reg = merged.regions[i];
+    if (reg.kind == MergeRegionKind.Unchanged) {
+      s.segments.push(new MergeSegment(
+        SegmentKind.Unchanged,
+        -1,
+        reg.baseLines,
+        reg.theirsLines,
+        reg.oursLines,
+        reg.resolvedLines,
+        true,
+        reg.theirsStart,
+        reg.theirsEnd,
+        reg.oursStart,
+        reg.oursEnd
+      ));
+    } else if (reg.kind == MergeRegionKind.TheirsOnly) {
+      s.segments.push(new MergeSegment(
+        SegmentKind.AutoIncoming,
+        -1,
+        reg.baseLines,
+        reg.theirsLines,
+        reg.oursLines,
+        reg.resolvedLines,
+        true,
+        reg.theirsStart,
+        reg.theirsEnd,
+        reg.oursStart,
+        reg.oursEnd
+      ));
+    } else if (reg.kind == MergeRegionKind.OursOnly) {
+      s.segments.push(new MergeSegment(
+        SegmentKind.AutoCurrent,
+        -1,
+        reg.baseLines,
+        reg.theirsLines,
+        reg.oursLines,
+        reg.resolvedLines,
+        true,
+        reg.theirsStart,
+        reg.theirsEnd,
+        reg.oursStart,
+        reg.oursEnd
+      ));
+    } else if (reg.kind == MergeRegionKind.BothSame) {
+      s.segments.push(new MergeSegment(
+        SegmentKind.AutoBothSame,
+        -1,
+        reg.baseLines,
+        reg.theirsLines,
+        reg.oursLines,
+        reg.resolvedLines,
+        true,
+        reg.theirsStart,
+        reg.theirsEnd,
+        reg.oursStart,
+        reg.oursEnd
+      ));
+    } else {
+      s.segments.push(new MergeSegment(
+        SegmentKind.Conflict,
+        s.conflictCount,
+        reg.baseLines,
+        reg.theirsLines,
+        reg.oursLines,
+        [],
+        true,
+        reg.theirsStart,
+        reg.theirsEnd,
+        reg.oursStart,
+        reg.oursEnd
+      ));
+      s.conflictCount = s.conflictCount + 1;
+    }
+  }
+
+  return s;
+}
+
+string[] linesForConflict(MergeSegment seg, string incLabel, string curLabel) {
+  string[] out = [];
+  if (seg.choice == ConflictChoice.Incoming) {
+    pushLines(out, seg.incomingLines);
+    return out;
+  }
+  if (seg.choice == ConflictChoice.Current) {
+    pushLines(out, seg.currentLines);
+    return out;
+  }
+  if (seg.choice == ConflictChoice.BothIncomingFirst) {
+    pushLines(out, seg.incomingLines);
+    pushLines(out, seg.currentLines);
+    return out;
+  }
+  if (seg.choice == ConflictChoice.BothCurrentFirst) {
+    pushLines(out, seg.currentLines);
+    pushLines(out, seg.incomingLines);
+    return out;
+  }
+  if (seg.choice == ConflictChoice.Ignored) {
+    if (seg.hasBase) {
+      pushLines(out, seg.baseLines);
+    }
+    return out;
+  }
+  // Unresolved: emit standard conflict markers in result so the user sees exact conflict bounds.
+  out.push("<<<<<<< " + curLabel);
+  pushLines(out, seg.currentLines);
+  out.push("=======");
+  pushLines(out, seg.incomingLines);
+  out.push(">>>>>>> " + incLabel);
+  return out;
+}
+
+// Renders a single line with intra-line word-diff highlight spans safely (textContent only).
+void appendHighlightedCodeLine(HTMLElement codeEl, string text, int[] spanStarts, int[] spanEnds, string highlightCls) {
+  if (text.length == 0) {
+    codeEl.textContent = " ";
+    return;
+  }
+  if (spanStarts.length == 0) {
+    codeEl.textContent = text;
+    return;
+  }
+  int cursor = 0;
+  for (int i = 0; i < spanStarts.length; i++) {
+    int s = spanStarts[i];
+    int e = spanEnds[i];
+    if (s > cursor) {
+      span(codeEl, "", text.slice(cursor, s));
+    }
+    if (e > s) {
+      span(codeEl, highlightCls, text.slice(s, e));
+    }
+    if (e > cursor) {
+      cursor = e;
+    }
+  }
+  if (cursor < text.length) {
+    span(codeEl, "", text.slice(cursor));
+  }
+}
+
+// ---- MergeEditorController ------------------------------------------------------------
+
+class MergeEditorController {
+  MergeSession session;
+  HTMLElement hostEl;
+  HTMLElement rootEl;
+  HTMLElement badgeEl;
+  HTMLElement resultBadgeEl;
+  HTMLElement incomingBodyEl;
+  HTMLElement currentBodyEl;
+  HTMLElement inputsRowEl;
+  HTMLElement resultPaneEl;
+  HTMLElement resultGutterEl;
+  HTMLElement resultBackdropEl;
+  HTMLTextAreaElement resultTextarea;
+  HTMLElement completeBtnEl;
+
+  HTMLElement[] incomingBlockEls = [];
+  HTMLElement[] currentBlockEls = [];
+
+  int activeConflictIndex = 0;
+  float topRatio = 0.52;
+  bool syncingScroll = false;
+  bool manualResultEdit = false;
+  bool confirmUnresolved = false;
+  bool disposed = false;
+
+  init(MergeSession session, HTMLElement container) {
+    this.session = session;
+    this.hostEl = container;
+    this.rootEl = div(container, "merge-editor vscodelil-merge-editor");
+    this.rootEl.tabIndex = 0;
+
+    // 1. Top toolbar
+    HTMLElement toolbar = div(this.rootEl, "merge-editor-toolbar");
+    HTMLElement leftBar = div(toolbar, "merge-editor-toolbar-left");
+    HTMLElement iconEl = span(leftBar, "merge-editor-file-icon " + iconClassString(session.outputPath, FILE), "");
+    iconEl.setAttribute("aria-hidden", "true");
+    span(leftBar, "merge-editor-file-title", session.title);
+    if (session.outputPath.length > 0) {
+      span(leftBar, "merge-editor-file-path", formatDisplayPath(session.outputPath));
+    }
+    this.badgeEl = span(leftBar, "merge-editor-conflict-badge", "");
+
+    HTMLElement rightBar = div(toolbar, "merge-editor-toolbar-actions");
+    MergeEditorController self = this;
+
+    this.addToolbarIconBtn(rightBar, "arrow-up", "Previous Conflict (Shift+F7)", () => { self.navigateConflict(-1); });
+    this.addToolbarIconBtn(rightBar, "arrow-down", "Next Conflict (F7)", () => { self.navigateConflict(1); });
+    div(rightBar, "merge-editor-toolbar-sep");
+    this.addToolbarBtn(rightBar, "Accept All Incoming", "Accept all incoming changes", "merge-btn-secondary", () => { self.acceptAllIncoming(); });
+    this.addToolbarBtn(rightBar, "Accept All Current", "Accept all current changes", "merge-btn-secondary", () => { self.acceptAllCurrent(); });
+    this.addToolbarBtn(rightBar, "Reset Result", "Reset all conflict resolutions", "merge-btn-secondary", () => { self.resetResult(); });
+    this.completeBtnEl = this.addToolbarBtn(rightBar, "Complete Merge", "Write merged output to disk", "merge-btn-primary", () => { self.completeMerge(); });
+
+    // 2. Main vertical split container
+    HTMLElement bodyEl = div(this.rootEl, "merge-editor-body");
+
+    // Top half: side-by-side Incoming (Input 1) and Current (Input 2)
+    this.inputsRowEl = div(bodyEl, "merge-editor-inputs");
+
+    // Left pane: Incoming (Input 1)
+    HTMLElement incView = div(this.inputsRowEl, "code-view input i1");
+    HTMLElement incHeader = div(incView, "header merge-header-incoming");
+    span(incHeader, "title", "Incoming");
+    span(incHeader, "description", session.incomingLabel);
+    span(incHeader, "detail", this.countChangesLabel(true));
+    HTMLElement incHeaderActions = span(incHeader, "toolbar", "");
+    HTMLElement incAllLink = append(incHeaderActions, el("button", "merge-header-action"));
+    incAllLink.textContent = "Accept All Incoming";
+    incAllLink.addEventListener("click", (Event e) => { self.acceptAllIncoming(); });
+    this.incomingBodyEl = div(incView, "merge-pane-scroll");
+
+    // Right pane: Current (Input 2)
+    HTMLElement curView = div(this.inputsRowEl, "code-view input i2");
+    HTMLElement curHeader = div(curView, "header merge-header-current");
+    span(curHeader, "title", "Current");
+    span(curHeader, "description", session.currentLabel);
+    span(curHeader, "detail", this.countChangesLabel(false));
+    HTMLElement curHeaderActions = span(curHeader, "toolbar", "");
+    HTMLElement curAllLink = append(curHeaderActions, el("button", "merge-header-action"));
+    curAllLink.textContent = "Accept All Current";
+    curAllLink.addEventListener("click", (Event e) => { self.acceptAllCurrent(); });
+    this.currentBodyEl = div(curView, "merge-pane-scroll");
+
+    // Resizable horizontal sash
+    HTMLElement sashEl = div(bodyEl, "merge-editor-sash");
+    sashEl.title = "Drag to resize";
+    this.installSashResize(sashEl, bodyEl);
+
+    // Bottom half: Result pane
+    this.resultPaneEl = div(bodyEl, "code-view result");
+    HTMLElement resHeader = div(this.resultPaneEl, "header merge-header-result");
+    span(resHeader, "title", "Result");
+    span(resHeader, "description", formatDisplayPath(session.outputPath));
+    this.resultBadgeEl = span(resHeader, "detail merge-result-status", "");
+
+    HTMLElement resEditorWrap = div(this.resultPaneEl, "merge-result-editor-wrap");
+    this.resultGutterEl = div(resEditorWrap, "merge-result-gutter");
+    HTMLElement resTextStage = div(resEditorWrap, "merge-result-stage");
+    this.resultBackdropEl = div(resTextStage, "merge-result-backdrop");
+    HTMLElement taRaw = append(resTextStage, el("textarea", "merge-result-textarea"));
+    taRaw.setAttribute("spellcheck", "false");
+    taRaw.setAttribute("wrap", "off");
+    taRaw.setAttribute("aria-label", "Merge Result Editor");
+    this.resultTextarea = asTextArea(taRaw);
+
+    this.applySplitRatio();
+    this.installScrollSync();
+    this.installResultEditorListeners();
+    this.installKeyboardShortcuts();
+    this.renderAll();
+
+    if (this.session.conflictCount > 0) {
+      this.focusConflict(0, false);
+    }
+  }
+
+  string countChangesLabel(bool isIncoming) {
+    int n = 0;
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      if (seg.kind == SegmentKind.Conflict) {
+        n = n + 1;
+      } else if (isIncoming && (seg.kind == SegmentKind.AutoIncoming || seg.kind == SegmentKind.AutoBothSame)) {
+        n = n + 1;
+      } else if (!isIncoming && (seg.kind == SegmentKind.AutoCurrent || seg.kind == SegmentKind.AutoBothSame)) {
+        n = n + 1;
+      }
+    }
+    return if (n == 1) { "1 change" } else { `${n} changes` };
+  }
+
+  HTMLElement addToolbarBtn(HTMLElement parent, string label, string tooltip, string cls, func()->void onClick) {
+    HTMLElement btn = append(parent, el("button", "merge-toolbar-btn " + cls));
+    btn.textContent = label;
+    btn.title = tooltip;
+    btn.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      onClick();
+    });
+    return btn;
+  }
+
+  HTMLElement addToolbarIconBtn(HTMLElement parent, string iconName, string tooltip, func()->void onClick) {
+    HTMLElement btn = append(parent, el("button", "merge-toolbar-icon-btn"));
+    codicon(btn, iconName);
+    btn.title = tooltip;
+    btn.setAttribute("aria-label", tooltip);
+    btn.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      onClick();
+    });
+    return btn;
+  }
+
+  void applySplitRatio() {
+    int topPct = (this.topRatio * 100.0) as JsValue as int;
+    if (topPct < 20) { topPct = 20; }
+    if (topPct > 80) { topPct = 80; }
+    this.inputsRowEl.style.flex = `0 0 ${topPct}%`;
+    this.resultPaneEl.style.flex = "1 1 0%";
+  }
+
+  void installSashResize(HTMLElement sashEl, HTMLElement bodyEl) {
+    MergeEditorController self = this;
+    sashEl.addEventListener("mousedown", (Event ev) => {
+      MouseEvent me = asMouse(ev);
+      me.preventDefault();
+      sashEl.classList.add("active");
+      func(Event)->void onMove = (Event mv) => {
+        MouseEvent m = asMouse(mv);
+        float h = bodyEl.getBoundingClientRect().height;
+        float top = bodyEl.getBoundingClientRect().top;
+        if (h > 40.0) {
+          float ratio = (m.clientY - top) / h;
+          if (ratio < 0.2) { ratio = 0.2; }
+          if (ratio > 0.8) { ratio = 0.8; }
+          self.topRatio = ratio;
+          self.applySplitRatio();
+        }
+      };
+      func(Event)->void onUp = (Event uv) => {
+        sashEl.classList.remove("active");
+        document.removeEventListener("mousemove", onMove, false);
+        document.removeEventListener("mouseup", onUp, false);
+      };
+      document.addEventListener("mousemove", onMove, false);
+      document.addEventListener("mouseup", onUp, false);
+    });
+  }
+
+  void installScrollSync() {
+    MergeEditorController self = this;
+    this.incomingBodyEl.addEventListener("scroll", (Event e) => {
+      if (self.syncingScroll) { return; }
+      self.syncingScroll = true;
+      self.currentBodyEl.scrollTop = self.incomingBodyEl.scrollTop;
+      self.currentBodyEl.scrollLeft = self.incomingBodyEl.scrollLeft;
+      self.syncingScroll = false;
+    });
+    this.currentBodyEl.addEventListener("scroll", (Event e) => {
+      if (self.syncingScroll) { return; }
+      self.syncingScroll = true;
+      self.incomingBodyEl.scrollTop = self.currentBodyEl.scrollTop;
+      self.incomingBodyEl.scrollLeft = self.currentBodyEl.scrollLeft;
+      self.syncingScroll = false;
+    });
+  }
+
+  void installResultEditorListeners() {
+    MergeEditorController self = this;
+    this.resultTextarea.addEventListener("scroll", (Event e) => {
+      float st = self.resultTextarea.scrollTop;
+      float sl = self.resultTextarea.scrollLeft;
+      self.resultGutterEl.scrollTop = st;
+      self.resultBackdropEl.scrollTop = st;
+      self.resultBackdropEl.scrollLeft = sl;
+    });
+    this.resultTextarea.addEventListener("input", (Event e) => {
+      self.manualResultEdit = true;
+      self.confirmUnresolved = false;
+      self.renderResultOverlayFromText(self.resultTextarea.value);
+      self.updateConflictCounts();
+    });
+  }
+
+  void installKeyboardShortcuts() {
+    MergeEditorController self = this;
+    this.rootEl.addEventListener("keydown", (Event ev) => {
+      KeyboardEvent ke = asKey(ev);
+      if (ke.code == "F7") {
+        ke.preventDefault();
+        if (ke.shiftKey) {
+          self.navigateConflict(-1);
+        } else {
+          self.navigateConflict(1);
+        }
+      } else if (ke.code == "F5" && ke.altKey) {
+        ke.preventDefault();
+        if (ke.shiftKey) {
+          self.navigateConflict(-1);
+        } else {
+          self.navigateConflict(1);
+        }
+      }
+    });
+  }
+
+  // ---- state updates & rendering ------------------------------------------------------
+
+  int remainingConflicts() {
+    if (this.manualResultEdit) {
+      string text = this.resultTextarea.value;
+      if (!hasConflictMarkers(text)) {
+        return 0;
+      }
+      ConflictDocument parsed = parseConflictMarkers(text);
+      return parsed.hunks.length;
+    }
+    int rem = 0;
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      if (seg.isConflict() && !seg.isHandled()) {
+        rem = rem + 1;
+      }
+    }
+    return rem;
+  }
+
+  void updateConflictCounts() {
+    int rem = this.remainingConflicts();
+    int total = this.session.conflictCount;
+    string label = `${rem} Conflicts Remaining`;
+    if (rem == 0) {
+      label = "All Conflicts Resolved";
+    } else if (rem == 1) {
+      label = "1 Conflict Remaining";
+    }
+    this.badgeEl.textContent = label;
+    toggleClass(this.badgeEl, "resolved", rem == 0);
+    toggleClass(this.badgeEl, "unresolved", rem > 0);
+
+    string resSummary = `${rem} of ${total} conflicts remaining`;
+    if (total == 0) {
+      resSummary = "No conflicts";
+    } else if (rem == 0) {
+      resSummary = `0 of ${total} conflicts remaining`;
+    }
+    this.resultBadgeEl.textContent = resSummary;
+    toggleClass(this.resultBadgeEl, "resolved", rem == 0);
+    toggleClass(this.resultBadgeEl, "unresolved", rem > 0);
+  }
+
+  string assembleResultText() {
+    string[] outLines = [];
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      seg.resultStartLine = outLines.length + 1;
+      if (seg.isConflict()) {
+        string[] chunk = linesForConflict(seg, this.session.incomingLabel, this.session.currentLabel);
+        pushLines(outLines, chunk);
+      } else {
+        pushLines(outLines, seg.autoResolved);
+      }
+      seg.resultEndLine = outLines.length + 1;
+    }
+    return outLines.join(this.session.eol);
+  }
+
+  void renderAll() {
+    this.renderInputPanes();
+    this.rebuildResultFromSegments();
+    this.updateConflictCounts();
+  }
+
+  void rebuildResultFromSegments() {
+    this.manualResultEdit = false;
+    this.confirmUnresolved = false;
+    string text = this.assembleResultText();
+    this.resultTextarea.value = text;
+    this.renderResultOverlayFromSegments();
+  }
+
+  void renderResultOverlayFromSegments() {
+    clearNode(this.resultGutterEl);
+    clearNode(this.resultBackdropEl);
+
+    int lineNum = 1;
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      int count = seg.resultEndLine - seg.resultStartLine;
+      string rowCls = "";
+      string gutterCls = "";
+      if (seg.isConflict()) {
+        bool focused = seg.conflictIndex == this.activeConflictIndex;
+        if (seg.choice == ConflictChoice.Unresolved) {
+          rowCls = if (focused) { "res-line-conflict focused" } else { "res-line-conflict" };
+          gutterCls = "gutter-conflict";
+        } else if (seg.choice == ConflictChoice.Incoming) {
+          rowCls = if (focused) { "res-line-incoming focused" } else { "res-line-incoming" };
+          gutterCls = "gutter-incoming";
+        } else if (seg.choice == ConflictChoice.Current) {
+          rowCls = if (focused) { "res-line-current focused" } else { "res-line-current" };
+          gutterCls = "gutter-current";
+        } else {
+          rowCls = if (focused) { "res-line-resolved focused" } else { "res-line-resolved" };
+          gutterCls = "gutter-resolved";
+        }
+      } else if (seg.kind == SegmentKind.AutoIncoming) {
+        rowCls = "res-line-auto-incoming";
+        gutterCls = "gutter-auto-incoming";
+      } else if (seg.kind == SegmentKind.AutoCurrent) {
+        rowCls = "res-line-auto-current";
+        gutterCls = "gutter-auto-current";
+      }
+
+      for (int k = 0; k < count; k++) {
+        HTMLElement g = div(this.resultGutterEl, "merge-result-gutter-line " + gutterCls);
+        g.textContent = `${lineNum}`;
+        HTMLElement b = div(this.resultBackdropEl, "merge-result-backdrop-line " + rowCls);
+        b.textContent = " ";
+        lineNum = lineNum + 1;
+      }
+    }
+    if (lineNum == 1) {
+      HTMLElement g = div(this.resultGutterEl, "merge-result-gutter-line");
+      g.textContent = "1";
+      HTMLElement b = div(this.resultBackdropEl, "merge-result-backdrop-line");
+      b.textContent = " ";
+    }
+    this.resultGutterEl.scrollTop = this.resultTextarea.scrollTop;
+    this.resultBackdropEl.scrollTop = this.resultTextarea.scrollTop;
+  }
+
+  void renderResultOverlayFromText(string text) {
+    clearNode(this.resultGutterEl);
+    clearNode(this.resultBackdropEl);
+    string[] lines = splitLinesFast(text);
+    int total = if (lines.length > 0) { lines.length } else { 1 };
+    bool inConflict = false;
+    for (int i = 0; i < total; i++) {
+      string line = if (i < lines.length) { lines[i] } else { "" };
+      if (isStartMarkerLine(line)) {
+        inConflict = true;
+      }
+      string rowCls = if (inConflict) { "res-line-conflict" } else { "" };
+      string gutterCls = if (inConflict) { "gutter-conflict" } else { "" };
+      HTMLElement g = div(this.resultGutterEl, "merge-result-gutter-line " + gutterCls);
+      g.textContent = `${i + 1}`;
+      HTMLElement b = div(this.resultBackdropEl, "merge-result-backdrop-line " + rowCls);
+      b.textContent = " ";
+      if (isEndMarkerLine(line)) {
+        inConflict = false;
+      }
+    }
+    this.resultGutterEl.scrollTop = this.resultTextarea.scrollTop;
+    this.resultBackdropEl.scrollTop = this.resultTextarea.scrollTop;
+  }
+
+  void renderInputPanes() {
+    clearNode(this.incomingBodyEl);
+    clearNode(this.currentBodyEl);
+    this.incomingBlockEls = [];
+    this.currentBlockEls = [];
+
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      if (seg.isConflict()) {
+        HTMLElement incBlock = this.renderConflictBlock(this.incomingBodyEl, seg, true);
+        HTMLElement curBlock = this.renderConflictBlock(this.currentBodyEl, seg, false);
+        this.incomingBlockEls.push(incBlock);
+        this.currentBlockEls.push(curBlock);
+      } else {
+        this.renderNonConflictSegment(this.incomingBodyEl, seg, true);
+        this.renderNonConflictSegment(this.currentBodyEl, seg, false);
+      }
+    }
+  }
+
+  void renderNonConflictSegment(HTMLElement parent, MergeSegment seg, bool isIncoming) {
+    string[] lines = if (isIncoming) { seg.incomingLines } else { seg.currentLines };
+    int startLine = if (isIncoming) { seg.incomingStartLine } else { seg.currentStartLine };
+    int otherCount = if (isIncoming) { seg.currentLines.length } else { seg.incomingLines.length };
+
+    string segCls = "merge-segment";
+    if (isIncoming && (seg.kind == SegmentKind.AutoIncoming || seg.kind == SegmentKind.AutoBothSame)) {
+      segCls = "merge-segment merge-auto-change merge-auto-incoming";
+    } else if (!isIncoming && (seg.kind == SegmentKind.AutoCurrent || seg.kind == SegmentKind.AutoBothSame)) {
+      segCls = "merge-segment merge-auto-change merge-auto-current";
+    }
+    HTMLElement wrap = div(parent, segCls);
+
+    for (int i = 0; i < lines.length; i++) {
+      HTMLElement row = div(wrap, "merge-code-line");
+      span(row, "merge-line-num", `${startLine + i}`);
+      HTMLElement code = span(row, "merge-line-text", "");
+      code.textContent = if (lines[i].length > 0) { lines[i] } else { " " };
+    }
+    // Pad shorter side in auto-merged non-conflict blocks so both panes stay vertically aligned!
+    int pad = otherCount - lines.length;
+    for (int p = 0; p < pad; p++) {
+      HTMLElement row = div(wrap, "merge-code-line merge-line-filler");
+      span(row, "merge-line-num", "");
+      span(row, "merge-line-text", " ");
+    }
+  }
+
+  HTMLElement renderConflictBlock(HTMLElement parent, MergeSegment seg, bool isIncoming) {
+    MergeEditorController self = this;
+    int cIdx = seg.conflictIndex;
+    bool handled = seg.isHandled();
+    bool focused = cIdx == this.activeConflictIndex;
+    string sideCls = if (isIncoming) { "i1 incoming" } else { "i2 current" };
+    string stateCls = if (handled) { "handled" } else { "unhandled" };
+    string focusCls = if (focused) { "focused" } else { "" };
+
+    HTMLElement block = div(parent, `merge-editor-block input ${sideCls} ${stateCls} ${focusCls}`);
+    block.addEventListener("click", (Event e) => {
+      if (self.activeConflictIndex != cIdx) {
+        self.focusConflict(cIdx, false);
+      }
+    });
+
+    // Per-conflict header strip with checkbox + CodeLens-style inline actions
+    HTMLElement bar = div(block, "merge-conflict-bar");
+
+    HTMLElement cbWrap = append(bar, el("label", "merge-conflict-check"));
+    HTMLElement cbEl = append(cbWrap, el("input", "merge-conflict-checkbox"));
+    HTMLInputElement cb = asInput(cbEl);
+    cb.type = "checkbox";
+    cb.checked = if (isIncoming) { seg.includesIncoming() } else { seg.includesCurrent() };
+    cb.title = if (isIncoming) { "Include Incoming change" } else { "Include Current change" };
+    cbEl.addEventListener("click", (Event e) => { e.stopPropagation(); });
+    cbEl.addEventListener("change", (Event e) => {
+      e.stopPropagation();
+      self.toggleSide(cIdx, isIncoming);
+    });
+
+    span(bar, "merge-conflict-tag", `Conflict #${cIdx + 1}`);
+
+    HTMLElement actions = div(bar, "merge-editor-conflict-actions");
+    if (isIncoming) {
+      this.addActionLink(actions, "Accept Incoming", seg.choice == ConflictChoice.Incoming, () => {
+        self.setConflictChoice(cIdx, ConflictChoice.Incoming);
+      });
+    } else {
+      this.addActionLink(actions, "Accept Current", seg.choice == ConflictChoice.Current, () => {
+        self.setConflictChoice(cIdx, ConflictChoice.Current);
+      });
+    }
+    span(actions, "merge-action-sep", "|");
+    bool isBoth = seg.choice == ConflictChoice.BothIncomingFirst || seg.choice == ConflictChoice.BothCurrentFirst;
+    this.addActionLink(actions, "Accept Both", isBoth, () => {
+      if (isIncoming) {
+        self.setConflictChoice(cIdx, ConflictChoice.BothIncomingFirst);
+      } else {
+        self.setConflictChoice(cIdx, ConflictChoice.BothCurrentFirst);
+      }
+    });
+    span(actions, "merge-action-sep", "|");
+    this.addActionLink(actions, "Ignore", seg.choice == ConflictChoice.Ignored, () => {
+      self.setConflictChoice(cIdx, ConflictChoice.Ignored);
+    });
+
+    // Lines inside the conflict block, with intra-line word-diff highlights against the other side
+    string[] lines = if (isIncoming) { seg.incomingLines } else { seg.currentLines };
+    string[] otherLines = if (isIncoming) { seg.currentLines } else { seg.incomingLines };
+    int startLine = if (isIncoming) { seg.incomingStartLine } else { seg.currentStartLine };
+    string wordCls = if (isIncoming) { "merge-word-incoming" } else { "merge-word-current" };
+
+    HTMLElement linesEl = div(block, "merge-conflict-lines");
+    if (lines.length == 0) {
+      HTMLElement emptyRow = div(linesEl, "merge-code-line merge-line-empty-side");
+      span(emptyRow, "merge-line-num", "");
+      span(emptyRow, "merge-line-text merge-empty-hint", "(deleted / empty on this side)");
+    } else {
+      for (int i = 0; i < lines.length; i++) {
+        HTMLElement row = div(linesEl, "merge-code-line merge-line-conflict-content");
+        span(row, "merge-line-num", `${startLine + i}`);
+        HTMLElement code = span(row, "merge-line-text", "");
+        if (i < otherLines.length) {
+          WordDiffResult wd = computeWordDiff(otherLines[i], lines[i]);
+          appendHighlightedCodeLine(code, lines[i], wd.modStart, wd.modEnd, wordCls);
+        } else {
+          code.textContent = if (lines[i].length > 0) { lines[i] } else { " " };
+        }
+      }
+    }
+
+    // Align vertical heights between Incoming & Current conflict blocks via filler rows
+    int effectiveMine = if (lines.length == 0) { 1 } else { lines.length };
+    int effectiveOther = if (otherLines.length == 0) { 1 } else { otherLines.length };
+    int pad = effectiveOther - effectiveMine;
+    for (int p = 0; p < pad; p++) {
+      HTMLElement filler = div(linesEl, "merge-code-line merge-line-filler");
+      span(filler, "merge-line-num", "");
+      span(filler, "merge-line-text", " ");
+    }
+
+    return block;
+  }
+
+  void addActionLink(HTMLElement parent, string label, bool active, func()->void onClick) {
+    HTMLElement a = append(parent, el("a", if (active) { "merge-action-link active" } else { "merge-action-link" }));
+    a.textContent = label;
+    a.setAttribute("role", "button");
+    a.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onClick();
+    });
+  }
+
+  // ---- conflict operations ------------------------------------------------------------
+
+  MergeSegment? findConflictSegment(int conflictIndex) {
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      if (seg.conflictIndex == conflictIndex) {
+        return seg;
+      }
+    }
+    return null;
+  }
+
+  void toggleSide(int conflictIndex, bool isIncoming) {
+    MergeSegment? opt = this.findConflictSegment(conflictIndex);
+    if (opt == null) { return; }
+    MergeSegment seg = opt;
+    ConflictChoice cur = seg.choice;
+
+    if (isIncoming) {
+      if (cur == ConflictChoice.Unresolved || cur == ConflictChoice.Ignored) {
+        seg.choice = ConflictChoice.Incoming;
+      } else if (cur == ConflictChoice.Current) {
+        seg.choice = ConflictChoice.BothCurrentFirst;
+      } else if (cur == ConflictChoice.Incoming) {
+        seg.choice = ConflictChoice.Unresolved;
+      } else if (cur == ConflictChoice.BothIncomingFirst || cur == ConflictChoice.BothCurrentFirst) {
+        seg.choice = ConflictChoice.Current;
+      }
+    } else {
+      if (cur == ConflictChoice.Unresolved || cur == ConflictChoice.Ignored) {
+        seg.choice = ConflictChoice.Current;
+      } else if (cur == ConflictChoice.Incoming) {
+        seg.choice = ConflictChoice.BothIncomingFirst;
+      } else if (cur == ConflictChoice.Current) {
+        seg.choice = ConflictChoice.Unresolved;
+      } else if (cur == ConflictChoice.BothIncomingFirst || cur == ConflictChoice.BothCurrentFirst) {
+        seg.choice = ConflictChoice.Incoming;
+      }
+    }
+
+    this.activeConflictIndex = conflictIndex;
+    this.renderAll();
+    this.scrollResultToConflict(conflictIndex);
+  }
+
+  void setConflictChoice(int conflictIndex, ConflictChoice choice) {
+    MergeSegment? opt = this.findConflictSegment(conflictIndex);
+    if (opt == null) { return; }
+    MergeSegment seg = opt;
+    seg.choice = choice;
+    this.activeConflictIndex = conflictIndex;
+    this.renderAll();
+    this.scrollResultToConflict(conflictIndex);
+  }
+
+  void acceptAllIncoming() {
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      if (seg.isConflict()) {
+        seg.choice = ConflictChoice.Incoming;
+      }
+    }
+    this.renderAll();
+  }
+
+  void acceptAllCurrent() {
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      if (seg.isConflict()) {
+        seg.choice = ConflictChoice.Current;
+      }
+    }
+    this.renderAll();
+  }
+
+  void resetResult() {
+    for (int i = 0; i < this.session.segments.length; i++) {
+      MergeSegment seg = this.session.segments[i];
+      if (seg.isConflict()) {
+        seg.choice = ConflictChoice.Unresolved;
+      }
+    }
+    this.renderAll();
+  }
+
+  void navigateConflict(int delta) {
+    int n = this.session.conflictCount;
+    if (n <= 0) {
+      return;
+    }
+    int next = (this.activeConflictIndex + delta) % n;
+    if (next < 0) {
+      next = next + n;
+    }
+    this.focusConflict(next, true);
+  }
+
+  void focusConflict(int conflictIndex, bool scrollIntoView) {
+    if (conflictIndex < 0 || conflictIndex >= this.session.conflictCount) {
+      return;
+    }
+    this.activeConflictIndex = conflictIndex;
+    for (int i = 0; i < this.incomingBlockEls.length; i++) {
+      toggleClass(this.incomingBlockEls[i], "focused", i == conflictIndex);
+    }
+    for (int i = 0; i < this.currentBlockEls.length; i++) {
+      toggleClass(this.currentBlockEls[i], "focused", i == conflictIndex);
+    }
+    if (!this.manualResultEdit) {
+      this.renderResultOverlayFromSegments();
+    }
+    if (scrollIntoView) {
+      if (conflictIndex < this.incomingBlockEls.length) {
+        this.incomingBlockEls[conflictIndex].scrollIntoView(object { behavior: "smooth", block: "center" });
+      }
+      this.scrollResultToConflict(conflictIndex);
+    }
+  }
+
+  void scrollResultToConflict(int conflictIndex) {
+    MergeSegment? opt = this.findConflictSegment(conflictIndex);
+    if (opt == null) { return; }
+    MergeSegment seg = opt;
+    // Each result line is 20px tall in mergeEditor.css.
+    float targetTop = ((seg.resultStartLine - 1) * 20) as JsValue as float;
+    float centerOffset = (this.resultTextarea.clientHeight as JsValue as float) * 0.35;
+    float scrollY = targetTop - centerOffset;
+    if (scrollY < 0.0) { scrollY = 0.0; }
+    this.resultTextarea.scrollTop = scrollY;
+    this.resultGutterEl.scrollTop = scrollY;
+    this.resultBackdropEl.scrollTop = scrollY;
+  }
+
+  async void completeMerge() {
+    if (this.disposed) { return; }
+    string finalText = this.resultTextarea.value;
+    int rem = this.remainingConflicts();
+    if (rem > 0 && hasConflictMarkers(finalText) && !this.confirmUnresolved) {
+      this.confirmUnresolved = true;
+      notifyWarning(`${rem} conflict(s) still remain. Resolve them or click Complete Merge again to write anyway.`);
+      return;
+    }
+    this.confirmUnresolved = false;
+
+    if (this.session.outputPath.length == 0) {
+      notifyInfo("Merge result ready (no output file path configured).");
+      return;
+    }
+
+    try {
+      bool ok = await writeFile(this.session.outputPath, finalText);
+      if (!ok) {
+        notifyError("Failed to write merged file: " + basename(this.session.outputPath));
+        return;
+      }
+      notifyFileChanged(this.session.outputPath);
+      if (repository != null) {
+        refreshScm();
+      }
+      notifyInfo("Merge completed: " + basename(this.session.outputPath));
+      executeCommand("workbench.action.closeActiveEditor", null as JsValue);
+    } catch (auto err) {
+      notifyError("Failed to save merge result for " + basename(this.session.outputPath));
+    }
+  }
+
+  void focus() {
+    mergeRegistry.active = this;
+    setContextBool("isMergeEditor", true);
+    this.rootEl.focus();
+  }
+
+  void dispose() {
+    this.disposed = true;
+    MergeEditorController? act = mergeRegistry.active;
+    if (act != null && act == this) {
+      mergeRegistry.active = null;
+      setContextBool("isMergeEditor", false);
+    }
+  }
+}
+
+// ---- opening entry points -------------------------------------------------------------
+
+void openMergeSession(MergeSession session) {
+  string key = session.key;
+  CustomEditorInput input = new CustomEditorInput(
+    "workbench.editor.mergeEditor",
+    key,
+    "Merge: " + session.title,
+    (HTMLElement host) => {
+      MergeEditorController? prev = mergeRegistry.controllers.get(key);
+      if (prev != null) {
+        prev.dispose();
+      }
+      MergeEditorController ctrl = new MergeEditorController(session, host);
+      mergeRegistry.controllers.set(key, ctrl);
+      mergeRegistry.active = ctrl;
+      setContextBool("isMergeEditor", true);
+    }
+  );
+  input.description = formatDisplayPath(session.outputPath);
+  input.icon = "git-merge";
+  input.onFocus = () => {
+    MergeEditorController? ctrl = mergeRegistry.controllers.get(key);
+    if (ctrl != null) {
+      ctrl.focus();
+    }
+  };
+  input.onDispose = () => {
+    MergeEditorController? ctrl = mergeRegistry.controllers.get(key);
+    if (ctrl != null) {
+      ctrl.dispose();
+      mergeRegistry.controllers.delete(key);
+    }
+  };
+
+  OpenOptions opts = pinnedOptions();
+  openCustomEditor(input, opts);
+}
+
+export void openMergeEditorThreeWay(
+  string baseText,
+  string incomingText,
+  string currentText,
+  string outputPath,
+  string baseLabel,
+  string incomingLabel,
+  string currentLabel
+) {
+  MergeSession s = sessionFromThreeWay(
+    baseText,
+    incomingText,
+    currentText,
+    outputPath,
+    baseLabel,
+    incomingLabel,
+    currentLabel
+  );
+  openMergeSession(s);
+}
+
+export async void openMergeEditorForFile(string path) {
+  if (path.length == 0) {
+    notifyInfo("Open a file with merge conflicts to launch the Merge Editor.");
+    return;
+  }
+  string content = "";
+  try {
+    content = await readFile(path);
+  } catch (auto err) {
+    notifyError("Unable to read file: " + basename(path));
+    return;
+  }
+
+  if (hasConflictMarkers(content)) {
+    ConflictDocument doc = parseConflictMarkers(content);
+    MergeSession s = sessionFromConflictDocument(doc, path);
+    openMergeSession(s);
+    return;
+  }
+
+  // Fallback: if inside a Git repo with unmerged stages (:1: base, :2: ours, :3: theirs),
+  // load all three stages directly from Git's index!
+  Repository? r = repository;
+  if (r != null && path.startsWith(r.root + "/")) {
+    string rel = path.slice(r.root.length + 1);
+    GitResult gBase = await git(r.root, ["show", ":1:" + rel]);
+    GitResult gOurs = await git(r.root, ["show", ":2:" + rel]);
+    GitResult gTheirs = await git(r.root, ["show", ":3:" + rel]);
+    if (gOurs.code == 0 && gTheirs.code == 0) {
+      string baseTxt = if (gBase.code == 0) { gBase.stdout } else { "" };
+      openMergeEditorThreeWay(baseTxt, gTheirs.stdout, gOurs.stdout, path, "Base", "Incoming", "Current (HEAD)");
+      return;
+    }
+  }
+
+  notifyInfo("No Git merge conflict markers found in " + basename(path) + ".");
+}
+
+void handleOpenCommand(JsValue arg) {
+  if (arg is string) {
+    string p = arg;
+    openMergeEditorForFile(if (p.length > 0) { p } else { activeFile() });
+    return;
+  }
+  if (arg.truthy()) {
+    JsValue baseVal = arg.base;
+    JsValue incVal = arg.incoming;
+    JsValue curVal = arg.current;
+    if ((incVal is string) && (curVal is string)) {
+      string bTxt = if (baseVal is string) { baseVal } else { "" };
+      string outPath = if (arg.outputPath is string) { arg.outputPath as string } else { "" };
+      string bLab = if (arg.baseLabel is string) { arg.baseLabel as string } else { "Base" };
+      string iLab = if (arg.incomingLabel is string) { arg.incomingLabel as string } else { "Incoming" };
+      string cLab = if (arg.currentLabel is string) { arg.currentLabel as string } else { "Current" };
+      openMergeEditorThreeWay(bTxt, incVal, curVal, outPath, bLab, iLab, cLab);
+      return;
+    }
+    if (arg.path is string) {
+      string p = toStr(arg.path);
+      if (p.length > 0) {
+        openMergeEditorForFile(p);
+        return;
+      }
+    }
+  }
+  openMergeEditorForFile(activeFile());
+}
+
+// ---- registration ---------------------------------------------------------------------
+
+export void registerMergeEditor() {
+  if (mergeRegistry.registered) {
+    return;
+  }
+  mergeRegistry.registered = true;
+
+  registerCommand("mergeEditor.open", "Open in Merge Editor", "Merge Editor", (JsValue arg) => {
+    handleOpenCommand(arg);
+  });
+
+  registerCommand("mergeEditor.openFromFile", "Open File in Merge Editor", "Merge Editor", (JsValue arg) => {
+    string path = activeFile();
+    if (arg is string) {
+      path = arg;
+    } else if (arg.truthy() && (arg.path is string)) {
+      path = arg.path as string;
+    }
+    openMergeEditorForFile(path);
+  });
+
+  registerCommand("merge.acceptAllIncoming", "Accept All Incoming", "Merge Editor", (JsValue arg) => {
+    MergeEditorController? ctrl = mergeRegistry.active;
+    if (ctrl != null) {
+      ctrl.acceptAllIncoming();
+    }
+  });
+
+  registerCommand("merge.acceptAllCurrent", "Accept All Current", "Merge Editor", (JsValue arg) => {
+    MergeEditorController? ctrl = mergeRegistry.active;
+    if (ctrl != null) {
+      ctrl.acceptAllCurrent();
+    }
+  });
+
+  registerCommand("merge.complete", "Complete Merge", "Merge Editor", (JsValue arg) => {
+    MergeEditorController? ctrl = mergeRegistry.active;
+    if (ctrl != null) {
+      ctrl.completeMerge();
+    }
+  });
+
+  registerCommand("merge.goToNextConflict", "Next Conflict", "Merge Editor", (JsValue arg) => {
+    MergeEditorController? ctrl = mergeRegistry.active;
+    if (ctrl != null) {
+      ctrl.navigateConflict(1);
+    }
+  });
+
+  registerCommand("merge.goToPreviousConflict", "Previous Conflict", "Merge Editor", (JsValue arg) => {
+    MergeEditorController? ctrl = mergeRegistry.active;
+    if (ctrl != null) {
+      ctrl.navigateConflict(-1);
+    }
+  });
+}

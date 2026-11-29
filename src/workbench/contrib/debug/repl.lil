@@ -1,19 +1,66 @@
 // Debug Console (vs/workbench/contrib/debug/browser/repl.ts): the filter, find and clear
-// actions, the output tree and the input editor below it. There is no debug adapter here,
-// so the tree stays empty and the input is read-only, as upstream without a session.
+// actions, the interactive output/evaluation tree and the expression input editor below it.
+// Read-only when inactive (preserving exact upstream initial DOM); editable during an active
+// debug session so Enter evaluates expressions against the focused stack frame / runtime.
 
-import { HTMLElement, Event, div } from "vscode-base/src/browser/dom";
+import { HTMLElement, Event, KeyboardEvent, div, span, toggleClass, asKey } from "vscode-base/src/browser/dom";
 import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { basename } from "vscode-base/src/common/strings";
 import { registerView, ViewPane, actionViewItems } from "../../views";
-import { registerCommand, registerKeybinding, executeCommand } from "../../../platform/commands";
+import { registerCommand, executeCommand } from "../../../platform/commands";
 import { getMonaco, monacoReady, CodeEditor } from "../../../lib/monaco";
+import { openFile, defaultOpenOptions, OpenOptions } from "../../services/editorService";
 import { FilterWidget } from "../markers/viewFilter";
-import { PanelList } from "../markers/panelList";
+import { PanelList, listRow } from "../markers/panelList";
+import {
+  debugModel,
+  DebugState,
+  OutputCategory,
+  ReplEntry,
+  DebugVariable,
+  onDidChangeState,
+  onDidAddReplEntry,
+  onDidClearRepl
+} from "./debugModel";
+import { evaluateExpression, expandVariable } from "./debugSession";
 
 string CONTAINER_ID = "workbench.panel.repl";
 string VIEW_ID = "workbench.panel.repl.view";
 string FILTER_ID = "workbench.actions.treeView.repl.filter";
 int INPUT_HEIGHT = 17;   // 12px font at 1.4em, rounded like the editor's line height
+int REPL_ROW_HEIGHT = 20;
+
+bool matchesReplFilter(string text, string query) {
+  string q = query.trim();
+  if (q.length == 0) {
+    return true;
+  }
+  string lower = text.toLowerCase();
+  string[] terms = q.split(",");
+  bool hasInclude = false;
+  bool matchedInclude = false;
+  for (string rawTerm of terms) {
+    string term = rawTerm.trim().toLowerCase();
+    if (term.length == 0) {
+      continue;
+    }
+    if (term.startsWith("!")) {
+      string neg = term.slice(1).trim();
+      if (neg.length > 0 && lower.indexOf(neg) >= 0) {
+        return false;
+      }
+    } else {
+      hasInclude = true;
+      if (lower.indexOf(term) >= 0) {
+        matchedInclude = true;
+      }
+    }
+  }
+  if (hasInclude) {
+    return matchedInclude;
+  }
+  return true;
+}
 
 class Repl {
   ViewPane pane;
@@ -28,40 +75,64 @@ class Repl {
   bool hasLayout = false;
   int width = 0;
   int height = 0;
+  string[] history = [];
+  int historyIndex = -1;
+
   init(ViewPane pane) {
     this.pane = pane;
     Repl self = this;
     this.filter = new FilterWidget("", "Filter (e.g. text, !exclude, \\escape)");
     this.filterContainer = div(pane.body, "viewpane-filter-container");
-    HTMLElement repl = div(pane.body, "repl");
-    repl.setAttribute("style", "--vscode-repl-font-family: var(--monaco-monospace-font); --vscode-repl-font-size: 12px; --vscode-repl-font-size-for-twistie: 0.3999999999999986px; --vscode-repl-line-height: 1.4em;");
-    this.replTree = div(repl, "repl-tree monaco-mouse-cursor-text word-wrap");
+    HTMLElement replEl = div(pane.body, "repl");
+    replEl.setAttribute("style", "--vscode-repl-font-family: var(--monaco-monospace-font); --vscode-repl-font-size: 12px; --vscode-repl-font-size-for-twistie: 0.3999999999999986px; --vscode-repl-line-height: 1.4em;");
+    this.replTree = div(replEl, "repl-tree monaco-mouse-cursor-text word-wrap");
     this.list = new PanelList(this.replTree, "tree", "Debug Console", true, "list");
     this.list.element.setAttribute("aria-multiselectable", "true");
-    this.inputWrapper = div(repl, "repl-input-wrapper");
+    this.inputWrapper = div(replEl, "repl-input-wrapper");
     this.inputWrapper.setAttribute("data-mode-id", "plaintext");
     this.inputWrapper.setAttribute("style", `--editor-font-size: 12px; height: ${INPUT_HEIGHT}px;`);
     // repl.ts writes the chevron's line height from the input's in a style element.
     div(this.inputWrapper, "repl-input-chevron codicon codicon-debug-console-evaluation-prompt").style.lineHeight = `${INPUT_HEIGHT}px`;
     this.inputHost = div(this.inputWrapper, "");
+
+    this.inputWrapper.addEventListener("keydown", (Event e) => {
+      self.onInputKeyDown(asKey(e));
+    }, true);
+
     FilterWidget f = this.filter;
+    f.onDidChange((string _val) => {
+      self.renderEntries(false);
+    });
     actionViewItems.set(FILTER_ID, (HTMLElement li) => {
       li.appendChild(f.element);
       f.layout(f.width);
     });
     this.updateActions();
     pane.onLayout((int w, int h) => { self.layout(w, h); });
+
+    onDidChangeState.event((DebugState _st) => {
+      self.syncInputEditable();
+    });
+    onDidAddReplEntry.event((ReplEntry _entry) => {
+      self.renderEntries(true);
+    });
+    onDidClearRepl.on(() => {
+      self.renderEntries(false);
+    });
+
     this.createInput();
+    this.renderEntries(false);
   }
 
   async void createInput() {
     await monacoReady();
+    bool active = debugModel.isActive();
     CodeEditor ce = getMonaco().editor.create(this.inputHost, object {
       model: getMonaco().editor.createModel("", "plaintext", getMonaco().Uri.parse("debug:replinput")),
       automaticLayout: false,
       fontSize: 12,
       lineHeight: INPUT_HEIGHT,
-      readOnly: true,
+      readOnly: !active,
       wordWrap: "on",
       overviewRulerLanes: 0,
       glyphMargin: false,
@@ -83,9 +154,212 @@ class Repl {
       ariaLabel: "Debug Console"
     });
     this.input = ce;
+    this.syncInputEditable();
     if (this.hasLayout) {
       this.layoutContent();
     }
+  }
+
+  void syncInputEditable() {
+    bool active = debugModel.isActive();
+    toggleClass(this.inputWrapper, "repl-input-active", active);
+    CodeEditor? ceOpt = this.input;
+    if (ceOpt != null) {
+      CodeEditor ce = ceOpt;
+      ce.updateOptions(object { readOnly: !active });
+    }
+  }
+
+  void onInputKeyDown(KeyboardEvent k) {
+    if (!debugModel.isActive()) {
+      return;
+    }
+    CodeEditor? ceOpt = this.input;
+    if (ceOpt == null) {
+      return;
+    }
+    CodeEditor ce = ceOpt;
+    if (k.key == "Enter" && !k.shiftKey) {
+      k.preventDefault();
+      k.stopPropagation();
+      k.stopImmediatePropagation();
+      string expr = ce.getValue().trim();
+      if (expr.length == 0) {
+        return;
+      }
+      this.history.push(expr);
+      if (this.history.length > 200) {
+        this.history.splice(0, 1);
+      }
+      this.historyIndex = this.history.length;
+      ce.setValue("");
+      this.evaluateInput(expr);
+      return;
+    }
+    if (k.key == "ArrowUp" && this.history.length > 0) {
+      if (this.historyIndex < 0) {
+        this.historyIndex = this.history.length;
+      }
+      if (this.historyIndex > 0) {
+        k.preventDefault();
+        k.stopPropagation();
+        this.historyIndex = this.historyIndex - 1;
+        ce.setValue(this.history[this.historyIndex]);
+      }
+      return;
+    }
+    if (k.key == "ArrowDown" && this.history.length > 0 && this.historyIndex >= 0) {
+      k.preventDefault();
+      k.stopPropagation();
+      if (this.historyIndex + 1 < this.history.length) {
+        this.historyIndex = this.historyIndex + 1;
+        ce.setValue(this.history[this.historyIndex]);
+      } else {
+        this.historyIndex = this.history.length;
+        ce.setValue("");
+      }
+    }
+  }
+
+  async void evaluateInput(string expr) {
+    debugModel.addReplEntry(OutputCategory.Eval, expr, expr, "", 0, "", 0, false, true);
+    JsValue res = await evaluateExpression(expr);
+    if (res.truthy() && res.ok.truthy()) {
+      string resultText = if (res.result is string) { res.result as string } else { "" };
+      string rtype = if (res.type is string) { res.type as string } else { "" };
+      int vref = if (typeof res.variablesReference == "number") { (res.variablesReference as float).floor().toInt() } else { 0 };
+      debugModel.addReplEntry(OutputCategory.Eval, resultText, "", rtype, vref, "", 0, false, false);
+    } else {
+      string err = if (res.truthy() && res.error is string) { res.error as string } else { "Evaluation failed" };
+      debugModel.addReplEntry(OutputCategory.Stderr, err, "", "", 0, "", 0, true, false);
+    }
+  }
+
+  void renderEntries(bool scrollToBottom) {
+    this.list.clear();
+    string query = this.filter.value;
+    int total = debugModel.replEntries.length;
+    ReplEntry[] visible = [];
+    for (ReplEntry entry of debugModel.replEntries) {
+      if (matchesReplFilter(entry.text, query)) {
+        visible.push(entry);
+      }
+    }
+    if (query.trim().length > 0 && total > 0) {
+      this.filter.setBadge(`Showing ${visible.length} of ${total}`);
+    } else {
+      this.filter.setBadge("");
+    }
+    if (visible.length == 0) {
+      this.list.setContentHeight(0);
+      return;
+    }
+
+    int[] rowIdx = [0];
+    Repl self = this;
+    for (ReplEntry entry of visible) {
+      ReplEntry item = entry;
+      int idx = rowIdx[0];
+      rowIdx[0] = idx + 1;
+      bool expandable = item.variablesReference > 0;
+      HTMLElement row = listRow(this.list, idx, idx * REPL_ROW_HEIGHT, REPL_ROW_HEIGHT, "treeitem", item.text, false);
+      string extraCls = "repl-row";
+      if (item.isInput) {
+        extraCls = extraCls + " repl-input";
+      } else if (item.isError || item.category == OutputCategory.Stderr) {
+        extraCls = extraCls + " repl-stderr";
+      } else if (item.category == OutputCategory.Important) {
+        extraCls = extraCls + " repl-important";
+      }
+      HTMLElement line = div(row, extraCls);
+
+      if (expandable) {
+        string twIcon = if (item.expanded) { "codicon-chevron-down" } else { "codicon-chevron-right" };
+        HTMLElement tw = div(line, "repl-twistie codicon " + twIcon);
+        tw.addEventListener("click", (Event e) => {
+          e.stopPropagation();
+          self.toggleEntryExpand(item);
+        });
+      } else if (item.isInput) {
+        div(line, "repl-prefix codicon codicon-debug-console-evaluation-input");
+      } else if (item.category == OutputCategory.Eval) {
+        div(line, "repl-prefix codicon codicon-debug-console-evaluation-prompt");
+      } else {
+        div(line, "repl-prefix");
+      }
+
+      HTMLElement txt = span(line, "repl-text", item.text);
+      txt.title = item.text;
+
+      if (item.sourcePath.length > 0) {
+        string label = basename(item.sourcePath) + if (item.sourceLine > 0) { ":" + item.sourceLine } else { "" };
+        HTMLElement srcEl = span(line, "repl-source", label);
+        srcEl.addEventListener("click", (Event e) => {
+          e.stopPropagation();
+          OpenOptions opts = defaultOpenOptions();
+          opts.line = item.sourceLine;
+          opts.column = 1;
+          openFile(item.sourcePath, opts);
+        });
+      }
+
+      if (item.expanded && item.children.length > 0) {
+        self.renderReplChildren(item.children, 1, rowIdx);
+      }
+    }
+
+    int contentH = rowIdx[0] * REPL_ROW_HEIGHT;
+    this.list.setContentHeight(contentH);
+    if (scrollToBottom && contentH > this.list.height) {
+      this.list.scrollTo(contentH - this.list.height);
+    }
+  }
+
+  void renderReplChildren(DebugVariable[] vars, int depth, int[] rowIdx) {
+    Repl self = this;
+    for (DebugVariable v of vars) {
+      DebugVariable item = v;
+      int idx = rowIdx[0];
+      rowIdx[0] = idx + 1;
+      bool expandable = item.variablesReference > 0;
+      HTMLElement row = listRow(this.list, idx, idx * REPL_ROW_HEIGHT, REPL_ROW_HEIGHT, "treeitem", item.name + ": " + item.value, false);
+      HTMLElement line = div(row, "repl-row");
+      line.style.paddingLeft = `${8 + depth * 14}px`;
+      if (expandable) {
+        string twIcon = if (item.expanded) { "codicon-chevron-down" } else { "codicon-chevron-right" };
+        HTMLElement tw = div(line, "repl-twistie codicon " + twIcon);
+        tw.addEventListener("click", (Event e) => {
+          e.stopPropagation();
+          self.toggleVarExpand(item);
+        });
+      } else {
+        div(line, "repl-twistie");
+      }
+      HTMLElement txt = span(line, "repl-text", "");
+      span(txt, "repl-var-name", item.name + ": ");
+      span(txt, "repl-var-value", item.value);
+      if (item.expanded && item.children.length > 0) {
+        self.renderReplChildren(item.children, depth + 1, rowIdx);
+      }
+    }
+  }
+
+  async void toggleEntryExpand(ReplEntry entry) {
+    entry.expanded = !entry.expanded;
+    if (entry.expanded && !entry.loaded && entry.variablesReference > 0) {
+      entry.children = await expandVariable(entry.variablesReference);
+      entry.loaded = true;
+    }
+    this.renderEntries(false);
+  }
+
+  async void toggleVarExpand(DebugVariable item) {
+    item.expanded = !item.expanded;
+    if (item.expanded && !item.loaded && item.variablesReference > 0) {
+      item.children = await expandVariable(item.variablesReference);
+      item.loaded = true;
+    }
+    this.renderEntries(false);
   }
 
   void updateActions() {
@@ -108,8 +382,7 @@ class Repl {
   }
 
   void clear() {
-    this.list.rows.innerHTML = "";
-    this.list.setContentHeight(0);
+    debugModel.clearRepl();
   }
 
   void focusFilter() {
@@ -136,13 +409,20 @@ class Repl {
     int h = if (this.filterInHeader) { this.height } else { this.height - 44 };
     int inputHeight = if (INPUT_HEIGHT < h) { INPUT_HEIGHT } else { h };
     int treeHeight = h - inputHeight;
+    if (treeHeight < 0) {
+      treeHeight = 0;
+    }
     this.list.element.style.height = `${treeHeight}px`;
     this.list.layout(this.width, treeHeight);
     this.inputWrapper.style.height = `${inputHeight}px`;
     CodeEditor? e = this.input;
     if (e != null) {
       CodeEditor ce = e;
-      ce.layout(object { width: this.width - 30, height: inputHeight });
+      int edW = this.width - 30;
+      if (edW < 40) {
+        edW = 40;
+      }
+      ce.layout(object { width: edW, height: inputHeight });
     }
   }
 }

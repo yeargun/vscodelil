@@ -56,6 +56,31 @@ export class ScorerItem {
   }
 }
 
+// Reusable scratch DP tables (zero per-call array allocations; every cell is overwritten before read).
+Int32Array dpScores = new Int32Array(256);
+Int32Array dpMatches = new Int32Array(256);
+FuzzyScore NO_FUZZY_SCORE = new FuzzyScore(NO_MATCH, []);
+ItemScore NO_ITEM_SCORE = new ItemScore(0);
+
+void ensureDpCapacity(int needed) {
+  if (needed <= dpScores.length) {
+    return;
+  }
+  int cap = dpScores.length;
+  while (cap < needed) {
+    cap = cap * 2;
+  }
+  dpScores = new Int32Array(cap);
+  dpMatches = new Int32Array(cap);
+}
+
+int toLowerAsciiCode(int c) {
+  if (c >= 65 && c <= 90) {
+    return c + 32;
+  }
+  return c;
+}
+
 bool isPathSeparatorCode(int c) {
   return c == 47 || c == 92;
 }
@@ -64,14 +89,11 @@ bool isUpperCode(int c) {
   return c >= 65 && c <= 90;
 }
 
-bool considerAsEqual(string a, string b) {
+bool considerCodesEqual(int a, int b) {
   if (a == b) {
     return true;
   }
-  if (a == "/" || a == "\\") {
-    return b == "/" || b == "\\";
-  }
-  return false;
+  return isPathSeparatorCode(a) && isPathSeparatorCode(b);
 }
 
 int scoreSeparatorAtPos(int c) {
@@ -85,14 +107,15 @@ int scoreSeparatorAtPos(int c) {
   return 0;
 }
 
-int computeCharScore(string queryCharAtIndex, string target, int targetIndex, int matchesSequenceLength) {
+int computeCharScore(int queryCharCode, string target, int targetIndex, int matchesSequenceLength) {
   int score = 1;
   if (matchesSequenceLength > 0) {
     int full = if (matchesSequenceLength < 3) { matchesSequenceLength } else { 3 };
     int rest = if (matchesSequenceLength - 3 > 0) { matchesSequenceLength - 3 } else { 0 };
     score = score + full * 6 + rest * 3;
   }
-  if (queryCharAtIndex == target.charAt(targetIndex)) {
+  int targetCharCode = target.charCodeAt(targetIndex);
+  if (queryCharCode == targetCharCode) {
     score = score + 1;
   }
   if (targetIndex == 0) {
@@ -101,7 +124,7 @@ int computeCharScore(string queryCharAtIndex, string target, int targetIndex, in
     int separatorBonus = scoreSeparatorAtPos(target.charCodeAt(targetIndex - 1));
     if (separatorBonus > 0) {
       score = score + separatorBonus;
-    } else if (isUpperCode(target.charCodeAt(targetIndex)) && matchesSequenceLength == 0) {
+    } else if (isUpperCode(targetCharCode) && matchesSequenceLength == 0) {
       score = score + 2;
     }
   }
@@ -109,40 +132,62 @@ int computeCharScore(string queryCharAtIndex, string target, int targetIndex, in
 }
 
 export FuzzyScore scoreFuzzy(string target, string query, string queryLower, bool allowNonContiguousMatches) {
-  if (target.length == 0 || query.length == 0) {
-    return new FuzzyScore(NO_MATCH, []);
-  }
   int targetLength = target.length;
   int queryLength = query.length;
-  if (targetLength < queryLength) {
-    return new FuzzyScore(NO_MATCH, []);
+  if (targetLength == 0 || queryLength == 0 || targetLength < queryLength) {
+    return NO_FUZZY_SCORE;
   }
-  string targetLower = target.toLowerCase();
+  // Fast zero-allocation ASCII subsequence reject before calling target.toLowerCase().
   int qi = 0;
-  for (int ti = 0; ti < targetLength && qi < queryLength; ti++) {
-    if (considerAsEqual(queryLower.charAt(qi), targetLower.charAt(ti))) {
+  int qc = queryLower.charCodeAt(0);
+  bool sawNonAscii = false;
+  for (int ti = 0; ti < targetLength; ti++) {
+    int tc = target.charCodeAt(ti);
+    if (tc > 127) {
+      sawNonAscii = true;
+      break;
+    }
+    if (considerCodesEqual(qc, toLowerAsciiCode(tc))) {
       qi = qi + 1;
+      if (qi == queryLength) {
+        break;
+      }
+      qc = queryLower.charCodeAt(qi);
     }
   }
-  if (qi < queryLength) {
-    return new FuzzyScore(NO_MATCH, []);
+  if (!sawNonAscii && qi < queryLength) {
+    return NO_FUZZY_SCORE;
+  }
+  string targetLower = target.toLowerCase();
+  if (sawNonAscii) {
+    qi = 0;
+    qc = queryLower.charCodeAt(0);
+    for (int ti = 0; ti < targetLength; ti++) {
+      if (considerCodesEqual(qc, targetLower.charCodeAt(ti))) {
+        qi = qi + 1;
+        if (qi == queryLength) {
+          break;
+        }
+        qc = queryLower.charCodeAt(qi);
+      }
+    }
+    if (qi < queryLength) {
+      return NO_FUZZY_SCORE;
+    }
   }
   return doScoreFuzzy(query, queryLower, queryLength, target, targetLower, targetLength, allowNonContiguousMatches);
 }
 
 FuzzyScore doScoreFuzzy(string query, string queryLower, int queryLength, string target, string targetLower, int targetLength, bool allowNonContiguousMatches) {
   int size = queryLength * targetLength;
-  int[] scores = [];
-  int[] matches = [];
-  for (int i = 0; i < size; i++) {
-    scores.push(0);
-    matches.push(0);
-  }
+  ensureDpCapacity(size);
+  Int32Array scores = dpScores;
+  Int32Array matches = dpMatches;
   for (int queryIndex = 0; queryIndex < queryLength; queryIndex++) {
     int queryIndexOffset = queryIndex * targetLength;
     int queryIndexPreviousOffset = queryIndexOffset - targetLength;
     bool queryIndexGtNull = queryIndex > 0;
-    string queryCharAtIndex = query.charAt(queryIndex);
+    int queryCharCode = query.charCodeAt(queryIndex);
     int queryLowerCode = queryLower.charCodeAt(queryIndex);
     bool queryIsPathSeparator = isPathSeparatorCode(queryLowerCode);
     for (int targetIndex = 0; targetIndex < targetLength; targetIndex++) {
@@ -162,14 +207,14 @@ FuzzyScore doScoreFuzzy(string query, string queryLower, int queryLength, string
         continue;
       }
       int matchesSequenceLength = if (queryIndexGtNull && targetIndexGtNull) { matches[diagIndex] } else { 0 };
-      int score = diagScore + computeCharScore(queryCharAtIndex, target, targetIndex, matchesSequenceLength);
+      int score = diagScore + computeCharScore(queryCharCode, target, targetIndex, matchesSequenceLength);
       if (score >= leftScore && (allowNonContiguousMatches || queryIndexGtNull || targetLower.indexOf(queryLower, targetIndex) == targetIndex)) {
         matches[currentIndex] = matchesSequenceLength + 1;
         scores[currentIndex] = score;
       }
     }
   }
-  int[] positions = [];
+  int[] ordered = [];
   int q = queryLength - 1;
   int t = targetLength - 1;
   while (q >= 0 && t >= 0) {
@@ -177,16 +222,21 @@ FuzzyScore doScoreFuzzy(string query, string queryLower, int queryLength, string
     if (matches[currentIndex] == NO_MATCH) {
       t = t - 1;
     } else {
-      positions.push(t);
+      ordered.push(t);
       q = q - 1;
       t = t - 1;
     }
   }
-  int[] ordered = [];
-  for (int i = positions.length - 1; i >= 0; i--) {
-    ordered.push(positions[i]);
+  int lo = 0;
+  int hi = ordered.length - 1;
+  while (lo < hi) {
+    int tmp = ordered[lo];
+    ordered[lo] = ordered[hi];
+    ordered[hi] = tmp;
+    lo = lo + 1;
+    hi = hi - 1;
   }
-  return new FuzzyScore(scores[queryLength * targetLength - 1], ordered);
+  return new FuzzyScore(scores[size - 1], ordered);
 }
 
 IMatch[] createMatches(int[] offsets) {
@@ -273,12 +323,12 @@ ItemScore doScoreItemFuzzySingle(string label, string description, string path, 
       return r;
     }
   }
-  return new ItemScore(0);
+  return NO_ITEM_SCORE;
 }
 
 ItemScore doScoreItemFuzzy(string label, string description, string path, PreparedQuery query, bool allowNonContiguousMatches) {
   bool preferLabelMatches = path.length == 0 || !query.containsPathSeparator;
-  if (path.length > 0 && query.pathNormalized.toLowerCase() == path.toLowerCase()) {
+  if (path.length > 0 && path.length == query.pathNormalized.length && query.pathNormalized.toLowerCase() == path.toLowerCase()) {
     ItemScore r = new ItemScore(PATH_IDENTITY_SCORE);
     r.labelMatch = [new IMatch(0, label.length)];
     if (description.length > 0) {
@@ -293,7 +343,7 @@ ItemScore doScoreItemFuzzy(string label, string description, string path, Prepar
     for (PreparedQueryPiece piece of query.values) {
       ItemScore s = doScoreItemFuzzySingle(label, description, path, piece, preferLabelMatches, allowNonContiguousMatches);
       if (s.score == NO_MATCH) {
-        return new ItemScore(0);
+        return NO_ITEM_SCORE;
       }
       total = total + s.score;
       for (IMatch m of s.labelMatch) {
@@ -311,23 +361,33 @@ ItemScore doScoreItemFuzzy(string label, string description, string path, Prepar
   return doScoreItemFuzzySingle(label, description, path, query, preferLabelMatches, allowNonContiguousMatches);
 }
 
-// Scores with a per-query cache keyed by label/description/path.
+// Scores with a per-query cache keyed by query -> item key (mirrors upstream's nested cache).
 export class ScorerCache {
-  Map<string, ItemScore> map = new Map();
+  Map<string, Map<string, ItemScore>> map = new Map();
 }
 
 export ItemScore scoreItemFuzzy(ScorerItem item, PreparedQuery query, bool allowNonContiguousMatches, ScorerCache cache) {
   if (item.label.length == 0 || query.normalized.length == 0) {
-    return new ItemScore(0);
+    return NO_ITEM_SCORE;
   }
-  string key = item.label + "\u0001" + item.description + "\u0001" + item.path + "\u0001" + query.normalized + "\u0001" + (if (allowNonContiguousMatches) { "1" } else { "0" });
-  ItemScore? cached = cache.map.get(key);
-  if (cached != null) {
-    return cached;
+  string qKey = if (allowNonContiguousMatches) { query.normalized } else { "\u0002" + query.normalized };
+  Map<string, ItemScore>? bucket = cache.map.get(qKey);
+  string iKey = if (item.path.length > 0) { item.path } else { item.label + "\u0001" + item.description };
+  if (bucket != null) {
+    Map<string, ItemScore> b = bucket;
+    ItemScore? cached = b.get(iKey);
+    if (cached != null) {
+      return cached;
+    }
+    ItemScore s = doScoreItemFuzzy(item.label, item.description, item.path, query, allowNonContiguousMatches);
+    b.set(iKey, s);
+    return s;
   }
-  ItemScore s = doScoreItemFuzzy(item.label, item.description, item.path, query, allowNonContiguousMatches);
-  cache.map.set(key, s);
-  return s;
+  Map<string, ItemScore> fresh = new Map();
+  cache.map.set(qKey, fresh);
+  ItemScore s2 = doScoreItemFuzzy(item.label, item.description, item.path, query, allowNonContiguousMatches);
+  fresh.set(iKey, s2);
+  return s2;
 }
 
 int compareByMatchLength(IMatch[] a, IMatch[] b) {

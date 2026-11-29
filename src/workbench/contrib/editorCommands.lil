@@ -1318,26 +1318,4 @@ export void registerExtraCommands() {
   registerCommand("workbench.action.openSnippets", "Configure Snippets", "Snippets", (JsValue a) => { openSnippetsAction(); });
   registerCommand("workbench.profiles.actions.manageProfiles", "Profiles...", "Profiles", (JsValue a) => { manageProfilesAction(); });
   registerCommand("workbench.profiles.actions.exportProfile", "Export Profile...", "Profiles", (JsValue a) => { exportProfileAction(); });
-
-  registerCommand("workbench.action.debug.stop", "Stop", "Debug", (JsValue a) => {
-    if (debugRunning) {
-      debugRunning = false;
-      notifyInfo("Debugging session stopped.");
-    } else {
-      notifyInfo("No active debugging session to stop.");
-    }
-  });
-  registerCommand("workbench.action.debug.restart", "Restart", "Debug", (JsValue a) => {
-    if (debugRunning) {
-      notifyInfo("Restarting debugging session...");
-    } else {
-      notifyInfo("No active debugging session to restart.");
-    }
-  });
-  registerCommand("debug.addConfiguration", "Add Configuration...", "Debug", (JsValue a) => { addDebugConfigurationAction(); });
-  registerCommand("editor.debug.action.toggleBreakpoint", "Toggle Breakpoint", "Debug", (JsValue a) => { toggleBreakpointAction(); });
-
-  registerKeybinding("shift+f5", "workbench.action.debug.stop", "");
-  registerKeybinding("shift+cmd+f5", "workbench.action.debug.restart", "");
-  registerKeybinding("f9", "editor.debug.action.toggleBreakpoint", "");
 }

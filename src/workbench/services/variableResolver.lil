@@ -1,0 +1,328 @@
+// Configuration variable resolver (vs/workbench/services/configurationResolver/common/variableResolver.ts).
+// Single-pass linear scanner for `${name}` and `${name:arg}` expressions (no regex backtracking).
+// Pure module with no DOM or Electron dependencies; the workbench installs a live context provider.
+
+import { pathBasename, pathDirname, pathExtname, pathRelative } from "vscode-base/src/common/path";
+
+extern JsValue globalThis;
+
+const int CHAR_DOLLAR = 36;      // '$'
+const int CHAR_LBRACE = 123;     // '{'
+const int CHAR_RBRACE = 125;     // '}'
+const int MAX_RESOLVE_DEPTH = 4;
+
+export class VariableContext {
+  string workspaceFolder = "";
+  string file = "";
+  string fileWorkspaceFolder = "";
+  string cwd = "";
+  int lineNumber = 0;
+  int columnNumber = 0;
+  string selectedText = "";
+  bool hasSelection = false;
+  string pathSeparator = "/";
+  string userHome = "";
+  string execPath = "";
+  string execInstallFolder = "";
+  Map<string, string> env = new Map();
+  Map<string, string> config = new Map();
+  (func(string)->string?)? envLookup = null;
+  (func(string)->string?)? configLookup = null;
+}
+
+export constructor VariableContext;
+
+(func()->VariableContext)? contextProvider = null;
+
+export void installVariableContextProvider(func()->VariableContext provider) {
+  contextProvider = provider;
+}
+
+export VariableContext currentVariableContext() {
+  (func()->VariableContext)? p = contextProvider;
+  if (p != null) {
+    func()->VariableContext fn = p as JsValue as func()->VariableContext;
+    return fn();
+  }
+  return new VariableContext();
+}
+
+// Linear backward scan matching upstream hasConfigurationVariable.
+export bool hasVariables(string value) {
+  int unmatchedClosing = 0;
+  int i = value.length - 1;
+  while (i >= 0) {
+    int ch = value.charCodeAt(i);
+    if (ch == CHAR_RBRACE) {
+      unmatchedClosing = unmatchedClosing + 1;
+    } else if (ch == CHAR_LBRACE && unmatchedClosing > 0) {
+      unmatchedClosing = unmatchedClosing - 1;
+      if (i > 0 && value.charCodeAt(i - 1) == CHAR_DOLLAR) {
+        return true;
+      }
+    }
+    i = i - 1;
+  }
+  return false;
+}
+
+string resolveEnvVar(string name, VariableContext ctx) {
+  if (name.length == 0) {
+    return "";
+  }
+  string? direct = ctx.env.get(name);
+  if (direct != null) {
+    return direct;
+  }
+  (func(string)->string?)? lookup = ctx.envLookup;
+  if (lookup != null) {
+    func(string)->string? fn = lookup as JsValue as func(string)->string?;
+    string? fromCb = fn(name);
+    if (fromCb != null) {
+      return fromCb;
+    }
+  }
+  JsValue proc = globalThis.process;
+  if (proc.truthy() && proc.env.truthy()) {
+    JsValue val = proc.env[name];
+    if (val is string) {
+      return val;
+    }
+  }
+  return "";
+}
+
+string? resolveConfigVar(string key, VariableContext ctx) {
+  if (key.length == 0) {
+    return null;
+  }
+  string? direct = ctx.config.get(key);
+  if (direct != null) {
+    return direct;
+  }
+  (func(string)->string?)? lookup = ctx.configLookup;
+  if (lookup != null) {
+    func(string)->string? fn = lookup as JsValue as func(string)->string?;
+    return fn(key);
+  }
+  return null;
+}
+
+string effectiveFileWorkspaceFolder(VariableContext ctx) {
+  if (ctx.fileWorkspaceFolder.length > 0) {
+    return ctx.fileWorkspaceFolder;
+  }
+  return ctx.workspaceFolder;
+}
+
+string? evaluateVariable(string inner, VariableContext ctx) {
+  int colon = inner.indexOf(":");
+  string name = if (colon >= 0) { inner.slice(0, colon) } else { inner };
+  string arg = if (colon >= 0) { inner.slice(colon + 1) } else { "" };
+
+  if (name == "env") {
+    if (arg.length == 0) {
+      return null;
+    }
+    return resolveEnvVar(arg, ctx);
+  }
+  if (name == "config") {
+    if (arg.length == 0) {
+      return null;
+    }
+    return resolveConfigVar(arg, ctx);
+  }
+
+  return match (name) {
+    "workspaceFolder" => if (ctx.workspaceFolder.length > 0) { ctx.workspaceFolder } else { null },
+    "workspaceRoot" => if (ctx.workspaceFolder.length > 0) { ctx.workspaceFolder } else { null },
+    "workspaceFolderBasename" => if (ctx.workspaceFolder.length > 0) { pathBasename(ctx.workspaceFolder) } else { null },
+    "workspaceRootFolderName" => if (ctx.workspaceFolder.length > 0) { pathBasename(ctx.workspaceFolder) } else { null },
+    "file" => if (ctx.file.length > 0) { ctx.file } else { null },
+    "fileWorkspaceFolder" => evaluateFileWorkspaceFolder(ctx),
+    "fileWorkspaceFolderBasename" => evaluateFileWorkspaceFolderBasename(ctx),
+    "relativeFile" => evaluateRelativeFile(ctx),
+    "relativeFileDirname" => evaluateRelativeFileDirname(ctx),
+    "fileBasename" => if (ctx.file.length > 0) { pathBasename(ctx.file) } else { null },
+    "fileBasenameNoExtension" => evaluateFileBasenameNoExt(ctx),
+    "fileDirname" => if (ctx.file.length > 0) { pathDirname(ctx.file) } else { null },
+    "fileDirnameBasename" => if (ctx.file.length > 0) { pathBasename(pathDirname(ctx.file)) } else { null },
+    "fileExtname" => if (ctx.file.length > 0) { pathExtname(ctx.file) } else { null },
+    "cwd" => evaluateCwd(ctx),
+    "lineNumber" => if (ctx.lineNumber > 0) { "" + ctx.lineNumber } else { null },
+    "columnNumber" => if (ctx.columnNumber > 0) { "" + ctx.columnNumber } else { null },
+    "selectedText" => if (ctx.selectedText.length > 0 || ctx.hasSelection) { ctx.selectedText } else { null },
+    "pathSeparator" => ctx.pathSeparator,
+    "/" => ctx.pathSeparator,
+    "userHome" => if (ctx.userHome.length > 0) { ctx.userHome } else { null },
+    "execPath" => if (ctx.execPath.length > 0) { ctx.execPath } else { null },
+    "execInstallFolder" => if (ctx.execInstallFolder.length > 0) { ctx.execInstallFolder } else { null },
+    _ => null
+  };
+}
+
+string? evaluateFileWorkspaceFolder(VariableContext ctx) {
+  if (ctx.file.length == 0) {
+    return null;
+  }
+  string folder = effectiveFileWorkspaceFolder(ctx);
+  return if (folder.length > 0) { folder } else { null };
+}
+
+string? evaluateFileWorkspaceFolderBasename(VariableContext ctx) {
+  string? folder = evaluateFileWorkspaceFolder(ctx);
+  if (folder == null) {
+    return null;
+  }
+  string f = folder;
+  return pathBasename(f);
+}
+
+string? evaluateRelativeFile(VariableContext ctx) {
+  if (ctx.file.length == 0) {
+    return null;
+  }
+  string base = effectiveFileWorkspaceFolder(ctx);
+  if (base.length > 0) {
+    return pathRelative(base, ctx.file);
+  }
+  return ctx.file;
+}
+
+string? evaluateRelativeFileDirname(VariableContext ctx) {
+  if (ctx.file.length == 0) {
+    return null;
+  }
+  string dir = pathDirname(ctx.file);
+  string base = effectiveFileWorkspaceFolder(ctx);
+  if (base.length > 0) {
+    string rel = pathRelative(base, dir);
+    return if (rel.length == 0) { "." } else { rel };
+  }
+  return dir;
+}
+
+string? evaluateFileBasenameNoExt(VariableContext ctx) {
+  if (ctx.file.length == 0) {
+    return null;
+  }
+  string base = pathBasename(ctx.file);
+  string ext = pathExtname(base);
+  if (ext.length > 0) {
+    return base.slice(0, base.length - ext.length);
+  }
+  return base;
+}
+
+string? evaluateCwd(VariableContext ctx) {
+  if (ctx.cwd.length > 0) {
+    return ctx.cwd;
+  }
+  if (ctx.workspaceFolder.length > 0) {
+    return ctx.workspaceFolder;
+  }
+  JsValue proc = globalThis.process;
+  if (proc.truthy() && proc.cwd.truthy()) {
+    return proc.cwd() as string;
+  }
+  return null;
+}
+
+string resolveVariablesInternal(string value, VariableContext ctx, int depth) {
+  int len = value.length;
+  if (len < 4) {
+    return value;
+  }
+  int first = value.indexOf("${");
+  if (first < 0) {
+    return value;
+  }
+  int lastClose = value.lastIndexOf("}");
+  if (lastClose < first + 2) {
+    return value;
+  }
+
+  string[] parts = [];
+  int cursor = 0;
+  int pos = first;
+  while (pos >= 0 && pos + 2 <= lastClose) {
+    // Linear brace-depth scan for the closing '}'
+    int end = pos + 2;
+    int braceDepth = 1;
+    while (end <= lastClose && braceDepth > 0) {
+      int ch = value.charCodeAt(end);
+      if (ch == CHAR_LBRACE) {
+        braceDepth = braceDepth + 1;
+      } else if (ch == CHAR_RBRACE) {
+        braceDepth = braceDepth - 1;
+        if (braceDepth == 0) {
+          break;
+        }
+      }
+      end = end + 1;
+    }
+
+    if (braceDepth != 0) {
+      // Unclosed `${` at pos: advance past `${` so later valid variables still resolve.
+      pos = value.indexOf("${", pos + 2);
+      continue;
+    }
+
+    if (pos > cursor) {
+      parts.push(value.slice(cursor, pos));
+    }
+
+    string inner = value.slice(pos + 2, end);
+    string? resolved = evaluateVariable(inner, ctx);
+    if (resolved != null) {
+      string r = resolved;
+      // Resolve nested variables returned by e.g. ${config:foo} up to MAX_RESOLVE_DEPTH.
+      if (depth + 1 < MAX_RESOLVE_DEPTH && r.length >= 4 && r.indexOf("${") >= 0) {
+        r = resolveVariablesInternal(r, ctx, depth + 1);
+      }
+      parts.push(r);
+    } else {
+      parts.push(value.slice(pos, end + 1));
+    }
+
+    cursor = end + 1;
+    pos = value.indexOf("${", cursor);
+  }
+
+  if (cursor == 0) {
+    return value;
+  }
+  if (cursor < len) {
+    parts.push(value.slice(cursor));
+  }
+  return parts.join("");
+}
+
+export string resolveVariables(string value, VariableContext? ctx = null) {
+  if (value.length < 4 || value.indexOf("${") < 0) {
+    return value;
+  }
+  VariableContext effective = if (ctx != null) { ctx } else { currentVariableContext() };
+  return resolveVariablesInternal(value, effective, 0);
+}
+
+export string[] resolveVariableArray(string[] values, VariableContext? ctx = null) {
+  if (values.length == 0) {
+    return [];
+  }
+  VariableContext effective = if (ctx != null) { ctx } else { currentVariableContext() };
+  string[] out = [];
+  for (int i = 0; i < values.length; i++) {
+    out.push(resolveVariablesInternal(values[i], effective, 0));
+  }
+  return out;
+}
+
+export Map<string, string> resolveVariableMap(Map<string, string> values, VariableContext? ctx = null) {
+  Map<string, string> out = new Map();
+  VariableContext effective = if (ctx != null) { ctx } else { currentVariableContext() };
+  for (string k, string v of values) {
+    out.set(resolveVariablesInternal(k, effective, 0), resolveVariablesInternal(v, effective, 0));
+  }
+  return out;
+}

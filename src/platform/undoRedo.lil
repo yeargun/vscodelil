@@ -1,0 +1,811 @@
+// Undo/Redo service (vs/platform/undoRedo/common/undoRedoService.ts & undoRedo.ts).
+//
+// Maintains per-resource undo/redo edit stacks alongside multi-resource Workspace elements
+// and ordered UndoRedoGroups. Groups unwind in strictly descending `groupOrder` on undo and
+// strictly ascending `groupOrder` on redo, and Workspace elements execute atomically across
+// all impacted resource stacks with lock guards, split fallback, and error recovery.
+
+import { Signal } from "vscode-base/src/common/event";
+
+export enum UndoRedoElementType {
+  Resource,
+  Workspace
+}
+
+enum RemovedReason {
+  None,
+  ExternalRemoval,
+  NoParallelUniverses
+}
+
+int nextGroupId = 0;
+int nextElementId = 0;
+
+export class UndoRedoGroup {
+  int id;
+  int order;
+
+  init() {
+    this.id = nextGroupId;
+    nextGroupId = nextGroupId + 1;
+    this.order = 1;
+  }
+
+  int nextOrder() {
+    if (this.id == 0) {
+      return 0;
+    }
+    int cur = this.order;
+    this.order = this.order + 1;
+    return cur;
+  }
+}
+
+export UndoRedoGroup UNDO_REDO_GROUP_NONE = new UndoRedoGroup();
+
+export UndoRedoGroup createUndoRedoGroup() {
+  return new UndoRedoGroup();
+}
+
+export class UndoRedoElement {
+  int id;
+  UndoRedoElementType type;
+  string label;
+  string code;
+  string resource;
+  string[] resources;
+  func()->void undo;
+  func()->void redo;
+  int groupId;
+  int groupOrder;
+  bool confirmBeforeUndo;
+  bool valid;
+  (func()->UndoRedoElement[])? splitFn;
+  Map<string, RemovedReason> removedResources;
+  Map<string, RemovedReason> invalidatedResources;
+
+  init(string label, string resource, func()->void undo, func()->void redo, int groupId = 0, int groupOrder = 0) {
+    nextElementId = nextElementId + 1;
+    this.id = nextElementId;
+    this.type = UndoRedoElementType.Resource;
+    this.label = label;
+    this.code = "";
+    this.resource = resource;
+    this.resources = if (resource.length > 0) { [resource] } else { [] };
+    this.undo = undo;
+    this.redo = redo;
+    this.groupId = groupId;
+    this.groupOrder = groupOrder;
+    this.confirmBeforeUndo = false;
+    this.valid = true;
+    this.splitFn = null;
+    this.removedResources = new Map();
+    this.invalidatedResources = new Map();
+  }
+
+  bool canSplit() {
+    return this.type == UndoRedoElementType.Workspace && this.splitFn != null;
+  }
+
+  void markResourceRemoved(string res, RemovedReason reason) {
+    if (!this.removedResources.has(res)) {
+      this.removedResources.set(res, reason);
+    }
+  }
+
+  void setResourceValid(string res, bool isValid) {
+    if (this.type == UndoRedoElementType.Resource) {
+      this.valid = isValid;
+      return;
+    }
+    if (isValid) {
+      this.invalidatedResources.delete(res);
+    } else if (!this.invalidatedResources.has(res)) {
+      this.invalidatedResources.set(res, RemovedReason.ExternalRemoval);
+    }
+  }
+
+  bool hasRemovedResources() {
+    return this.removedResources.size > 0;
+  }
+
+  bool hasInvalidatedResources() {
+    return this.invalidatedResources.size > 0;
+  }
+}
+
+export UndoRedoElement createWorkspaceUndoRedoElement(
+  string label,
+  string[] resources,
+  func()->void undo,
+  func()->void redo,
+  int groupId = 0,
+  int groupOrder = 0,
+  (func()->UndoRedoElement[])? splitFn = null
+) {
+  string[] dedup = [];
+  Map<string, bool> seen = new Map();
+  for (int i = 0; i < resources.length; i++) {
+    string r = resources[i];
+    if (r.length > 0 && !seen.has(r)) {
+      seen.set(r, true);
+      dedup.push(r);
+    }
+  }
+  string primary = if (dedup.length > 0) { dedup[0] } else { "" };
+  UndoRedoElement el = new UndoRedoElement(label, primary, undo, redo, groupId, groupOrder);
+  el.resources = dedup;
+  el.splitFn = splitFn;
+  if (dedup.length > 1) {
+    el.type = UndoRedoElementType.Workspace;
+  } else {
+    el.type = UndoRedoElementType.Resource;
+  }
+  return el;
+}
+
+export class UndoRedoStack {
+  string resource;
+  UndoRedoElement[] past;
+  UndoRedoElement[] future;
+  bool locked;
+  int versionId;
+
+  init(string resource) {
+    this.resource = resource;
+    this.past = [];
+    this.future = [];
+    this.locked = false;
+    this.versionId = 1;
+  }
+
+  void dispose() {
+    for (int i = 0; i < this.past.length; i++) {
+      UndoRedoElement el = this.past[i];
+      if (el.type == UndoRedoElementType.Workspace) {
+        el.markResourceRemoved(this.resource, RemovedReason.ExternalRemoval);
+      }
+    }
+    for (int i = 0; i < this.future.length; i++) {
+      UndoRedoElement el = this.future[i];
+      if (el.type == UndoRedoElementType.Workspace) {
+        el.markResourceRemoved(this.resource, RemovedReason.ExternalRemoval);
+      }
+    }
+    this.past = [];
+    this.future = [];
+    this.versionId = this.versionId + 1;
+  }
+
+  void flushAllElements() {
+    this.past = [];
+    this.future = [];
+    this.versionId = this.versionId + 1;
+  }
+
+  void pushElement(UndoRedoElement element) {
+    for (int i = 0; i < this.future.length; i++) {
+      UndoRedoElement f = this.future[i];
+      if (f.type == UndoRedoElementType.Workspace) {
+        f.markResourceRemoved(this.resource, RemovedReason.NoParallelUniverses);
+      }
+    }
+    this.future = [];
+    this.past.push(element);
+    this.versionId = this.versionId + 1;
+  }
+
+  void setElementsValidFlag(bool isValid, func(UndoRedoElement)->bool filter) {
+    for (int i = 0; i < this.past.length; i++) {
+      UndoRedoElement el = this.past[i];
+      if (filter(el)) {
+        el.setResourceValid(this.resource, isValid);
+      }
+    }
+    for (int i = 0; i < this.future.length; i++) {
+      UndoRedoElement el = this.future[i];
+      if (filter(el)) {
+        el.setResourceValid(this.resource, isValid);
+      }
+    }
+  }
+
+  int[] createSnapshot() {
+    int[] ids = [];
+    for (int i = 0; i < this.past.length; i++) {
+      ids.push(this.past[i].id);
+    }
+    for (int i = this.future.length - 1; i >= 0; i--) {
+      ids.push(this.future[i].id);
+    }
+    return ids;
+  }
+
+  void restoreSnapshot(int[] snapshot) {
+    int snapLen = snapshot.length;
+    bool isOk = true;
+    int snapIdx = 0;
+    int removePastAfter = -1;
+    for (int i = 0; i < this.past.length; i++) {
+      UndoRedoElement el = this.past[i];
+      if (isOk && (snapIdx >= snapLen || el.id != snapshot[snapIdx])) {
+        isOk = false;
+        removePastAfter = i;
+      }
+      if (!isOk && el.type == UndoRedoElementType.Workspace) {
+        el.markResourceRemoved(this.resource, RemovedReason.ExternalRemoval);
+      }
+      snapIdx = snapIdx + 1;
+    }
+    int removeFutureBefore = -1;
+    for (int i = this.future.length - 1; i >= 0; i--) {
+      UndoRedoElement el = this.future[i];
+      if (isOk && (snapIdx >= snapLen || el.id != snapshot[snapIdx])) {
+        isOk = false;
+        removeFutureBefore = i;
+      }
+      if (!isOk && el.type == UndoRedoElementType.Workspace) {
+        el.markResourceRemoved(this.resource, RemovedReason.ExternalRemoval);
+      }
+      snapIdx = snapIdx + 1;
+    }
+    if (removePastAfter >= 0) {
+      this.past = this.past.slice(0, removePastAfter);
+    }
+    if (removeFutureBefore >= 0) {
+      this.future = this.future.slice(removeFutureBefore + 1);
+    }
+    this.versionId = this.versionId + 1;
+  }
+
+  UndoRedoElement? getClosestPastElement() {
+    if (this.past.length == 0) {
+      return null;
+    }
+    return this.past[this.past.length - 1];
+  }
+
+  UndoRedoElement? getClosestFutureElement() {
+    if (this.future.length == 0) {
+      return null;
+    }
+    return this.future[this.future.length - 1];
+  }
+
+  bool hasPastElements() {
+    return this.past.length > 0;
+  }
+
+  bool hasFutureElements() {
+    return this.future.length > 0;
+  }
+
+  void splitPastWorkspaceElement(UndoRedoElement toRemove, Map<string, UndoRedoElement> individualMap) {
+    for (int j = this.past.length - 1; j >= 0; j--) {
+      if (this.past[j] == toRemove) {
+        UndoRedoElement? repl = individualMap.get(this.resource);
+        if (repl != null) {
+          this.past[j] = repl;
+        } else {
+          this.past.splice(j, 1);
+        }
+        break;
+      }
+    }
+    this.versionId = this.versionId + 1;
+  }
+
+  void splitFutureWorkspaceElement(UndoRedoElement toRemove, Map<string, UndoRedoElement> individualMap) {
+    for (int j = this.future.length - 1; j >= 0; j--) {
+      if (this.future[j] == toRemove) {
+        UndoRedoElement? repl = individualMap.get(this.resource);
+        if (repl != null) {
+          this.future[j] = repl;
+        } else {
+          this.future.splice(j, 1);
+        }
+        break;
+      }
+    }
+    this.versionId = this.versionId + 1;
+  }
+
+  void moveBackward(UndoRedoElement element) {
+    this.past.pop();
+    this.future.push(element);
+    this.versionId = this.versionId + 1;
+  }
+
+  void moveForward(UndoRedoElement element) {
+    this.future.pop();
+    this.past.push(element);
+    this.versionId = this.versionId + 1;
+  }
+}
+
+// ---- Global service state (flat stack array + O(1) resource lookup map) ----------------
+
+Map<string, UndoRedoStack> stacksByResource = new Map();
+UndoRedoStack[] allStacks = [];
+
+export Signal onDidChangeUndoRedo = new Signal();
+
+UndoRedoStack getOrCreateStack(string resource) {
+  UndoRedoStack? existing = stacksByResource.get(resource);
+  if (existing != null) {
+    return existing;
+  }
+  UndoRedoStack created = new UndoRedoStack(resource);
+  stacksByResource.set(resource, created);
+  allStacks.push(created);
+  return created;
+}
+
+void dropStack(string resource) {
+  UndoRedoStack? stack = stacksByResource.get(resource);
+  if (stack == null) {
+    return;
+  }
+  stack.dispose();
+  stacksByResource.delete(resource);
+  int idx = allStacks.indexOf(stack);
+  if (idx >= 0) {
+    allStacks.splice(idx, 1);
+  }
+}
+
+void dropAffectedStacks(UndoRedoElement element) {
+  for (int i = 0; i < element.resources.length; i++) {
+    dropStack(element.resources[i]);
+  }
+}
+
+bool acquireLocks(UndoRedoStack[] stacks) {
+  for (int i = 0; i < stacks.length; i++) {
+    if (stacks[i].locked) {
+      return false;
+    }
+  }
+  for (int i = 0; i < stacks.length; i++) {
+    stacks[i].locked = true;
+  }
+  return true;
+}
+
+void releaseLocks(UndoRedoStack[] stacks) {
+  for (int i = 0; i < stacks.length; i++) {
+    stacks[i].locked = false;
+  }
+}
+
+string? findClosestUndoResourceInGroup(int groupId) {
+  if (groupId == 0) {
+    return null;
+  }
+  UndoRedoElement? best = null;
+  string? bestRes = null;
+  for (int i = 0; i < allStacks.length; i++) {
+    UndoRedoStack st = allStacks[i];
+    UndoRedoElement? candidate = st.getClosestPastElement();
+    if (candidate != null && candidate.groupId == groupId) {
+      if (best == null || candidate.groupOrder > best.groupOrder) {
+        best = candidate;
+        bestRes = st.resource;
+      }
+    }
+  }
+  return bestRes;
+}
+
+string? findClosestRedoResourceInGroup(int groupId) {
+  if (groupId == 0) {
+    return null;
+  }
+  UndoRedoElement? best = null;
+  string? bestRes = null;
+  for (int i = 0; i < allStacks.length; i++) {
+    UndoRedoStack st = allStacks[i];
+    UndoRedoElement? candidate = st.getClosestFutureElement();
+    if (candidate != null && candidate.groupId == groupId) {
+      if (best == null || candidate.groupOrder < best.groupOrder) {
+        best = candidate;
+        bestRes = st.resource;
+      }
+    }
+  }
+  return bestRes;
+}
+
+void splitWorkspaceElement(UndoRedoElement toRemove, bool isPast, Map<string, RemovedReason>? ignoreMap) {
+  (func()->UndoRedoElement[])? fn = toRemove.splitFn;
+  if (fn == null) {
+    return;
+  }
+  UndoRedoElement[] parts = fn();
+  Map<string, UndoRedoElement> individualMap = new Map();
+  for (int i = 0; i < parts.length; i++) {
+    UndoRedoElement p = parts[i];
+    p.type = UndoRedoElementType.Resource;
+    p.groupId = 0;
+    p.groupOrder = 0;
+    individualMap.set(p.resource, p);
+  }
+  for (int i = 0; i < toRemove.resources.length; i++) {
+    string res = toRemove.resources[i];
+    if (ignoreMap != null && ignoreMap.has(res)) {
+      continue;
+    }
+    UndoRedoStack? st = stacksByResource.get(res);
+    if (st != null) {
+      if (isPast) {
+        st.splitPastWorkspaceElement(toRemove, individualMap);
+      } else {
+        st.splitFutureWorkspaceElement(toRemove, individualMap);
+      }
+    }
+  }
+}
+
+bool executeResourceUndo(UndoRedoStack stack, UndoRedoElement element) {
+  if (!element.valid) {
+    stack.flushAllElements();
+    return false;
+  }
+  UndoRedoStack[] locks = [stack];
+  if (!acquireLocks(locks)) {
+    return false;
+  }
+  stack.moveBackward(element);
+  bool ok = true;
+  try {
+    element.undo();
+  } catch (auto e) {
+    ok = false;
+    dropAffectedStacks(element);
+  }
+  releaseLocks(locks);
+  return ok;
+}
+
+bool executeResourceRedo(UndoRedoStack stack, UndoRedoElement element) {
+  if (!element.valid) {
+    stack.flushAllElements();
+    return false;
+  }
+  UndoRedoStack[] locks = [stack];
+  if (!acquireLocks(locks)) {
+    return false;
+  }
+  stack.moveForward(element);
+  bool ok = true;
+  try {
+    element.redo();
+  } catch (auto e) {
+    ok = false;
+    dropAffectedStacks(element);
+  }
+  releaseLocks(locks);
+  return ok;
+}
+
+bool executeWorkspaceUndo(string resource, UndoRedoElement element) {
+  if (element.hasRemovedResources()) {
+    if (element.canSplit()) {
+      splitWorkspaceElement(element, true, element.removedResources);
+      return undoInternal(resource);
+    }
+    dropAffectedStacks(element);
+    return false;
+  }
+  if (element.hasInvalidatedResources()) {
+    if (element.canSplit()) {
+      splitWorkspaceElement(element, true, element.invalidatedResources);
+      return undoInternal(resource);
+    }
+    dropAffectedStacks(element);
+    return false;
+  }
+
+  UndoRedoStack[] affected = [];
+  bool canRunAll = true;
+  for (int i = 0; i < element.resources.length; i++) {
+    UndoRedoStack? st = stacksByResource.get(element.resources[i]);
+    if (st != null && !st.locked && st.getClosestPastElement() == element) {
+      affected.push(st);
+    } else {
+      canRunAll = false;
+      break;
+    }
+  }
+  if (!canRunAll) {
+    if (element.canSplit()) {
+      splitWorkspaceElement(element, true, null);
+      return undoInternal(resource);
+    }
+    dropAffectedStacks(element);
+    return false;
+  }
+
+  if (!acquireLocks(affected)) {
+    return false;
+  }
+  for (int i = 0; i < affected.length; i++) {
+    affected[i].moveBackward(element);
+  }
+  bool ok = true;
+  try {
+    element.undo();
+  } catch (auto e) {
+    ok = false;
+    dropAffectedStacks(element);
+  }
+  releaseLocks(affected);
+  return ok;
+}
+
+bool executeWorkspaceRedo(string resource, UndoRedoElement element) {
+  if (element.hasRemovedResources()) {
+    if (element.canSplit()) {
+      splitWorkspaceElement(element, false, element.removedResources);
+      return redoInternal(resource);
+    }
+    dropAffectedStacks(element);
+    return false;
+  }
+  if (element.hasInvalidatedResources()) {
+    if (element.canSplit()) {
+      splitWorkspaceElement(element, false, element.invalidatedResources);
+      return redoInternal(resource);
+    }
+    dropAffectedStacks(element);
+    return false;
+  }
+
+  UndoRedoStack[] affected = [];
+  bool canRunAll = true;
+  for (int i = 0; i < element.resources.length; i++) {
+    UndoRedoStack? st = stacksByResource.get(element.resources[i]);
+    if (st != null && !st.locked && st.getClosestFutureElement() == element) {
+      affected.push(st);
+    } else {
+      canRunAll = false;
+      break;
+    }
+  }
+  if (!canRunAll) {
+    if (element.canSplit()) {
+      splitWorkspaceElement(element, false, null);
+      return redoInternal(resource);
+    }
+    dropAffectedStacks(element);
+    return false;
+  }
+
+  if (!acquireLocks(affected)) {
+    return false;
+  }
+  for (int i = 0; i < affected.length; i++) {
+    affected[i].moveForward(element);
+  }
+  bool ok = true;
+  try {
+    element.redo();
+  } catch (auto e) {
+    ok = false;
+    dropAffectedStacks(element);
+  }
+  releaseLocks(affected);
+  return ok;
+}
+
+bool undoInternal(string resource) {
+  UndoRedoStack? stack = stacksByResource.get(resource);
+  if (stack == null) {
+    return false;
+  }
+  UndoRedoElement? element = stack.getClosestPastElement();
+  if (element == null) {
+    return false;
+  }
+
+  // Enforce descending groupOrder within the group before running this element.
+  if (element.groupId != 0) {
+    string? highestRes = findClosestUndoResourceInGroup(element.groupId);
+    if (highestRes != null && highestRes != resource) {
+      UndoRedoStack? highestStack = stacksByResource.get(highestRes);
+      if (highestStack != null && highestStack.getClosestPastElement() != element) {
+        return undoInternal(highestRes);
+      }
+    }
+  }
+
+  int groupId = element.groupId;
+  bool ran = if (element.type == UndoRedoElementType.Workspace) {
+    executeWorkspaceUndo(resource, element)
+  } else {
+    executeResourceUndo(stack, element)
+  };
+
+  if (ran && groupId != 0) {
+    string? nextRes = findClosestUndoResourceInGroup(groupId);
+    if (nextRes != null) {
+      undoInternal(nextRes);
+    }
+  }
+  return ran;
+}
+
+bool redoInternal(string resource) {
+  UndoRedoStack? stack = stacksByResource.get(resource);
+  if (stack == null) {
+    return false;
+  }
+  UndoRedoElement? element = stack.getClosestFutureElement();
+  if (element == null) {
+    return false;
+  }
+
+  // Enforce ascending groupOrder within the group before running this element.
+  if (element.groupId != 0) {
+    string? lowestRes = findClosestRedoResourceInGroup(element.groupId);
+    if (lowestRes != null && lowestRes != resource) {
+      UndoRedoStack? lowestStack = stacksByResource.get(lowestRes);
+      if (lowestStack != null && lowestStack.getClosestFutureElement() != element) {
+        return redoInternal(lowestRes);
+      }
+    }
+  }
+
+  int groupId = element.groupId;
+  bool ran = if (element.type == UndoRedoElementType.Workspace) {
+    executeWorkspaceRedo(resource, element)
+  } else {
+    executeResourceRedo(stack, element)
+  };
+
+  if (ran && groupId != 0) {
+    string? nextRes = findClosestRedoResourceInGroup(groupId);
+    if (nextRes != null) {
+      redoInternal(nextRes);
+    }
+  }
+  return ran;
+}
+
+// ---- Public API ------------------------------------------------------------------------
+
+export void pushElement(UndoRedoElement element) {
+  if (element.resources.length == 0 && element.resource.length > 0) {
+    element.resources = [element.resource];
+  }
+  if (element.resources.length == 0) {
+    return;
+  }
+  if (element.resources.length == 1) {
+    element.type = UndoRedoElementType.Resource;
+    element.resource = element.resources[0];
+  } else {
+    element.type = UndoRedoElementType.Workspace;
+    element.resource = element.resources[0];
+  }
+  for (int i = 0; i < element.resources.length; i++) {
+    UndoRedoStack st = getOrCreateStack(element.resources[i]);
+    st.pushElement(element);
+  }
+  onDidChangeUndoRedo.fire();
+}
+
+export void pushElementInGroup(UndoRedoElement element, UndoRedoGroup group) {
+  element.groupId = group.id;
+  element.groupOrder = group.nextOrder();
+  pushElement(element);
+}
+
+export bool canUndo(string resource) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return false;
+  }
+  return st.hasPastElements();
+}
+
+export bool canRedo(string resource) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return false;
+  }
+  return st.hasFutureElements();
+}
+
+export bool undo(string resource) {
+  if (!canUndo(resource)) {
+    return false;
+  }
+  bool result = undoInternal(resource);
+  onDidChangeUndoRedo.fire();
+  return result;
+}
+
+export bool redo(string resource) {
+  if (!canRedo(resource)) {
+    return false;
+  }
+  bool result = redoInternal(resource);
+  onDidChangeUndoRedo.fire();
+  return result;
+}
+
+export void removeElements(string resource) {
+  if (!stacksByResource.has(resource)) {
+    return;
+  }
+  dropStack(resource);
+  onDidChangeUndoRedo.fire();
+}
+
+export UndoRedoElement? getLastElement(string resource) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null || st.hasFutureElements()) {
+    return null;
+  }
+  return st.getClosestPastElement();
+}
+
+export UndoRedoElement[] getPastElements(string resource) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return [];
+  }
+  return st.past.slice(0);
+}
+
+export UndoRedoElement[] getFutureElements(string resource) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return [];
+  }
+  return st.future.slice(0);
+}
+
+export bool hasElements(string resource) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return false;
+  }
+  return st.hasPastElements() || st.hasFutureElements();
+}
+
+export void setElementsValidFlag(string resource, bool isValid, func(UndoRedoElement)->bool filter) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return;
+  }
+  st.setElementsValidFlag(isValid, filter);
+  onDidChangeUndoRedo.fire();
+}
+
+export int[] createSnapshot(string resource) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return [];
+  }
+  return st.createSnapshot();
+}
+
+export void restoreSnapshot(string resource, int[] snapshot) {
+  UndoRedoStack? st = stacksByResource.get(resource);
+  if (st == null) {
+    return;
+  }
+  st.restoreSnapshot(snapshot);
+  if (!st.hasPastElements() && !st.hasFutureElements()) {
+    dropStack(resource);
+  }
+  onDidChangeUndoRedo.fire();
+}
+
+export void clearAllUndoRedo() {
+  stacksByResource.clear();
+  allStacks = [];
+  onDidChangeUndoRedo.fire();
+}

@@ -1,0 +1,645 @@
+// Main-process Local History & Working Copy Dirty Backup IPC services
+// (mirrors vs/workbench/services/workingCopy/common/workingCopyHistoryService.ts
+// and workingCopyBackupService.ts).
+//
+// Local History layout:
+//   <userData>/User/History/<pathHash>/entries.json
+//     { version: 1, resource: "<path>", entries: [{ id, source, timestamp }] }
+//   <userData>/User/History/<pathHash>/<id><ext>
+//
+// Working Copy Dirty Backups layout:
+//   <userData>/Backups/<workspaceHash>/<pathHash>.bak.json
+//     { path: "<path>", content: "<text>", mtime: <ms> }
+
+import { ipcMain, app, readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, join, extname } from "./node";
+import { jsonStringify, jsonParse, newObject, setProp, toStr, toInt } from "vscode-base/src/common/js";
+import { sortBy, compareStrings } from "vscode-base/src/common/strings";
+
+extern JsValue globalThis;
+
+int DEFAULT_MAX_ENTRIES = 50;
+int DEFAULT_MAX_BYTES = 262144; // 256 KB
+int MAX_BACKUP_BYTES = 1048576; // 1 MB
+string HEX_CHARS = "0123456789abcdef";
+string ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+int idSequence = 0;
+
+class StoredEntry {
+  string id;
+  string source;
+  float timestamp;
+  init(string id, string source, float timestamp) {
+    this.id = id;
+    this.source = source;
+    this.timestamp = timestamp;
+  }
+}
+
+class EntriesDocument {
+  int version;
+  string resource;
+  StoredEntry[] entries;
+  init(string resource, StoredEntry[] entries) {
+    this.version = 1;
+    this.resource = resource;
+    this.entries = entries;
+  }
+}
+
+// ---- hashing and helpers ----------------------------------------------------------------
+
+string intToHex8(int v) {
+  string out = "";
+  for (int i = 7; i >= 0; i--) {
+    int nib = (v >> (i * 4)) & 15;
+    out = out + HEX_CHARS.charAt(nib);
+  }
+  return out;
+}
+
+// Deterministic 62-bit (16 hex char) filesystem-safe hash, zero overflow on 32-bit ints.
+string hashPathKey(string input) {
+  int h1 = 149417;
+  int h2 = 21661362;
+  for (int i = 0; i < input.length; i++) {
+    int ch = input.charCodeAt(i);
+    h1 = (((h1 & 0x01ffffff) * 31) + ch + (h1 >> 13)) & 0x7fffffff;
+    h2 = (((h2 & 0x00ffffff) * 37) + (ch ^ (i & 255)) + (h2 >> 11)) & 0x7fffffff;
+  }
+  return intToHex8(h1) + intToHex8(h2);
+}
+
+float nowEpochMs() {
+  return globalThis.Date.now() as JsValue as float;
+}
+
+int utf8ByteLength(string text) {
+  try {
+    JsValue buf = globalThis.Buffer;
+    if (buf.truthy() && typeof buf.byteLength == "function") {
+      return buf.byteLength(text, "utf8") as JsValue as int;
+    }
+  } catch (auto e) {
+  }
+  return text.length;
+}
+
+string generateEntryId(StoredEntry[] existing) {
+  int base = ID_ALPHABET.length;
+  for (int attempt = 0; attempt < 32; attempt++) {
+    idSequence = (idSequence + 1) & 0x3fffffff;
+    string id = "";
+    for (int i = 0; i < 6; i++) {
+      float r = globalThis.Math.random() as JsValue as float;
+      int idx = ((r * (base as JsValue as float)).floor().toInt() + idSequence + i * 7) % base;
+      if (idx < 0) {
+        idx = -idx;
+      }
+      id = id + ID_ALPHABET.charAt(idx);
+    }
+    bool collision = false;
+    for (StoredEntry e of existing) {
+      if (e.id == id) {
+        collision = true;
+        break;
+      }
+    }
+    if (!collision) {
+      return id;
+    }
+  }
+  return "e" + idSequence;
+}
+
+void writeFileAtomic(string filePath, string content) {
+  string tmp = filePath + ".tmp";
+  try {
+    writeFileSync(tmp, content, "utf8");
+    renameSync(tmp, filePath);
+  } catch (auto e) {
+    try {
+      if (existsSync(tmp)) {
+        rmSync(tmp, object { force: true });
+      }
+    } catch (auto e2) {
+    }
+    writeFileSync(filePath, content, "utf8");
+  }
+}
+
+string argString(JsValue arg, string prop) {
+  if (!arg.truthy()) {
+    return "";
+  }
+  if (arg is string) {
+    return arg;
+  }
+  JsValue v = arg[prop];
+  if (v is string) {
+    return v;
+  }
+  return "";
+}
+
+// ---- Local History storage --------------------------------------------------------------
+
+string historyRootDir() {
+  return join(join(app.getPath("userData"), "User"), "History");
+}
+
+string historyFolderFor(string filePath) {
+  return join(historyRootDir(), hashPathKey(filePath));
+}
+
+string entriesFileFor(string folder) {
+  return join(folder, "entries.json");
+}
+
+string snapshotFileFor(string folder, string id, string filePath) {
+  string ext = extname(filePath);
+  if (ext.length > 0 && !id.endsWith(ext)) {
+    return join(folder, id + ext);
+  }
+  return join(folder, id);
+}
+
+string? resolveExistingSnapshot(string folder, string id, string filePath) {
+  string primary = snapshotFileFor(folder, id, filePath);
+  if (existsSync(primary)) {
+    return primary;
+  }
+  string direct = join(folder, id);
+  if (direct != primary && existsSync(direct)) {
+    return direct;
+  }
+  return null;
+}
+
+EntriesDocument readEntriesDoc(string folder, string filePath) {
+  string metaPath = entriesFileFor(folder);
+  StoredEntry[] entries = [];
+  if (!existsSync(metaPath)) {
+    return new EntriesDocument(filePath, entries);
+  }
+  try {
+    JsValue raw = jsonParse(readFileSync(metaPath, "utf8"));
+    string res = filePath;
+    if (raw.truthy() && raw.resource is string && (raw.resource as string).length > 0) {
+      res = raw.resource as string;
+    }
+    JsValue list = raw.entries;
+    if (list.truthy() && list.isArray()) {
+      int n = list.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        JsValue item = list[i];
+        if (!item.truthy() || !(item.id is string)) {
+          continue;
+        }
+        string id = item.id as string;
+        if (id.length == 0) {
+          continue;
+        }
+        string src = if (item.source is string && (item.source as string).length > 0) { item.source as string } else { "File Saved" };
+        float ts = if (item.timestamp is float) { item.timestamp as JsValue as float } else { 0.0 };
+        entries.push(new StoredEntry(id, src, ts));
+      }
+    }
+    return new EntriesDocument(res, entries);
+  } catch (auto e) {
+    return new EntriesDocument(filePath, entries);
+  }
+}
+
+void writeEntriesDoc(string folder, EntriesDocument doc) {
+  if (doc.entries.length == 0) {
+    try {
+      if (existsSync(folder)) {
+        rmSync(folder, object { recursive: true, force: true });
+      }
+    } catch (auto e) {
+    }
+    return;
+  }
+  mkdirSync(folder, object { recursive: true });
+  JsValue[] serialized = [];
+  for (StoredEntry e of doc.entries) {
+    serialized.push(object { id: e.id, source: e.source, timestamp: e.timestamp });
+  }
+  JsValue payload = object { version: 1, resource: doc.resource, entries: serialized as JsValue };
+  writeFileAtomic(entriesFileFor(folder), jsonStringify(payload));
+}
+
+int compareTimestampAsc(StoredEntry a, StoredEntry b) {
+  if (a.timestamp < b.timestamp) {
+    return -1;
+  }
+  if (a.timestamp > b.timestamp) {
+    return 1;
+  }
+  return compareStrings(a.id, b.id);
+}
+
+int compareTimestampDesc(StoredEntry a, StoredEntry b) {
+  if (a.timestamp > b.timestamp) {
+    return -1;
+  }
+  if (a.timestamp < b.timestamp) {
+    return 1;
+  }
+  return compareStrings(b.id, a.id);
+}
+
+JsValue entryToJs(StoredEntry e, string filePath) {
+  return object { id: e.id, source: e.source, timestamp: e.timestamp, path: filePath };
+}
+
+JsValue handleHistoryAdd(JsValue arg) {
+  string filePath = argString(arg, "path");
+  if (filePath.length == 0) {
+    return object { id: "", source: "", timestamp: 0.0, path: "", deduplicated: false, skipped: true };
+  }
+  string content = if (arg.content is string) { arg.content as string } else { "" };
+  string src = if (arg.source is string && (arg.source as string).trim().length > 0) { (arg.source as string).trim() } else { "File Saved" };
+  bool allowDuplicate = arg.allowDuplicate.truthy();
+  int maxEntries = DEFAULT_MAX_ENTRIES;
+  if (arg.maxEntries is float) {
+    int m = toInt(arg.maxEntries);
+    if (m > 0) {
+      maxEntries = m;
+    }
+  }
+  int maxBytes = DEFAULT_MAX_BYTES;
+  if (arg.maxSizeBytes is float) {
+    int b = toInt(arg.maxSizeBytes);
+    if (b > 0) {
+      maxBytes = b;
+    }
+  }
+
+  if (content.length > maxBytes || utf8ByteLength(content) > maxBytes) {
+    return object { id: "", source: src, timestamp: 0.0, path: filePath, deduplicated: false, skipped: true };
+  }
+
+  string folder = historyFolderFor(filePath);
+  EntriesDocument doc = readEntriesDoc(folder, filePath);
+  doc.resource = filePath;
+  doc.entries = sortBy(doc.entries, compareTimestampAsc);
+
+  // Deduplicate when identical to most recent snapshot.
+  if (!allowDuplicate && doc.entries.length > 0) {
+    StoredEntry latest = doc.entries[doc.entries.length - 1];
+    string? prevSnap = resolveExistingSnapshot(folder, latest.id, filePath);
+    if (prevSnap != null) {
+      try {
+        string prevContent = readFileSync(prevSnap, "utf8");
+        if (prevContent == content) {
+          return object { id: latest.id, source: latest.source, timestamp: latest.timestamp, path: filePath, deduplicated: true, skipped: false };
+        }
+      } catch (auto e) {
+      }
+    }
+  }
+
+  mkdirSync(folder, object { recursive: true });
+  string id = generateEntryId(doc.entries);
+  float ts = nowEpochMs();
+  // Guarantee strictly monotonic timestamp if two entries land in the same ms.
+  if (doc.entries.length > 0) {
+    float prevTs = doc.entries[doc.entries.length - 1].timestamp;
+    if (ts <= prevTs) {
+      ts = prevTs + 1.0;
+    }
+  }
+  string snapPath = snapshotFileFor(folder, id, filePath);
+  writeFileAtomic(snapPath, content);
+
+  StoredEntry created = new StoredEntry(id, src, ts);
+  doc.entries.push(created);
+
+  // Enforce max entries per file, removing oldest snapshots from disk.
+  while (doc.entries.length > maxEntries) {
+    StoredEntry oldest = doc.entries[0];
+    doc.entries.splice(0, 1);
+    string? oldSnap = resolveExistingSnapshot(folder, oldest.id, filePath);
+    if (oldSnap != null) {
+      try {
+        rmSync(oldSnap, object { force: true });
+      } catch (auto e) {
+      }
+    }
+  }
+
+  writeEntriesDoc(folder, doc);
+  return object { id: created.id, source: created.source, timestamp: created.timestamp, path: filePath, deduplicated: false, skipped: false };
+}
+
+JsValue handleHistoryList(JsValue arg) {
+  string filePath = argString(arg, "path");
+  JsValue[] out = [];
+  if (filePath.length == 0) {
+    return out as JsValue;
+  }
+  string folder = historyFolderFor(filePath);
+  EntriesDocument doc = readEntriesDoc(folder, filePath);
+  StoredEntry[] valid = [];
+  for (StoredEntry e of doc.entries) {
+    if (resolveExistingSnapshot(folder, e.id, filePath) != null) {
+      valid.push(e);
+    }
+  }
+  StoredEntry[] sorted = sortBy(valid, compareTimestampDesc);
+  for (StoredEntry e of sorted) {
+    out.push(entryToJs(e, filePath));
+  }
+  return out as JsValue;
+}
+
+JsValue handleHistoryRead(JsValue arg) {
+  string filePath = argString(arg, "path");
+  string id = argString(arg, "id");
+  if (filePath.length == 0 || id.length == 0) {
+    return null as JsValue;
+  }
+  string folder = historyFolderFor(filePath);
+  string? snap = resolveExistingSnapshot(folder, id, filePath);
+  if (snap == null) {
+    return null as JsValue;
+  }
+  try {
+    return readFileSync(snap, "utf8") as JsValue;
+  } catch (auto e) {
+    return null as JsValue;
+  }
+}
+
+JsValue handleHistoryDelete(JsValue arg) {
+  string filePath = argString(arg, "path");
+  string id = argString(arg, "id");
+  if (filePath.length == 0 || id.length == 0) {
+    return false as JsValue;
+  }
+  string folder = historyFolderFor(filePath);
+  EntriesDocument doc = readEntriesDoc(folder, filePath);
+  int idx = -1;
+  for (int i = 0; i < doc.entries.length; i++) {
+    if (doc.entries[i].id == id) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    return false as JsValue;
+  }
+  doc.entries.splice(idx, 1);
+  string? snap = resolveExistingSnapshot(folder, id, filePath);
+  if (snap != null) {
+    try {
+      rmSync(snap, object { force: true });
+    } catch (auto e) {
+    }
+  }
+  writeEntriesDoc(folder, doc);
+  return true as JsValue;
+}
+
+JsValue handleHistoryRename(JsValue arg) {
+  string filePath = argString(arg, "path");
+  string id = argString(arg, "id");
+  string nextSource = argString(arg, "source").trim();
+  if (filePath.length == 0 || id.length == 0 || nextSource.length == 0) {
+    return false as JsValue;
+  }
+  string folder = historyFolderFor(filePath);
+  EntriesDocument doc = readEntriesDoc(folder, filePath);
+  bool found = false;
+  for (StoredEntry e of doc.entries) {
+    if (e.id == id) {
+      e.source = nextSource;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    return false as JsValue;
+  }
+  writeEntriesDoc(folder, doc);
+  return true as JsValue;
+}
+
+JsValue handleHistoryListAllResources() {
+  string root = historyRootDir();
+  string[] resources = [];
+  if (!existsSync(root)) {
+    return resources as JsValue;
+  }
+  try {
+    JsValue dirs = readdirSync(root, null as JsValue);
+    int n = dirs.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      string sub = dirs[i] as string;
+      string folder = join(root, sub);
+      string metaPath = entriesFileFor(folder);
+      if (!existsSync(metaPath)) {
+        continue;
+      }
+      try {
+        JsValue raw = jsonParse(readFileSync(metaPath, "utf8"));
+        if (raw.truthy() && raw.resource is string && raw.entries.truthy() && raw.entries.isArray()) {
+          int count = raw.entries.length as JsValue as int;
+          string res = raw.resource as string;
+          if (count > 0 && res.length > 0 && resources.indexOf(res) < 0) {
+            resources.push(res);
+          }
+        }
+      } catch (auto e) {
+      }
+    }
+  } catch (auto e) {
+  }
+  string[] sorted = sortBy(resources, compareStrings);
+  return sorted as JsValue;
+}
+
+JsValue handleHistoryDeleteAll() {
+  string root = historyRootDir();
+  try {
+    if (existsSync(root)) {
+      rmSync(root, object { recursive: true, force: true });
+    }
+    return true as JsValue;
+  } catch (auto e) {
+    return false as JsValue;
+  }
+}
+
+// ---- Working Copy Dirty Backups storage -------------------------------------------------
+
+string backupWorkspaceDir(string workspaceFolder) {
+  string key = if (workspaceFolder.length > 0) { workspaceFolder } else { "default" };
+  return join(join(app.getPath("userData"), "Backups"), hashPathKey(key));
+}
+
+string backupFileFor(string workspaceFolder, string filePath) {
+  return join(backupWorkspaceDir(workspaceFolder), hashPathKey(filePath) + ".bak.json");
+}
+
+string argWorkspace(JsValue arg) {
+  if (!arg.truthy()) {
+    return "";
+  }
+  if (arg is string) {
+    return "";
+  }
+  JsValue w = arg.workspace;
+  if (w is string) {
+    return w;
+  }
+  return "";
+}
+
+JsValue handleBackupWrite(JsValue arg) {
+  string filePath = argString(arg, "path");
+  if (filePath.length == 0) {
+    return false as JsValue;
+  }
+  string content = if (arg.content is string) { arg.content as string } else { "" };
+  if (content.length > MAX_BACKUP_BYTES || utf8ByteLength(content) > MAX_BACKUP_BYTES) {
+    return false as JsValue;
+  }
+  string ws = argWorkspace(arg);
+  string dir = backupWorkspaceDir(ws);
+  try {
+    mkdirSync(dir, object { recursive: true });
+    JsValue payload = object { path: filePath, content: content, mtime: nowEpochMs() };
+    writeFileAtomic(backupFileFor(ws, filePath), jsonStringify(payload));
+    return true as JsValue;
+  } catch (auto e) {
+    return false as JsValue;
+  }
+}
+
+JsValue handleBackupRead(JsValue arg) {
+  string filePath = argString(arg, "path");
+  if (filePath.length == 0) {
+    return object { found: false, path: "", content: null as JsValue, mtime: 0.0 };
+  }
+  string ws = argWorkspace(arg);
+  string target = backupFileFor(ws, filePath);
+  if (!existsSync(target)) {
+    return object { found: false, path: filePath, content: null as JsValue, mtime: 0.0 };
+  }
+  try {
+    JsValue parsed = jsonParse(readFileSync(target, "utf8"));
+    if (parsed.truthy() && parsed.content is string) {
+      float mtime = if (parsed.mtime is float) { parsed.mtime as JsValue as float } else { 0.0 };
+      string p = if (parsed.path is string) { parsed.path as string } else { filePath };
+      return object { found: true, path: p, content: parsed.content, mtime: mtime };
+    }
+  } catch (auto e) {
+  }
+  return object { found: false, path: filePath, content: null as JsValue, mtime: 0.0 };
+}
+
+JsValue handleBackupDiscard(JsValue arg) {
+  string filePath = argString(arg, "path");
+  if (filePath.length == 0) {
+    return false as JsValue;
+  }
+  string ws = argWorkspace(arg);
+  string target = backupFileFor(ws, filePath);
+  try {
+    if (existsSync(target)) {
+      rmSync(target, object { force: true });
+    }
+    return true as JsValue;
+  } catch (auto e) {
+    return false as JsValue;
+  }
+}
+
+JsValue handleBackupList(JsValue arg) {
+  string ws = if (arg is string) { arg } else { argWorkspace(arg) };
+  string dir = backupWorkspaceDir(ws);
+  string[] out = [];
+  if (!existsSync(dir)) {
+    return out as JsValue;
+  }
+  try {
+    JsValue names = readdirSync(dir, null as JsValue);
+    int n = names.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      string name = names[i] as string;
+      if (!name.endsWith(".bak.json")) {
+        continue;
+      }
+      try {
+        JsValue parsed = jsonParse(readFileSync(join(dir, name), "utf8"));
+        if (parsed.truthy() && parsed.path is string) {
+          string p = parsed.path as string;
+          if (p.length > 0 && out.indexOf(p) < 0) {
+            out.push(p);
+          }
+        }
+      } catch (auto e) {
+      }
+    }
+  } catch (auto e) {
+  }
+  string[] sorted = sortBy(out, compareStrings);
+  return sorted as JsValue;
+}
+
+JsValue handleBackupDiscardAll(JsValue arg) {
+  string ws = if (arg is string) { arg } else { argWorkspace(arg) };
+  string dir = backupWorkspaceDir(ws);
+  try {
+    if (existsSync(dir)) {
+      rmSync(dir, object { recursive: true, force: true });
+    }
+    return true as JsValue;
+  } catch (auto e) {
+    return false as JsValue;
+  }
+}
+
+// ---- IPC registration -------------------------------------------------------------------
+
+export void registerLocalHistoryMain() {
+  ipcMain.handle("localHistory.addEntry", (JsValue event, JsValue arg) => {
+    return handleHistoryAdd(arg);
+  });
+  ipcMain.handle("localHistory.listEntries", (JsValue event, JsValue arg) => {
+    return handleHistoryList(arg);
+  });
+  ipcMain.handle("localHistory.readEntry", (JsValue event, JsValue arg) => {
+    return handleHistoryRead(arg);
+  });
+  ipcMain.handle("localHistory.deleteEntry", (JsValue event, JsValue arg) => {
+    return handleHistoryDelete(arg);
+  });
+  ipcMain.handle("localHistory.renameEntry", (JsValue event, JsValue arg) => {
+    return handleHistoryRename(arg);
+  });
+  ipcMain.handle("localHistory.listAllResources", (JsValue event, JsValue arg) => {
+    return handleHistoryListAllResources();
+  });
+  ipcMain.handle("localHistory.deleteAll", (JsValue event, JsValue arg) => {
+    return handleHistoryDeleteAll();
+  });
+
+  ipcMain.handle("backup.write", (JsValue event, JsValue arg) => {
+    return handleBackupWrite(arg);
+  });
+  ipcMain.handle("backup.read", (JsValue event, JsValue arg) => {
+    return handleBackupRead(arg);
+  });
+  ipcMain.handle("backup.discard", (JsValue event, JsValue arg) => {
+    return handleBackupDiscard(arg);
+  });
+  ipcMain.handle("backup.list", (JsValue event, JsValue arg) => {
+    return handleBackupList(arg);
+  });
+  ipcMain.handle("backup.discardAll", (JsValue event, JsValue arg) => {
+    return handleBackupDiscardAll(arg);
+  });
+}

@@ -3,6 +3,7 @@
 
 import { Emitter, Signal, Disposable } from "vscode-base/src/common/event";
 import { Event, KeyboardEvent, asKey, document, console } from "vscode-base/src/browser/dom";
+import { evalWhenWithMap } from "./contextKeyExpr";
 
 // ---- commands ------------------------------------------------------------------------
 
@@ -100,56 +101,9 @@ bool truthyContext(string key) {
   return v.length > 0 && v != "false" && v != "0";
 }
 
-// Evaluates a `when` clause: `a && !b || c == 'x' && d != y`, `a =~ /re/` unsupported.
+// Evaluates a `when` clause via the full AST-arena contextkey engine (&&, ||, !, (), ==, !=, <, <=, >, >=, in, not in, =~ /re/).
 export bool contextMatches(string when) {
-  string w = when.trim();
-  if (w.length == 0) {
-    return true;
-  }
-  string[] ors = w.split("||");
-  for (string alt of ors) {
-    bool all = true;
-    string[] ands = alt.split("&&");
-    for (string raw of ands) {
-      if (!termMatches(raw.trim())) {
-        all = false;
-        break;
-      }
-    }
-    if (all) {
-      return true;
-    }
-  }
-  return false;
-}
-
-string unquote(string s) {
-  string t = s.trim();
-  if (t.length >= 2 && (t.startsWith("'") || t.startsWith("\""))) {
-    return t.slice(1, t.length - 1);
-  }
-  return t;
-}
-
-bool termMatches(string term) {
-  if (term == "true") {
-    return true;
-  }
-  if (term == "false") {
-    return false;
-  }
-  int ne = term.indexOf("!=");
-  if (ne > 0) {
-    return getContext(term.slice(0, ne).trim()) != unquote(term.slice(ne + 2));
-  }
-  int eq = term.indexOf("==");
-  if (eq > 0) {
-    return getContext(term.slice(0, eq).trim()) == unquote(term.slice(eq + 2));
-  }
-  if (term.startsWith("!")) {
-    return !truthyContext(term.slice(1).trim());
-  }
-  return truthyContext(term);
+  return evalWhenWithMap(when, contextKeys);
 }
 
 // ---- keybindings ---------------------------------------------------------------------

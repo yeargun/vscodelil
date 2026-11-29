@@ -1,0 +1,230 @@
+// Main-process storage IPC service (vs/platform/storage/electron-main).
+//
+// Persists application/profile storage to `<userData>/globalStorage/storage.json` and
+// workspace-scoped storage to `<userData>/workspaceStorage/<hash>/storage.json` using
+// atomic temp-file + rename writes with direct-write fallback.
+
+import { ipcMain, app, join, dirname, existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync } from "./node";
+import { jsonParse, jsonPretty, newObject, setProp, objectKeys, toStr, isUndefined } from "vscode-base/src/common/js";
+
+string HEX_DIGITS = "0123456789abcdef";
+int writeSequence = 0;
+
+// ---- Deterministic 16-hex-char workspace storage hash ----------------------------------
+
+string uint32ToHex(int v) {
+  string out = "";
+  int shift = 28;
+  while (shift >= 0) {
+    int nib = (v >> shift) & 15;
+    out = out + HEX_DIGITS.charAt(nib);
+    shift = shift - 4;
+  }
+  return out;
+}
+
+export string workspaceStorageHash(string workspaceKey) {
+  if (workspaceKey.length == 0) {
+    return "empty";
+  }
+  // Dual independent 32-bit hashes (FNV-1a + DJB2-xor) for a collision-resistant 16-char hex directory id.
+  int h1 = -2128831035; // 0x811c9dc5
+  int h2 = 5381;
+  for (int i = 0; i < workspaceKey.length; i++) {
+    int c = workspaceKey.charCodeAt(i);
+    h1 = h1 ^ c;
+    h1 = (h1 + (h1 << 1) + (h1 << 4) + (h1 << 7) + (h1 << 8) + (h1 << 24)) | 0;
+    h2 = (((h2 << 5) + h2) ^ c) | 0;
+  }
+  return uint32ToHex(h1) + uint32ToHex(h2);
+}
+
+export string globalStoragePath(string userDataDir) {
+  return join(join(userDataDir, "globalStorage"), "storage.json");
+}
+
+export string workspaceStoragePath(string userDataDir, string workspaceKey) {
+  string hash = workspaceStorageHash(workspaceKey);
+  return join(join(join(userDataDir, "workspaceStorage"), hash), "storage.json");
+}
+
+// ---- JSON & atomic file helpers --------------------------------------------------------
+
+JsValue readJsonObject(string filePath) {
+  if (!existsSync(filePath)) {
+    return newObject();
+  }
+  try {
+    string raw = readFileSync(filePath, "utf8");
+    if (raw.trim().length == 0) {
+      return newObject();
+    }
+    JsValue parsed = jsonParse(raw);
+    if (parsed.truthy() && typeof parsed == "object" && !parsed.isArray()) {
+      return parsed;
+    }
+  } catch (auto e) {
+  }
+  return newObject();
+}
+
+JsValue ensureObjectField(JsValue parent, string field) {
+  JsValue cur = parent[field];
+  if (cur.truthy() && typeof cur == "object" && !cur.isArray()) {
+    return cur;
+  }
+  return newObject();
+}
+
+JsValue clonePlainObject(JsValue src) {
+  JsValue out = newObject();
+  if (!src.truthy() || typeof src != "object" || src.isArray()) {
+    return out;
+  }
+  string[] keys = objectKeys(src);
+  for (int i = 0; i < keys.length; i++) {
+    string k = keys[i];
+    JsValue v = src[k];
+    if (!isUndefined(v) && !JS.strictEqual(v, null as JsValue)) {
+      setProp(out, k, v);
+    }
+  }
+  return out;
+}
+
+export bool atomicWriteFile(string filePath, string content) {
+  string dir = dirname(filePath);
+  try {
+    mkdirSync(dir, object { recursive: true });
+  } catch (auto e) {
+    return false;
+  }
+  writeSequence = writeSequence + 1;
+  string tmpPath = filePath + ".tmp." + toStr(writeSequence as JsValue);
+  try {
+    writeFileSync(tmpPath, content, "utf8");
+    renameSync(tmpPath, filePath);
+    return true;
+  } catch (auto e) {
+    try {
+      if (existsSync(tmpPath)) {
+        rmSync(tmpPath, object { force: true });
+      }
+    } catch (auto e2) {
+    }
+    try {
+      writeFileSync(filePath, content, "utf8");
+      return true;
+    } catch (auto e3) {
+      return false;
+    }
+  }
+}
+
+// ---- Load / Save operations (usable directly from tests and IPC handlers) --------------
+
+export JsValue loadStorageFromDisk(string userDataDir, string workspaceKey) {
+  JsValue globalDoc = readJsonObject(globalStoragePath(userDataDir));
+  JsValue globalTargets = ensureObjectField(globalDoc, "targets");
+
+  JsValue appData = ensureObjectField(globalDoc, "application");
+  JsValue profData = ensureObjectField(globalDoc, "profile");
+  JsValue appTargets = ensureObjectField(globalTargets, "application");
+  JsValue profTargets = ensureObjectField(globalTargets, "profile");
+
+  JsValue wsData = newObject();
+  JsValue wsTargets = newObject();
+  if (workspaceKey.length > 0) {
+    JsValue wsDoc = readJsonObject(workspaceStoragePath(userDataDir, workspaceKey));
+    wsData = ensureObjectField(wsDoc, "workspace");
+    wsTargets = ensureObjectField(wsDoc, "targets");
+  }
+
+  return object {
+    application: appData,
+    profile: profData,
+    workspace: wsData,
+    targets: object {
+      application: appTargets,
+      profile: profTargets,
+      workspace: wsTargets
+    }
+  };
+}
+
+export bool saveStorageToDisk(string userDataDir, JsValue payload) {
+  if (!payload.truthy() || typeof payload != "object") {
+    return false;
+  }
+  string workspaceKey = "";
+  JsValue rawWsKey = payload.workspaceKey;
+  if (rawWsKey is string) {
+    workspaceKey = rawWsKey;
+  }
+
+  JsValue targetsPayload = ensureObjectField(payload, "targets");
+  bool hasApp = payload.application.truthy() && typeof payload.application == "object";
+  bool hasProfile = payload.profile.truthy() && typeof payload.profile == "object";
+  bool hasWs = payload.workspace.truthy() && typeof payload.workspace == "object";
+
+  bool ok = true;
+
+  if (hasApp || hasProfile) {
+    string gPath = globalStoragePath(userDataDir);
+    JsValue existing = readJsonObject(gPath);
+    JsValue existingTargets = ensureObjectField(existing, "targets");
+
+    JsValue nextApp = if (hasApp) { clonePlainObject(payload.application) } else { ensureObjectField(existing, "application") };
+    JsValue nextProfile = if (hasProfile) { clonePlainObject(payload.profile) } else { ensureObjectField(existing, "profile") };
+    JsValue nextAppTargets = if (hasApp && targetsPayload.application.truthy()) { clonePlainObject(targetsPayload.application) } else { ensureObjectField(existingTargets, "application") };
+    JsValue nextProfTargets = if (hasProfile && targetsPayload.profile.truthy()) { clonePlainObject(targetsPayload.profile) } else { ensureObjectField(existingTargets, "profile") };
+
+    JsValue doc = object {
+      version: 1,
+      application: nextApp,
+      profile: nextProfile,
+      targets: object {
+        application: nextAppTargets,
+        profile: nextProfTargets
+      }
+    };
+    if (!atomicWriteFile(gPath, jsonPretty(doc) + "\n")) {
+      ok = false;
+    }
+  }
+
+  if (hasWs && workspaceKey.length > 0) {
+    string wPath = workspaceStoragePath(userDataDir, workspaceKey);
+    JsValue nextWs = clonePlainObject(payload.workspace);
+    JsValue nextWsTargets = if (targetsPayload.workspace.truthy()) { clonePlainObject(targetsPayload.workspace) } else { newObject() };
+    JsValue wsDoc = object {
+      version: 1,
+      workspaceKey: workspaceKey,
+      workspace: nextWs,
+      targets: nextWsTargets
+    };
+    if (!atomicWriteFile(wPath, jsonPretty(wsDoc) + "\n")) {
+      ok = false;
+    }
+  }
+
+  return ok;
+}
+
+// ---- Electron IPC registration ---------------------------------------------------------
+
+export void registerStorage() {
+  ipcMain.handle("storage.load", (JsValue event, JsValue arg) => {
+    string wsKey = "";
+    if (arg is string) {
+      wsKey = arg;
+    } else if (arg.truthy() && typeof arg == "object" && arg.workspaceKey is string) {
+      wsKey = arg.workspaceKey as string;
+    }
+    return loadStorageFromDisk(app.getPath("userData"), wsKey);
+  });
+
+  ipcMain.on("storage.save", (JsValue event, JsValue arg) => {
+    saveStorageToDisk(app.getPath("userData"), arg);
+  });
+}

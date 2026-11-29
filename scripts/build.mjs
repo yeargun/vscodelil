@@ -50,7 +50,7 @@ const step = (label, fn) => {
 
 function compile(entry, output, extra) {
   const lockArgs = writeLock ? ["--write-lock"] : [];
-  execFileSync(lilscript, [entry, ...extra, ...lockArgs, "--profile", profile, "-o", output], { cwd: root, stdio: "inherit" });
+  execFileSync(lilscript, [entry, ...extra, ...lockArgs, "--retained-bytes", "1073741824", "--profile", profile, "-o", output], { cwd: root, stdio: "inherit" });
 }
 
 const GRAMMAR_FILES = [

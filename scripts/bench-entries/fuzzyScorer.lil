@@ -1,0 +1,30 @@
+// Benchmark entry shim for Case 1: Fuzzy Scorer (vs/base/common/fuzzyScorer)
+// Compiles src/workbench/parts/quickinput/fuzzyScorer.lil cleanly as an ES module
+// without modifying src/ or lilscript.lock.
+
+import {
+  FuzzyScore,
+  ItemScore,
+  PreparedQuery,
+  ScorerItem,
+  ScorerCache,
+  scoreFuzzy,
+  scoreItemFuzzy,
+  compareItemsByFuzzyScore,
+  prepareQuery
+} from "../../src/workbench/parts/quickinput/fuzzyScorer";
+
+export {
+  scoreFuzzy,
+  scoreItemFuzzy,
+  compareItemsByFuzzyScore,
+  prepareQuery
+};
+
+export ScorerItem createScorerItem(string label, string description, string path) {
+  return new ScorerItem(label, description, path);
+}
+
+export ScorerCache createScorerCache() {
+  return new ScorerCache();
+}

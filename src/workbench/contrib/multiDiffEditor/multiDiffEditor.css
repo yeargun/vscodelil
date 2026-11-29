@@ -1,0 +1,445 @@
+/* Multi-Diff Editor (VS Code theme-variable styling) */
+
+.vscodelil-multi-diff {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--vscode-multiDiffEditor-background, var(--vscode-editor-background, #1e1e1e));
+  color: var(--vscode-editor-foreground, #cccccc);
+  outline: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+}
+
+/* ---- header toolbar ---- */
+
+.vscodelil-multi-diff .multi-diff-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 36px;
+  padding: 0 14px;
+  flex: 0 0 auto;
+  background-color: var(--vscode-multiDiffEditor-headerBackground, var(--vscode-editorGroupHeader-tabsBackground, #252526));
+  border-bottom: 1px solid var(--vscode-multiDiffEditor-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+  box-sizing: border-box;
+}
+
+.vscodelil-multi-diff .multi-diff-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vscodelil-multi-diff .multi-diff-title {
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--vscode-foreground, #cccccc);
+}
+
+.vscodelil-multi-diff .multi-diff-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground, rgba(204, 204, 204, 0.75));
+}
+
+.vscodelil-multi-diff .multi-diff-summary-files {
+  white-space: nowrap;
+}
+
+.vscodelil-multi-diff .multi-diff-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.vscodelil-multi-diff .multi-diff-toolbar-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background-color: var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+}
+
+.vscodelil-multi-diff .multi-diff-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-icon-foreground, #c5c5c5);
+  cursor: pointer;
+}
+
+.vscodelil-multi-diff .multi-diff-icon-btn:hover {
+  background-color: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.vscodelil-multi-diff .multi-diff-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-foreground, #cccccc);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.vscodelil-multi-diff .multi-diff-toggle-btn:hover {
+  background-color: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.vscodelil-multi-diff .multi-diff-toggle-btn.active {
+  background-color: var(--vscode-inputOption-activeBackground, rgba(0, 127, 212, 0.35));
+  border-color: var(--vscode-inputOption-activeBorder, #007fd4);
+  color: var(--vscode-inputOption-activeForeground, #ffffff);
+}
+
+/* ---- scrollable body ---- */
+
+.vscodelil-multi-diff .multi-diff-scroll {
+  flex: 1 1 0%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px 16px 32px 16px;
+  box-sizing: border-box;
+}
+
+.vscodelil-multi-diff .multi-diff-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 16px;
+  color: var(--vscode-descriptionForeground, rgba(204, 204, 204, 0.7));
+  font-size: 13px;
+}
+
+/* ---- collapsible file cards ---- */
+
+.vscodelil-multi-diff .multi-diff-card {
+  margin-bottom: 14px;
+  border: 1px solid var(--vscode-multiDiffEditor-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+  border-radius: 4px;
+  background-color: var(--vscode-editor-background, #1e1e1e);
+  overflow: visible;
+}
+
+.vscodelil-multi-diff .multi-diff-card-header {
+  position: sticky;
+  top: -12px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  background-color: var(--vscode-multiDiffEditor-headerBackground, var(--vscode-editorGroupHeader-tabsBackground, #252526));
+  border-bottom: 1px solid var(--vscode-multiDiffEditor-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.3)));
+  border-radius: 3px 3px 0 0;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  box-sizing: border-box;
+}
+
+.vscodelil-multi-diff .multi-diff-card.collapsed .multi-diff-card-header {
+  border-bottom: none;
+  border-radius: 3px;
+}
+
+.vscodelil-multi-diff .multi-diff-card-header:hover {
+  background-color: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.05));
+}
+
+.vscodelil-multi-diff .multi-diff-twistie {
+  flex: 0 0 auto;
+  font-size: 14px;
+  color: var(--vscode-icon-foreground, #c5c5c5);
+}
+
+.vscodelil-multi-diff .multi-diff-file-icon {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vscodelil-multi-diff .multi-diff-file-name-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.vscodelil-multi-diff .multi-diff-file-basename {
+  font-weight: 600;
+  color: var(--vscode-foreground, #cccccc);
+  white-space: nowrap;
+}
+
+.vscodelil-multi-diff .multi-diff-file-dir {
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground, rgba(204, 204, 204, 0.65));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vscodelil-multi-diff .multi-diff-status-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  width: 16px;
+  text-align: center;
+}
+
+.vscodelil-multi-diff .status-modified {
+  color: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d);
+}
+
+.vscodelil-multi-diff .status-added,
+.vscodelil-multi-diff .status-untracked {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
+.vscodelil-multi-diff .status-deleted {
+  color: var(--vscode-gitDecoration-deletedResourceForeground, #c74e39);
+}
+
+.vscodelil-multi-diff .status-renamed {
+  color: var(--vscode-gitDecoration-renamedResourceForeground, #73c991);
+}
+
+.vscodelil-multi-diff .status-conflicted {
+  color: var(--vscode-gitDecoration-conflictingResourceForeground, #e4676b);
+}
+
+/* ---- +added / -removed pill badges ---- */
+
+.vscodelil-multi-diff .multi-diff-card-stats {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.vscodelil-multi-diff .multi-diff-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: Menlo, Monaco, Consolas, "Courier New", monospace;
+  line-height: 15px;
+}
+
+.vscodelil-multi-diff .pill-add {
+  background-color: var(--vscode-diffEditor-insertedLineBackground, rgba(115, 201, 145, 0.2));
+  color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
+.vscodelil-multi-diff .pill-del {
+  background-color: var(--vscode-diffEditor-removedLineBackground, rgba(255, 85, 85, 0.2));
+  color: var(--vscode-gitDecoration-deletedResourceForeground, #f14c4c);
+}
+
+.vscodelil-multi-diff .pill-none {
+  background-color: rgba(128, 128, 128, 0.16);
+  color: var(--vscode-descriptionForeground, #888888);
+}
+
+.vscodelil-multi-diff .multi-diff-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.vscodelil-multi-diff .multi-diff-card-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-icon-foreground, #c5c5c5);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.vscodelil-multi-diff .multi-diff-card-btn:hover {
+  background-color: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.35));
+}
+
+.vscodelil-multi-diff .merge-link-btn {
+  background-color: var(--vscode-button-secondaryBackground, rgba(255, 166, 0, 0.18));
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+
+/* ---- card diff body ---- */
+
+.vscodelil-multi-diff .multi-diff-card-body {
+  overflow-x: auto;
+  border-radius: 0 0 3px 3px;
+}
+
+.vscodelil-multi-diff .multi-diff-no-changes {
+  padding: 12px 16px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground, rgba(204, 204, 204, 0.7));
+  font-style: italic;
+}
+
+.vscodelil-multi-diff .multi-diff-grid {
+  font-family: Menlo, Monaco, Consolas, "Courier New", monospace;
+  font-size: 12px;
+  line-height: 19px;
+  user-select: text;
+  -webkit-user-select: text;
+  min-width: 100%;
+}
+
+/* ---- hidden context fold bar ---- */
+
+.vscodelil-multi-diff .multi-diff-fold-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 12px;
+  background-color: var(--vscode-diffEditor-unchangedRegionBackground, rgba(56, 139, 253, 0.1));
+  color: var(--vscode-diffEditor-unchangedRegionForeground, var(--vscode-descriptionForeground, #8b949e));
+  border-top: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.18));
+  border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.18));
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", system-ui, sans-serif;
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.vscodelil-multi-diff .multi-diff-fold-row:hover {
+  background-color: var(--vscode-list-hoverBackground, rgba(56, 139, 253, 0.18));
+  color: var(--vscode-foreground, #ffffff);
+}
+
+/* ---- side-by-side diff rows ---- */
+
+.vscodelil-multi-diff .diff-sbs-row {
+  display: flex;
+  width: 100%;
+  min-height: 19px;
+}
+
+.vscodelil-multi-diff .diff-sbs-cell {
+  display: flex;
+  flex: 1 1 50%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.vscodelil-multi-diff .diff-sbs-left {
+  border-right: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.28));
+}
+
+/* ---- inline diff rows ---- */
+
+.vscodelil-multi-diff .diff-inline-row {
+  display: flex;
+  width: 100%;
+  min-height: 19px;
+}
+
+/* ---- shared line gutters & code cells ---- */
+
+.vscodelil-multi-diff .diff-ln {
+  flex: 0 0 46px;
+  padding: 0 8px 0 4px;
+  text-align: right;
+  color: var(--vscode-editorLineNumber-foreground, #858585);
+  background-color: var(--vscode-editorGutter-background, rgba(0, 0, 0, 0.08));
+  user-select: none;
+  -webkit-user-select: none;
+  box-sizing: border-box;
+}
+
+.vscodelil-multi-diff .diff-sign {
+  flex: 0 0 18px;
+  text-align: center;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 0.8;
+}
+
+.vscodelil-multi-diff .diff-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 8px 0 2px;
+  white-space: pre;
+  overflow-x: visible;
+}
+
+/* ---- diff colors ---- */
+
+.vscodelil-multi-diff .diff-cell-add {
+  background-color: var(--vscode-diffEditor-insertedLineBackground, rgba(155, 185, 85, 0.18));
+}
+
+.vscodelil-multi-diff .diff-cell-add > .diff-ln {
+  background-color: var(--vscode-diffEditorGutter-insertedLineBackground, rgba(155, 185, 85, 0.22));
+}
+
+.vscodelil-multi-diff .diff-cell-add > .diff-sign {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #73c991);
+}
+
+.vscodelil-multi-diff .diff-cell-del {
+  background-color: var(--vscode-diffEditor-removedLineBackground, rgba(255, 0, 0, 0.18));
+}
+
+.vscodelil-multi-diff .diff-cell-del > .diff-ln {
+  background-color: var(--vscode-diffEditorGutter-removedLineBackground, rgba(255, 0, 0, 0.22));
+}
+
+.vscodelil-multi-diff .diff-cell-del > .diff-sign {
+  color: var(--vscode-gitDecoration-deletedResourceForeground, #f14c4c);
+}
+
+.vscodelil-multi-diff .diff-cell-empty {
+  background-color: var(--vscode-diffEditor-diagonalFill, rgba(128, 128, 128, 0.08));
+}
+
+.vscodelil-multi-diff .diff-word-add {
+  background-color: var(--vscode-diffEditor-insertedTextBackground, rgba(155, 185, 85, 0.4));
+  border-radius: 2px;
+}
+
+.vscodelil-multi-diff .diff-word-del {
+  background-color: var(--vscode-diffEditor-removedTextBackground, rgba(255, 0, 0, 0.38));
+  border-radius: 2px;
+}

@@ -13,6 +13,8 @@ import { activeFile, openFiles, onDidActiveEditorChange } from "../../services/e
 import { onDidChangeDecorations } from "../../services/decorations";
 import { renderWelcome, clearWelcome } from "../../welcomeView";
 import { ExplorerView } from "./explorerView";
+import { attachOutline } from "../outline/outlineController";
+import { attachTimeline } from "../timeline/timelineController";
 
 extern JsValue globalThis;
 
@@ -182,6 +184,7 @@ void renderOutline(ViewPane pane) {
   HTMLElement msg = div(root, "outline-message");
   msg.textContent = "The active editor cannot provide outline information.";
   div(root, "outline-tree");
+  attachOutline(root, pane);
 }
 
 void renderTimeline(ViewPane pane) {
@@ -189,6 +192,7 @@ void renderTimeline(ViewPane pane) {
   HTMLElement msg = div(root, "message timeline-subtle");
   msg.textContent = "The active editor cannot provide timeline information.";
   div(root, "customview-tree file-icon-themable-tree show-file-icons hide-arrows");
+  attachTimeline(root, pane);
 }
 
 MenuEntry check(string label, bool checked) {

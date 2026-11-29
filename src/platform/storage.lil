@@ -1,0 +1,465 @@
+// Renderer storage service (vs/platform/storage/common/storage.ts).
+//
+// In-memory typed key-value store partitioned by StorageScope (Application, Profile,
+// Workspace) and StorageTarget (User, Machine). Loads asynchronously from the main process
+// via `invoke("storage.load", ...)` and flushes debounced updates via `sendHost("storage.save", ...)`,
+// with automatic `localStorage` fallback when the host IPC channel is unavailable or returns
+// null (so the Browser Web Workbench works seamlessly too).
+
+import { Emitter } from "vscode-base/src/common/event";
+import { invoke, sendHost } from "../base/host";
+import { jsonParse, jsonStringify, newObject, setProp, objectKeys, toStr, isUndefined } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+extern int parseInt(string value, int radix);
+extern float parseFloat(string value);
+extern bool isNaN(float value);
+extern int setTimeout(func()->void cb, int ms);
+extern void clearTimeout(int handle);
+
+export enum StorageScope {
+  Application,
+  Profile,
+  Workspace
+}
+
+export enum StorageTarget {
+  User,
+  Machine
+}
+
+flags enum DirtyScopes: int {
+  Application = 1,
+  Profile = 2,
+  Workspace = 4
+}
+
+export class StorageChangeEvent {
+  StorageScope scope;
+  string key;
+  StorageTarget target;
+  bool removed;
+
+  init(StorageScope scope, string key, StorageTarget target, bool removed) {
+    this.scope = scope;
+    this.key = key;
+    this.target = target;
+    this.removed = removed;
+  }
+}
+
+int SCOPE_COUNT = 3;
+int SAVE_DEBOUNCE_MS = 150;
+string LS_PREFIX = "vscodelil.storage.";
+DirtyScopes EMPTY_DIRTY = DirtyScopes.Application ^ DirtyScopes.Application;
+
+Map<string, string>[] scopeValues = [new Map(), new Map(), new Map()];
+Map<string, StorageTarget>[] scopeTargets = [new Map(), new Map(), new Map()];
+string[][] scopeKeyLists = [[], [], []];
+
+string currentWorkspaceKey = "";
+bool initialized = false;
+bool useLocalStorageFallback = false;
+DirtyScopes dirtyFlags = EMPTY_DIRTY;
+int saveTimerHandle = 0;
+
+export Emitter<StorageChangeEvent> onDidChangeStorage = new Emitter();
+
+// ---- Scope / target tag helpers --------------------------------------------------------
+
+int scopeIndex(StorageScope scope) {
+  return match (scope) {
+    StorageScope.Application => 0,
+    StorageScope.Profile => 1,
+    StorageScope.Workspace => 2,
+  };
+}
+
+DirtyScopes scopeDirtyBit(StorageScope scope) {
+  return match (scope) {
+    StorageScope.Application => DirtyScopes.Application,
+    StorageScope.Profile => DirtyScopes.Profile,
+    StorageScope.Workspace => DirtyScopes.Workspace,
+  };
+}
+
+int targetToInt(StorageTarget target) {
+  return match (target) {
+    StorageTarget.User => 0,
+    StorageTarget.Machine => 1,
+  };
+}
+
+StorageTarget targetFromInt(int raw) {
+  if (raw == 1) {
+    return StorageTarget.Machine;
+  }
+  return StorageTarget.User;
+}
+
+string localStorageKeyForScope(StorageScope scope) {
+  return match (scope) {
+    StorageScope.Application => LS_PREFIX + "application",
+    StorageScope.Profile => LS_PREFIX + "profile",
+    StorageScope.Workspace => LS_PREFIX + "workspace." + (if (currentWorkspaceKey.length > 0) { currentWorkspaceKey } else { "default" }),
+  };
+}
+
+bool hasHostChannel() {
+  JsValue h = globalThis.vscodeHost;
+  return h.truthy() && typeof h.invoke == "function" && typeof h.send == "function";
+}
+
+bool hasBrowserLocalStorage() {
+  try {
+    JsValue ls = globalThis.localStorage;
+    return ls.truthy() && typeof ls.getItem == "function" && typeof ls.setItem == "function";
+  } catch (auto e) {
+    return false;
+  }
+}
+
+void clearScopeBucket(int idx) {
+  scopeValues[idx].clear();
+  scopeTargets[idx].clear();
+  scopeKeyLists[idx] = [];
+}
+
+void hydrateScopeFromObject(int idx, JsValue dataObj, JsValue targetObj) {
+  clearScopeBucket(idx);
+  if (!dataObj.truthy() || typeof dataObj != "object") {
+    return;
+  }
+  string[] keys = objectKeys(dataObj);
+  Map<string, string> vals = scopeValues[idx];
+  Map<string, StorageTarget> targets = scopeTargets[idx];
+  string[] keyList = scopeKeyLists[idx];
+  bool hasTargets = targetObj.truthy() && typeof targetObj == "object";
+  for (int i = 0; i < keys.length; i++) {
+    string k = keys[i];
+    JsValue rawV = dataObj[k];
+    if (isUndefined(rawV) || JS.strictEqual(rawV, null as JsValue)) {
+      continue;
+    }
+    vals.set(k, toStr(rawV));
+    keyList.push(k);
+    StorageTarget t = StorageTarget.User;
+    if (hasTargets) {
+      JsValue rawT = targetObj[k];
+      if (rawT is float) {
+        t = targetFromInt(rawT as JsValue as int);
+      }
+    }
+    targets.set(k, t);
+  }
+}
+
+JsValue serializeScopeValues(int idx) {
+  JsValue obj = newObject();
+  Map<string, string> vals = scopeValues[idx];
+  string[] keys = scopeKeyLists[idx];
+  for (int i = 0; i < keys.length; i++) {
+    string k = keys[i];
+    string? v = vals.get(k);
+    if (v != null) {
+      setProp(obj, k, v as JsValue);
+    }
+  }
+  return obj;
+}
+
+JsValue serializeScopeTargets(int idx) {
+  JsValue obj = newObject();
+  Map<string, StorageTarget> targets = scopeTargets[idx];
+  string[] keys = scopeKeyLists[idx];
+  for (int i = 0; i < keys.length; i++) {
+    string k = keys[i];
+    StorageTarget? t = targets.get(k);
+    if (t != null) {
+      setProp(obj, k, targetToInt(t) as JsValue);
+    }
+  }
+  return obj;
+}
+
+void loadScopeFromLocalStorage(StorageScope scope) {
+  if (!hasBrowserLocalStorage()) {
+    return;
+  }
+  int idx = scopeIndex(scope);
+  try {
+    JsValue ls = globalThis.localStorage;
+    JsValue raw = ls.getItem(localStorageKeyForScope(scope));
+    if (raw is string && raw.length > 0) {
+      JsValue parsed = jsonParse(raw);
+      if (parsed.truthy() && typeof parsed == "object") {
+        if (parsed.data.truthy() && typeof parsed.data == "object") {
+          hydrateScopeFromObject(idx, parsed.data, parsed.targets);
+        } else {
+          hydrateScopeFromObject(idx, parsed, null as JsValue);
+        }
+      }
+    }
+  } catch (auto e) {
+  }
+}
+
+void saveScopeToLocalStorage(StorageScope scope) {
+  if (!hasBrowserLocalStorage()) {
+    return;
+  }
+  int idx = scopeIndex(scope);
+  try {
+    JsValue ls = globalThis.localStorage;
+    JsValue bundle = object {
+      data: serializeScopeValues(idx),
+      targets: serializeScopeTargets(idx)
+    };
+    ls.setItem(localStorageKeyForScope(scope), jsonStringify(bundle));
+  } catch (auto e) {
+  }
+}
+
+void scheduleSave(StorageScope scope) {
+  dirtyFlags = dirtyFlags | scopeDirtyBit(scope);
+  if (saveTimerHandle != 0) {
+    clearTimeout(saveTimerHandle);
+  }
+  saveTimerHandle = setTimeout(() => {
+    saveTimerHandle = 0;
+    flushStorage();
+  }, SAVE_DEBOUNCE_MS);
+}
+
+// ---- Public API ------------------------------------------------------------------------
+
+export void flushStorage() {
+  if (saveTimerHandle != 0) {
+    clearTimeout(saveTimerHandle);
+    saveTimerHandle = 0;
+  }
+  if (dirtyFlags == EMPTY_DIRTY) {
+    return;
+  }
+  DirtyScopes pending = dirtyFlags;
+  dirtyFlags = EMPTY_DIRTY;
+
+  bool appDirty = pending.has(DirtyScopes.Application);
+  bool profileDirty = pending.has(DirtyScopes.Profile);
+  bool wsDirty = pending.has(DirtyScopes.Workspace);
+
+  if (!useLocalStorageFallback && hasHostChannel()) {
+    JsValue payload = newObject();
+    setProp(payload, "workspaceKey", currentWorkspaceKey as JsValue);
+    JsValue targetsObj = newObject();
+    if (appDirty) {
+      setProp(payload, "application", serializeScopeValues(0));
+      setProp(targetsObj, "application", serializeScopeTargets(0));
+    }
+    if (profileDirty) {
+      setProp(payload, "profile", serializeScopeValues(1));
+      setProp(targetsObj, "profile", serializeScopeTargets(1));
+    }
+    if (wsDirty) {
+      setProp(payload, "workspace", serializeScopeValues(2));
+      setProp(targetsObj, "workspace", serializeScopeTargets(2));
+    }
+    setProp(payload, "targets", targetsObj);
+    try {
+      sendHost("storage.save", payload);
+      return;
+    } catch (auto e) {
+      useLocalStorageFallback = true;
+    }
+  }
+
+  if (appDirty) {
+    saveScopeToLocalStorage(StorageScope.Application);
+  }
+  if (profileDirty) {
+    saveScopeToLocalStorage(StorageScope.Profile);
+  }
+  if (wsDirty) {
+    saveScopeToLocalStorage(StorageScope.Workspace);
+  }
+}
+
+export async bool initStorage(string workspaceKey) {
+  flushStorage();
+  currentWorkspaceKey = workspaceKey;
+  for (int i = 0; i < SCOPE_COUNT; i++) {
+    clearScopeBucket(i);
+  }
+
+  bool loadedFromHost = false;
+  if (hasHostChannel()) {
+    try {
+      JsValue res = await invoke("storage.load", object { workspaceKey: workspaceKey });
+      if (res.truthy() && typeof res == "object") {
+        JsValue targets = res.targets;
+        JsValue appTargets = if (targets.truthy()) { targets.application } else { null as JsValue };
+        JsValue profTargets = if (targets.truthy()) { targets.profile } else { null as JsValue };
+        JsValue wsTargets = if (targets.truthy()) { targets.workspace } else { null as JsValue };
+        hydrateScopeFromObject(0, res.application, appTargets);
+        hydrateScopeFromObject(1, res.profile, profTargets);
+        hydrateScopeFromObject(2, res.workspace, wsTargets);
+        loadedFromHost = true;
+      }
+    } catch (auto e) {
+      loadedFromHost = false;
+    }
+  }
+
+  if (!loadedFromHost) {
+    useLocalStorageFallback = true;
+    loadScopeFromLocalStorage(StorageScope.Application);
+    loadScopeFromLocalStorage(StorageScope.Profile);
+    loadScopeFromLocalStorage(StorageScope.Workspace);
+  } else {
+    useLocalStorageFallback = false;
+  }
+
+  initialized = true;
+  return loadedFromHost;
+}
+
+export bool isStorageInitialized() {
+  return initialized;
+}
+
+export bool isUsingLocalStorageFallback() {
+  return useLocalStorageFallback;
+}
+
+export string storageGet(StorageScope scope, string key, string fallback) {
+  string? v = scopeValues[scopeIndex(scope)].get(key);
+  if (v == null) {
+    return fallback;
+  }
+  return v;
+}
+
+export int storageGetInt(StorageScope scope, string key, int fallback) {
+  string? v = scopeValues[scopeIndex(scope)].get(key);
+  if (v == null || v.trim().length == 0) {
+    return fallback;
+  }
+  float f = parseFloat(v);
+  if (isNaN(f)) {
+    return fallback;
+  }
+  return parseInt(v, 10);
+}
+
+export bool storageGetBool(StorageScope scope, string key, bool fallback) {
+  string? v = scopeValues[scopeIndex(scope)].get(key);
+  if (v == null) {
+    return fallback;
+  }
+  if (v == "true" || v == "1") {
+    return true;
+  }
+  if (v == "false" || v == "0") {
+    return false;
+  }
+  return fallback;
+}
+
+export JsValue storageGetJson(StorageScope scope, string key, JsValue fallback) {
+  string? v = scopeValues[scopeIndex(scope)].get(key);
+  if (v == null || v.length == 0) {
+    return fallback;
+  }
+  try {
+    return jsonParse(v);
+  } catch (auto e) {
+    return fallback;
+  }
+}
+
+export bool storageHas(StorageScope scope, string key) {
+  return scopeValues[scopeIndex(scope)].has(key);
+}
+
+export void storageSet(StorageScope scope, string key, string value, StorageTarget target = StorageTarget.User) {
+  int idx = scopeIndex(scope);
+  Map<string, string> vals = scopeValues[idx];
+  Map<string, StorageTarget> targets = scopeTargets[idx];
+  string? prev = vals.get(key);
+  StorageTarget? prevTarget = targets.get(key);
+  bool existed = vals.has(key);
+  bool changed = !existed || prev != value || prevTarget != target;
+  if (!changed) {
+    return;
+  }
+  if (!existed) {
+    scopeKeyLists[idx].push(key);
+  }
+  vals.set(key, value);
+  targets.set(key, target);
+  scheduleSave(scope);
+  onDidChangeStorage.fire(new StorageChangeEvent(scope, key, target, false));
+}
+
+export void storageSetInt(StorageScope scope, string key, int value, StorageTarget target = StorageTarget.User) {
+  storageSet(scope, key, toStr(value as JsValue), target);
+}
+
+export void storageSetBool(StorageScope scope, string key, bool value, StorageTarget target = StorageTarget.User) {
+  storageSet(scope, key, if (value) { "true" } else { "false" }, target);
+}
+
+export void storageSetJson(StorageScope scope, string key, JsValue value, StorageTarget target = StorageTarget.User) {
+  storageSet(scope, key, jsonStringify(value), target);
+}
+
+export void storageRemove(StorageScope scope, string key) {
+  int idx = scopeIndex(scope);
+  Map<string, string> vals = scopeValues[idx];
+  if (!vals.has(key)) {
+    return;
+  }
+  StorageTarget prevTarget = scopeTargets[idx].get(key) ?? StorageTarget.User;
+  vals.delete(key);
+  scopeTargets[idx].delete(key);
+  string[] keys = scopeKeyLists[idx];
+  int pos = keys.indexOf(key);
+  if (pos >= 0) {
+    keys.splice(pos, 1);
+  }
+  scheduleSave(scope);
+  onDidChangeStorage.fire(new StorageChangeEvent(scope, key, prevTarget, true));
+}
+
+export string[] storageKeys(StorageScope scope) {
+  return scopeKeyLists[scopeIndex(scope)].slice(0);
+}
+
+export string[] storageKeysForTarget(StorageScope scope, StorageTarget target) {
+  int idx = scopeIndex(scope);
+  string[] keys = scopeKeyLists[idx];
+  Map<string, StorageTarget> targets = scopeTargets[idx];
+  string[] out = [];
+  for (int i = 0; i < keys.length; i++) {
+    string k = keys[i];
+    StorageTarget? t = targets.get(k);
+    if (t != null && t == target) {
+      out.push(k);
+    }
+  }
+  return out;
+}
+
+export void resetStorageForTests() {
+  if (saveTimerHandle != 0) {
+    clearTimeout(saveTimerHandle);
+    saveTimerHandle = 0;
+  }
+  dirtyFlags = EMPTY_DIRTY;
+  currentWorkspaceKey = "";
+  initialized = false;
+  useLocalStorageFallback = false;
+  for (int i = 0; i < SCOPE_COUNT; i++) {
+    clearScopeBucket(i);
+  }
+}

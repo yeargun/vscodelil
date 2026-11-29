@@ -1,0 +1,957 @@
+// Live Outline View controller (mirrors vs/workbench/contrib/outline/browser/outlinePane.ts
+// + documentSymbolsOutline.ts + documentSymbolsTree.ts).
+//
+// Subscribes to active editor changes, content changes (250 ms debounced), and cursor
+// movement (Follow Cursor). Skips automatic live scans on files > 5,000 lines to protect
+// 100K-line performance, offering an on-demand capped scan instead.
+
+import { HTMLElement, HTMLInputElement, Event, KeyboardEvent, el, div, span, append, clearNode, toggleClass, asKey, asInput, eventTarget, setTimeout, clearTimeout, parseInt } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, menuItem, menuSeparator } from "vscode-base/src/browser/ui/contextmenu";
+import { sortBy, compareFileNames, fuzzyScore, FuzzyScore } from "vscode-base/src/common/strings";
+import { CodeEditor, TextModel, Position, Disposer, modelVersion } from "../../../lib/monaco";
+import { ViewPane } from "../../views";
+import { openFile, OpenOptions, defaultOpenOptions, activeFile, activeCodeEditor, onDidActiveEditorChange } from "../../services/editorService";
+import { DocSymbol, SymbolKind, scanSymbols, symbolPathAt } from "../../parts/editor/symbols";
+
+export enum SortOrder {
+  Position,
+  Name,
+  Category
+}
+
+struct OutlineRow {
+  int nodeId;
+  int depth;
+  int setSize;
+  int pos;
+}
+
+string EMPTY_OUTLINE_MSG = "The active editor cannot provide outline information.";
+int LARGE_FILE_LINES = 5000;
+int CAPPED_SCAN_LINES = 5000;
+int CAPPED_SCAN_CHARS = 250000;
+int CONTENT_DEBOUNCE_MS = 250;
+int CURSOR_DEBOUNCE_MS = 80;
+int ROW_HEIGHT = 22;
+int outlineListSeq = 3000;
+
+string outlineListStyle(string listId) {
+  string l = ".monaco-list." + listId;
+  return l + " .monaco-list-rows { background: var(--vscode-sideBar-background); }\n"
+    + l + ":focus .monaco-list-row.focused { background-color: var(--vscode-list-focusBackground); color: var(--vscode-list-focusForeground); }\n"
+    + l + ":focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }\n"
+    + l + ":focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }\n"
+    + l + " .monaco-list-row.focused { background-color: var(--vscode-list-inactiveFocusBackground); }\n"
+    + l + " .monaco-list-row.selected { background-color: var(--vscode-list-inactiveSelectionBackground); color: var(--vscode-list-inactiveSelectionForeground); }\n"
+    + l + ":not(.drop-target):not(.dragging) .monaco-list-row:hover:not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); color: var(--vscode-list-hoverForeground); }\n"
+    + l + ":focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px; }\n"
+    + l + ":focus .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n";
+}
+
+int symbolKindRank(SymbolKind k) {
+  return match (k) {
+    SymbolKind.Namespace => 0,
+    SymbolKind.Class => 1,
+    SymbolKind.Interface => 2,
+    SymbolKind.Enum => 3,
+    SymbolKind.Constructor => 4,
+    SymbolKind.Method => 5,
+    SymbolKind.Function => 6,
+    SymbolKind.Constant => 7,
+    SymbolKind.Variable => 8,
+    SymbolKind.Heading => 9
+  };
+}
+
+int compareSymbols(DocSymbol a, DocSymbol b, SortOrder order) {
+  if (order == SortOrder.Name) {
+    int cmp = compareFileNames(a.name, b.name);
+    if (cmp != 0) {
+      return cmp;
+    }
+    return a.startLine - b.startLine;
+  }
+  if (order == SortOrder.Category) {
+    int diff = symbolKindRank(a.kind) - symbolKindRank(b.kind);
+    if (diff != 0) {
+      return diff;
+    }
+    int cmp2 = compareFileNames(a.name, b.name);
+    if (cmp2 != 0) {
+      return cmp2;
+    }
+    return a.startLine - b.startLine;
+  }
+  int lineDiff = a.startLine - b.startLine;
+  if (lineDiff != 0) {
+    return lineDiff;
+  }
+  return compareFileNames(a.name, b.name);
+}
+
+void renderHighlightedName(HTMLElement parent, string text, int[] hits) {
+  HTMLElement h = append(parent, el("span", "monaco-highlighted-label"));
+  if (hits.length == 0) {
+    h.textContent = text;
+    return;
+  }
+  JsValue hj = h as JsValue;
+  int pos = 0;
+  int i = 0;
+  while (i < hits.length) {
+    int start = hits[i];
+    int end = start + 1;
+    i = i + 1;
+    while (i < hits.length && hits[i] == end) {
+      end = end + 1;
+      i = i + 1;
+    }
+    if (start < 0 || start >= text.length) {
+      continue;
+    }
+    if (end > text.length) {
+      end = text.length;
+    }
+    if (start > pos) {
+      hj.append(text.slice(pos, start));
+    }
+    HTMLElement hl = el("span", "highlight");
+    hl.textContent = text.slice(start, end);
+    h.appendChild(hl);
+    pos = end;
+  }
+  if (pos < text.length) {
+    hj.append(text.slice(pos));
+  }
+}
+
+DocSymbol[] scanModelSymbolsCapped(TextModel model, int maxLines, int maxChars) {
+  int total = model.getLineCount();
+  int limit = if (total < maxLines) { total } else { maxLines };
+  string[] chunks = [];
+  int chars = 0;
+  for (int i = 1; i <= limit; i++) {
+    string line = model.getLineContent(i);
+    chunks.push(line);
+    chars = chars + line.length + 1;
+    if (chars >= maxChars) {
+      break;
+    }
+  }
+  return scanSymbols(chunks.join("\n"), model.getLanguageId());
+}
+
+class OutlineController {
+  HTMLElement root;
+  ViewPane pane;
+  HTMLElement messageEl;
+  HTMLElement treeEl;
+  HTMLElement largeBannerEl;
+  HTMLElement filterWrapEl;
+  HTMLInputElement filterInput;
+  HTMLElement filterClearEl;
+  HTMLElement noMatchesEl;
+  HTMLElement listEl;
+  HTMLElement scrollEl;
+  HTMLElement rowsEl;
+  string listId;
+
+  SortOrder sortOrder = SortOrder.Position;
+  bool followCursor = true;
+  bool filterOnType = true;
+  string filterQuery = "";
+
+  string currentPath = "";
+  string lastScanKey = "";
+  string manualScanPath = "";
+  bool isLargeDeferred = false;
+
+  // Flat symbol node store (parallel arrays, int ids)
+  DocSymbol[] roots = [];
+  DocSymbol[] nSym = [];
+  int[] nParent = [];
+  int[][] nKids = [];
+  bool[] nCollapsed = [];
+  bool[] nKeep = [];
+  int[][] nHits = [];
+  int[] nRow = [];
+  OutlineRow[] rows = [];
+  int selectedNode = -1;
+
+  CodeEditor? boundEditor = null;
+  Disposer? contentSub = null;
+  Disposer? cursorSub = null;
+  int contentTimer = -1;
+  int cursorTimer = -1;
+
+  init(HTMLElement root, ViewPane pane) {
+    this.root = root;
+    this.pane = pane;
+
+    HTMLElement? existingMsg = root.querySelector(".outline-message");
+    if (existingMsg != null) {
+      this.messageEl = existingMsg;
+    } else {
+      if (root.querySelector(".outline-progress") == null) {
+        div(root, "outline-progress");
+      }
+      this.messageEl = div(root, "outline-message");
+      this.messageEl.textContent = EMPTY_OUTLINE_MSG;
+    }
+
+    HTMLElement? existingTree = root.querySelector(".outline-tree");
+    if (existingTree != null) {
+      this.treeEl = existingTree;
+    } else {
+      this.treeEl = div(root, "outline-tree");
+    }
+
+    clearNode(this.treeEl);
+    this.treeEl.setAttribute("style", "display: flex; flex-direction: column; height: 100%; overflow: hidden;");
+
+    // Clickable prompt shown inside .outline-tree when a >5,000-line file skips auto-scan.
+    this.largeBannerEl = div(this.treeEl, "outline-large-file-banner");
+    this.largeBannerEl.setAttribute("style", "display: none; padding: 10px 16px; font-size: 12px; color: var(--vscode-textLink-foreground, var(--vscode-foreground)); cursor: pointer; user-select: none;");
+    this.largeBannerEl.setAttribute("role", "button");
+    this.largeBannerEl.tabIndex = 0;
+
+    // Compact filter input bar.
+    this.filterWrapEl = div(this.treeEl, "outline-filter-bar");
+    this.filterWrapEl.setAttribute("style", "display: none; align-items: center; padding: 4px 8px; gap: 4px; flex: 0 0 auto;");
+    HTMLElement inputBox = div(this.filterWrapEl, "monaco-inputbox idle");
+    inputBox.setAttribute("style", "flex: 1; display: flex; align-items: center; height: 22px; background-color: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px;");
+    HTMLElement ibw = div(inputBox, "ibwrapper");
+    ibw.setAttribute("style", "flex: 1; display: flex; align-items: center;");
+    this.filterInput = asInput(append(ibw, el("input", "input")));
+    this.filterInput.setAttribute("type", "text");
+    this.filterInput.setAttribute("spellcheck", "false");
+    this.filterInput.setAttribute("autocorrect", "off");
+    this.filterInput.setAttribute("autocapitalize", "off");
+    this.filterInput.setAttribute("placeholder", "Filter symbols...");
+    this.filterInput.setAttribute("aria-label", "Filter outline symbols");
+    this.filterInput.setAttribute("style", "width: 100%; height: 20px; padding: 0 6px; border: none; outline: none; background: transparent; color: var(--vscode-input-foreground); font-size: 12px;");
+    this.filterClearEl = append(inputBox, el("a", "action-label codicon codicon-close"));
+    this.filterClearEl.setAttribute("role", "button");
+    this.filterClearEl.setAttribute("aria-label", "Clear Filter");
+    this.filterClearEl.setAttribute("style", "display: none; padding: 0 4px; cursor: pointer; font-size: 12px;");
+
+    this.noMatchesEl = div(this.treeEl, "outline-no-matches");
+    this.noMatchesEl.setAttribute("style", "display: none; padding: 10px 22px 0 22px; opacity: 0.6; font-size: 12px;");
+    this.noMatchesEl.textContent = "No matching symbols.";
+
+    outlineListSeq = outlineListSeq + 1;
+    this.listId = "list_id_" + outlineListSeq;
+    this.listEl = div(this.treeEl, "monaco-list " + this.listId + " mouse-support");
+    this.listEl.tabIndex = 0;
+    this.listEl.setAttribute("role", "tree");
+    this.listEl.setAttribute("aria-label", "Outline");
+    this.listEl.setAttribute("style", "flex: 1; min-height: 0; position: relative;");
+
+    this.scrollEl = div(this.listEl, "monaco-scrollable-element  mac");
+    this.scrollEl.setAttribute("role", "presentation");
+    this.scrollEl.setAttribute("style", "position: relative; overflow-x: hidden; overflow-y: auto; height: 100%;");
+
+    this.rowsEl = div(this.scrollEl, "monaco-list-rows");
+    this.rowsEl.setAttribute("style", "overflow: hidden; left: 0px; top: 0px; position: relative;");
+
+    HTMLElement styleEl = append(this.listEl, el("style", ""));
+    styleEl.setAttribute("type", "text/css");
+    styleEl.setAttribute("media", "screen");
+    styleEl.textContent = outlineListStyle(this.listId);
+
+    this.installEvents();
+    this.installPaneActions();
+    this.installSubscriptions();
+    this.onActiveEditorChanged();
+  }
+
+  MenuEntry checkEntry(string label, bool checked, func()->void run) {
+    MenuEntry m = menuItem(label, run);
+    m.checkbox = true;
+    m.checked = checked;
+    return m;
+  }
+
+  void installPaneActions() {
+    OutlineController self = this;
+    Action collapseAction = new Action("outline.collapse", "Collapse All", "collapse-all", () => {
+      self.collapseAll();
+    });
+
+    MenuEntry sortSub = menuItem("Sort By", () => {});
+    sortSub.submenu = [
+      this.checkEntry("Position", this.sortOrder == SortOrder.Position, () => { self.setSortOrder(SortOrder.Position); }),
+      this.checkEntry("Name", this.sortOrder == SortOrder.Name, () => { self.setSortOrder(SortOrder.Name); }),
+      this.checkEntry("Category", this.sortOrder == SortOrder.Category, () => { self.setSortOrder(SortOrder.Category); })
+    ];
+
+    MenuEntry[] overflow = [
+      this.checkEntry("Follow Cursor", this.followCursor, () => {
+        self.followCursor = !self.followCursor;
+        self.installPaneActions();
+        if (self.followCursor) {
+          self.syncCursorHighlight();
+        }
+      }),
+      this.checkEntry("Filter on Type", this.filterOnType, () => {
+        self.filterOnType = !self.filterOnType;
+        self.installPaneActions();
+        self.updateFilterVisibility();
+      }),
+      menuSeparator(),
+      sortSub,
+      menuSeparator(),
+      menuItem("Expand All", () => { self.expandAll(); })
+    ];
+
+    this.pane.setActions([collapseAction], overflow);
+  }
+
+  void setSortOrder(SortOrder next) {
+    if (this.sortOrder == next) {
+      return;
+    }
+    this.sortOrder = next;
+    this.installPaneActions();
+    this.rebuildNodesAndRender();
+  }
+
+  void collapseAll() {
+    for (int i = 0; i < this.nCollapsed.length; i++) {
+      if (this.nKids[i].length > 0) {
+        this.nCollapsed[i] = true;
+      }
+    }
+    this.rebuildRowsAndRender();
+  }
+
+  void expandAll() {
+    for (int i = 0; i < this.nCollapsed.length; i++) {
+      this.nCollapsed[i] = false;
+    }
+    this.rebuildRowsAndRender();
+  }
+
+  void updateFilterVisibility() {
+    bool show = this.nSym.length > 0 && !this.isLargeDeferred && (this.filterOnType || this.filterQuery.length > 0);
+    this.filterWrapEl.style.display = if (show) { "flex" } else { "none" };
+    this.filterClearEl.style.display = if (this.filterQuery.length > 0) { "" } else { "none" };
+  }
+
+  void installEvents() {
+    OutlineController self = this;
+
+    this.largeBannerEl.addEventListener("click", (Event e) => {
+      self.triggerManualLargeScan();
+    });
+    this.largeBannerEl.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Enter" || k.key == " ") {
+        k.preventDefault();
+        self.triggerManualLargeScan();
+      }
+    });
+
+    this.filterInput.addEventListener("input", (Event e) => {
+      self.filterQuery = self.filterInput.value.trim();
+      self.updateFilterVisibility();
+      self.rebuildRowsAndRender();
+    });
+    this.filterInput.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (k.key == "Escape") {
+        k.preventDefault();
+        self.clearFilter();
+        self.listEl.focus();
+      } else if (k.key == "ArrowDown" && self.rows.length > 0) {
+        k.preventDefault();
+        self.selectRow(0, true);
+        self.listEl.focus();
+      } else if (k.key == "Enter" && self.rows.length > 0) {
+        k.preventDefault();
+        int idx = if (self.selectedNode >= 0 && self.nRow[self.selectedNode] >= 0) { self.nRow[self.selectedNode] } else { 0 };
+        self.jumpToNode(self.rows[idx].nodeId);
+      }
+    });
+    this.filterClearEl.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      self.clearFilter();
+      self.filterInput.focus();
+    });
+
+    this.listEl.addEventListener("focus", (Event e) => {
+      self.listEl.classList.add("last-focused");
+    });
+
+    this.rowsEl.addEventListener("click", (Event e) => {
+      HTMLElement? t = eventTarget(e);
+      if (t == null) {
+        return;
+      }
+      HTMLElement targetEl = t;
+      HTMLElement? rowEl = targetEl.closest(".monaco-list-row");
+      if (rowEl == null) {
+        return;
+      }
+      string? idxStr = (rowEl as JsValue as HTMLElement).getAttribute("data-index");
+      if (idxStr == null) {
+        return;
+      }
+      int r = parseInt(idxStr, 10);
+      if (r < 0 || r >= self.rows.length) {
+        return;
+      }
+      int nid = self.rows[r].nodeId;
+      if (targetEl.closest(".monaco-tl-twistie") != null && self.nKids[nid].length > 0) {
+        self.nCollapsed[nid] = !self.nCollapsed[nid];
+        self.rebuildRowsAndRender();
+        return;
+      }
+      self.selectRow(r, false);
+      self.jumpToNode(nid);
+    });
+
+    this.listEl.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (self.rows.length == 0) {
+        return;
+      }
+      int curRow = if (self.selectedNode >= 0 && self.selectedNode < self.nRow.length) { self.nRow[self.selectedNode] } else { -1 };
+      if (k.key == "ArrowDown") {
+        k.preventDefault();
+        int next = if (curRow + 1 < self.rows.length) { curRow + 1 } else { self.rows.length - 1 };
+        self.selectRow(next, true);
+      } else if (k.key == "ArrowUp") {
+        k.preventDefault();
+        int prev = if (curRow > 0) { curRow - 1 } else { 0 };
+        self.selectRow(prev, true);
+      } else if (k.key == "ArrowLeft" && curRow >= 0) {
+        k.preventDefault();
+        int nid = self.rows[curRow].nodeId;
+        if (self.nKids[nid].length > 0 && !self.nCollapsed[nid]) {
+          self.nCollapsed[nid] = true;
+          self.rebuildRowsAndRender();
+        } else if (self.nParent[nid] >= 0) {
+          int pr = self.nRow[self.nParent[nid]];
+          if (pr >= 0) {
+            self.selectRow(pr, true);
+          }
+        }
+      } else if (k.key == "ArrowRight" && curRow >= 0) {
+        k.preventDefault();
+        int nid = self.rows[curRow].nodeId;
+        if (self.nKids[nid].length > 0 && self.nCollapsed[nid]) {
+          self.nCollapsed[nid] = false;
+          self.rebuildRowsAndRender();
+        }
+      } else if (k.key == "Enter" && curRow >= 0) {
+        k.preventDefault();
+        self.jumpToNode(self.rows[curRow].nodeId);
+      } else if (k.key == "Escape" && self.filterQuery.length > 0) {
+        k.preventDefault();
+        self.clearFilter();
+      } else if (self.filterOnType && k.key.length == 1 && !k.metaKey && !k.ctrlKey && !k.altKey) {
+        self.filterInput.focus();
+      }
+    });
+  }
+
+  void clearFilter() {
+    this.filterQuery = "";
+    this.filterInput.value = "";
+    this.updateFilterVisibility();
+    this.rebuildRowsAndRender();
+  }
+
+  void installSubscriptions() {
+    OutlineController self = this;
+    onDidActiveEditorChange.on(() => {
+      self.onActiveEditorChanged();
+    });
+    this.pane.onDidChangeExpansion.on(() => {
+      if (self.pane.expanded) {
+        self.scanActive(false);
+      }
+    });
+    this.pane.onLayout((int w, int h) => {
+      self.root.style.height = `${h}px`;
+      self.treeEl.style.height = `${h}px`;
+    });
+    if (this.pane.height > 0) {
+      this.root.style.height = `${this.pane.height}px`;
+      this.treeEl.style.height = `${this.pane.height}px`;
+    }
+  }
+
+  void disposeEditorSubs() {
+    Disposer? cs = this.contentSub;
+    if (cs != null) {
+      cs.dispose();
+      this.contentSub = null;
+    }
+    Disposer? ps = this.cursorSub;
+    if (ps != null) {
+      ps.dispose();
+      this.cursorSub = null;
+    }
+    if (this.contentTimer >= 0) {
+      clearTimeout(this.contentTimer);
+      this.contentTimer = -1;
+    }
+    if (this.cursorTimer >= 0) {
+      clearTimeout(this.cursorTimer);
+      this.cursorTimer = -1;
+    }
+    this.boundEditor = null;
+  }
+
+  void bindEditor(CodeEditor? editor) {
+    if (editor == this.boundEditor) {
+      return;
+    }
+    this.disposeEditorSubs();
+    if (editor == null) {
+      return;
+    }
+    CodeEditor ce = editor;
+    this.boundEditor = ce;
+    OutlineController self = this;
+    this.contentSub = ce.onDidChangeModelContent((JsValue e) => {
+      if (!self.pane.expanded) {
+        self.lastScanKey = "";
+        return;
+      }
+      if (self.contentTimer >= 0) {
+        clearTimeout(self.contentTimer);
+      }
+      self.contentTimer = setTimeout(() => {
+        self.contentTimer = -1;
+        self.scanActive(false);
+      }, CONTENT_DEBOUNCE_MS);
+    });
+    this.cursorSub = ce.onDidChangeCursorPosition((JsValue e) => {
+      if (!self.followCursor || !self.pane.expanded || self.isLargeDeferred || self.nSym.length == 0) {
+        return;
+      }
+      if (self.cursorTimer >= 0) {
+        clearTimeout(self.cursorTimer);
+      }
+      self.cursorTimer = setTimeout(() => {
+        self.cursorTimer = -1;
+        self.syncCursorHighlight();
+      }, CURSOR_DEBOUNCE_MS);
+    });
+  }
+
+  void onActiveEditorChanged() {
+    string filePath = activeFile();
+    if (filePath != this.currentPath) {
+      this.currentPath = filePath;
+      this.lastScanKey = "";
+      this.isLargeDeferred = false;
+      this.filterQuery = "";
+      this.filterInput.value = "";
+    }
+    this.bindEditor(activeCodeEditor());
+    if (this.pane.expanded) {
+      this.scanActive(false);
+    }
+  }
+
+  void triggerManualLargeScan() {
+    string filePath = activeFile();
+    if (filePath.length == 0) {
+      return;
+    }
+    this.manualScanPath = filePath;
+    this.lastScanKey = "";
+    this.scanActive(true);
+  }
+
+  void showEmptyMessage() {
+    this.roots = [];
+    this.nSym = [];
+    this.rows = [];
+    this.selectedNode = -1;
+    this.isLargeDeferred = false;
+    clearNode(this.rowsEl);
+    this.rowsEl.style.height = "0px";
+    this.treeEl.style.display = "none";
+    this.largeBannerEl.style.display = "none";
+    this.filterWrapEl.style.display = "none";
+    this.noMatchesEl.style.display = "none";
+    this.listEl.style.display = "none";
+    this.messageEl.textContent = EMPTY_OUTLINE_MSG;
+    this.root.classList.add("message");
+  }
+
+  void showLargeFilePrompt(int lineCount) {
+    this.roots = [];
+    this.nSym = [];
+    this.rows = [];
+    this.selectedNode = -1;
+    this.isLargeDeferred = true;
+    clearNode(this.rowsEl);
+    this.rowsEl.style.height = "0px";
+    this.root.classList.remove("message");
+    this.treeEl.style.display = "flex";
+    this.filterWrapEl.style.display = "none";
+    this.noMatchesEl.style.display = "none";
+    this.listEl.style.display = "none";
+    this.largeBannerEl.textContent = `Large file (${lineCount} lines) — Click to scan large file outline`;
+    this.largeBannerEl.style.display = "";
+  }
+
+  void scanActive(bool forceCapped) {
+    string filePath = activeFile();
+    this.currentPath = filePath;
+    if (filePath.length == 0) {
+      this.showEmptyMessage();
+      return;
+    }
+    CodeEditor? ce = activeCodeEditor();
+    this.bindEditor(ce);
+    if (ce == null) {
+      this.showEmptyMessage();
+      return;
+    }
+    CodeEditor editor = ce;
+    TextModel? m = editor.getModel();
+    if (m == null) {
+      this.showEmptyMessage();
+      return;
+    }
+    TextModel model = m;
+    int lineCount = model.getLineCount();
+    string key = filePath + "@" + `${modelVersion(model)}`;
+    if (!forceCapped && key == this.lastScanKey) {
+      return;
+    }
+
+    if (lineCount > LARGE_FILE_LINES && !forceCapped && this.manualScanPath != filePath) {
+      this.lastScanKey = key;
+      this.showLargeFilePrompt(lineCount);
+      return;
+    }
+
+    this.lastScanKey = key;
+    this.isLargeDeferred = false;
+    DocSymbol[] scanned = if (lineCount > LARGE_FILE_LINES) {
+      scanModelSymbolsCapped(model, CAPPED_SCAN_LINES, CAPPED_SCAN_CHARS)
+    } else {
+      scanSymbols(model.getValue(), model.getLanguageId())
+    };
+
+    if (scanned.length == 0) {
+      this.showEmptyMessage();
+      return;
+    }
+
+    this.roots = scanned;
+    this.rebuildNodesAndRender();
+    if (this.followCursor) {
+      this.syncCursorHighlight();
+    }
+  }
+
+  int addTreeNodes(DocSymbol[] list, int parentId) {
+    SortOrder ord = this.sortOrder;
+    DocSymbol[] ordered = sortBy(list, (DocSymbol a, DocSymbol b) => compareSymbols(a, b, ord));
+    int count = 0;
+    for (DocSymbol s of ordered) {
+      int id = this.nSym.length;
+      this.nSym.push(s);
+      this.nParent.push(parentId);
+      this.nKids.push([]);
+      this.nCollapsed.push(false);
+      this.nKeep.push(true);
+      this.nHits.push([]);
+      this.nRow.push(-1);
+      if (parentId >= 0) {
+        this.nKids[parentId].push(id);
+      }
+      if (s.children.length > 0) {
+        this.addTreeNodes(s.children, id);
+      }
+      count = count + 1;
+    }
+    return count;
+  }
+
+  void rebuildNodesAndRender() {
+    this.nSym = [];
+    this.nParent = [];
+    this.nKids = [];
+    this.nCollapsed = [];
+    this.nKeep = [];
+    this.nHits = [];
+    this.nRow = [];
+    this.selectedNode = -1;
+
+    if (this.roots.length == 0) {
+      this.showEmptyMessage();
+      return;
+    }
+
+    this.addTreeNodes(this.roots, -1);
+    this.root.classList.remove("message");
+    this.treeEl.style.display = "flex";
+    this.largeBannerEl.style.display = "none";
+    this.listEl.style.display = "";
+    this.updateFilterVisibility();
+    this.rebuildRowsAndRender();
+  }
+
+  bool markFilterNode(int id, string q) {
+    DocSymbol s = this.nSym[id];
+    FuzzyScore? sc = fuzzyScore(q, s.name);
+    bool selfHit = sc != null;
+    this.nHits[id] = if (sc != null) { (sc as JsValue as FuzzyScore).matches } else { [] };
+    bool anyChild = false;
+    for (int kid of this.nKids[id]) {
+      if (this.markFilterNode(kid, q)) {
+        anyChild = true;
+      }
+    }
+    bool keep = selfHit || anyChild;
+    this.nKeep[id] = keep;
+    return keep;
+  }
+
+  void collectVisibleRows(int[] ids, int depth, bool filtering) {
+    int[] shown = [];
+    for (int id of ids) {
+      if (!filtering || this.nKeep[id]) {
+        shown.push(id);
+      }
+    }
+    int total = shown.length;
+    for (int i = 0; i < total; i++) {
+      int id = shown[i];
+      int r = this.rows.length;
+      this.rows.push(OutlineRow{id, depth, total, i + 1});
+      this.nRow[id] = r;
+      if (this.nKids[id].length > 0 && (filtering || !this.nCollapsed[id])) {
+        this.collectVisibleRows(this.nKids[id], depth + 1, filtering);
+      }
+    }
+  }
+
+  void rebuildRowsAndRender() {
+    for (int i = 0; i < this.nRow.length; i++) {
+      this.nRow[i] = -1;
+      this.nKeep[i] = true;
+      this.nHits[i] = [];
+    }
+    int[] rootIds = [];
+    for (int i = 0; i < this.nParent.length; i++) {
+      if (this.nParent[i] < 0) {
+        rootIds.push(i);
+      }
+    }
+    bool filtering = this.filterQuery.length > 0;
+    if (filtering) {
+      for (int id of rootIds) {
+        this.markFilterNode(id, this.filterQuery);
+      }
+    }
+    this.rows = [];
+    this.collectVisibleRows(rootIds, 1, filtering);
+    this.renderRows();
+  }
+
+  void renderRows() {
+    clearNode(this.rowsEl);
+    int count = this.rows.length;
+    if (count == 0) {
+      this.rowsEl.style.height = "0px";
+      if (this.filterQuery.length > 0) {
+        this.noMatchesEl.style.display = "";
+        this.listEl.style.display = "none";
+      } else {
+        this.showEmptyMessage();
+      }
+      return;
+    }
+    this.noMatchesEl.style.display = "none";
+    this.listEl.style.display = "";
+
+    for (int i = 0; i < count; i++) {
+      OutlineRow ri = this.rows[i];
+      int nid = ri.nodeId;
+      DocSymbol sym = this.nSym[nid];
+      bool hasKids = this.nKids[nid].length > 0;
+      bool collapsed = this.nCollapsed[nid] && this.filterQuery.length == 0;
+      bool isSelected = nid == this.selectedNode;
+
+      HTMLElement row = div(this.rowsEl, "monaco-list-row" + if (isSelected) { " selected focused" } else { "" });
+      row.setAttribute("role", "treeitem");
+      row.setAttribute("data-index", `${i}`);
+      row.setAttribute("data-parity", if (i % 2 == 0) { "even" } else { "odd" });
+      row.setAttribute("aria-level", `${ri.depth}`);
+      row.setAttribute("aria-setsize", `${ri.setSize}`);
+      row.setAttribute("aria-posinset", `${ri.pos}`);
+      row.setAttribute("aria-selected", if (isSelected) { "true" } else { "false" });
+      row.setAttribute("aria-label", sym.name + " (" + sym.label() + ")");
+      if (hasKids) {
+        row.setAttribute("aria-expanded", if (collapsed) { "false" } else { "true" });
+      }
+      row.id = this.listId + "_" + i;
+      row.style.top = `${i * ROW_HEIGHT}px`;
+      row.style.height = `${ROW_HEIGHT}px`;
+      row.style.lineHeight = `${ROW_HEIGHT}px`;
+
+      HTMLElement tl = div(row, "monaco-tl-row");
+      HTMLElement indent = div(tl, "monaco-tl-indent");
+      int indentW = (ri.depth - 1) * 8;
+      indent.style.width = `${indentW}px`;
+      for (int d = 1; d < ri.depth; d++) {
+        HTMLElement g = div(indent, "indent-guide");
+        g.setAttribute("style", "width: 8px;");
+      }
+
+      string twCls = if (hasKids) {
+        "monaco-tl-twistie codicon codicon-tree-item-expanded collapsible" + if (collapsed) { " collapsed" } else { "" }
+      } else {
+        "monaco-tl-twistie force-no-twistie"
+      };
+      HTMLElement tw = div(tl, twCls);
+      tw.style.paddingLeft = `${8 + indentW}px`;
+
+      HTMLElement contents = div(tl, "monaco-tl-contents outline-element");
+      div(contents, "outline-element-icon inline codicon-colored codicon codicon-" + sym.icon());
+
+      HTMLElement iconLabel = div(contents, "monaco-icon-label nowrap");
+      iconLabel.title = sym.name + " (" + sym.label() + ") — line " + `${sym.startLine}`;
+      HTMLElement lc = div(iconLabel, "monaco-icon-label-container");
+      HTMLElement nc = append(lc, el("span", "monaco-icon-name-container"));
+      HTMLElement ln = append(nc, el("a", "label-name"));
+      renderHighlightedName(ln, sym.name, this.nHits[nid]);
+
+      HTMLElement deco = div(contents, "outline-element-decoration");
+      deco.setAttribute("aria-hidden", "true");
+      deco.style.display = "none";
+    }
+    this.rowsEl.style.height = `${count * ROW_HEIGHT}px`;
+  }
+
+  void selectRow(int rowIndex, bool scrollIntoView) {
+    if (rowIndex < 0 || rowIndex >= this.rows.length) {
+      return;
+    }
+    this.selectedNode = this.rows[rowIndex].nodeId;
+    JsValue nodes = this.rowsEl.querySelectorAll(".monaco-list-row");
+    int n = nodes.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      HTMLElement row = nodes[i] as JsValue as HTMLElement;
+      bool on = i == rowIndex;
+      toggleClass(row, "selected", on);
+      toggleClass(row, "focused", on);
+      row.setAttribute("aria-selected", if (on) { "true" } else { "false" });
+      if (on) {
+        this.listEl.setAttribute("aria-activedescendant", row.id);
+        if (scrollIntoView) {
+          this.ensureRowVisible(rowIndex);
+        }
+      }
+    }
+  }
+
+  void ensureRowVisible(int rowIndex) {
+    int top = rowIndex * ROW_HEIGHT;
+    int bottom = top + ROW_HEIGHT;
+    float curTop = this.scrollEl.scrollTop;
+    int viewH = this.scrollEl.clientHeight;
+    if (viewH <= 0) {
+      return;
+    }
+    if ((top as JsValue as float) < curTop) {
+      this.scrollEl.scrollTop = top as JsValue as float;
+    } else if ((bottom as JsValue as float) > curTop + (viewH as JsValue as float)) {
+      this.scrollEl.scrollTop = (bottom - viewH) as JsValue as float;
+    }
+  }
+
+  void jumpToNode(int nid) {
+    if (nid < 0 || nid >= this.nSym.length || this.currentPath.length == 0) {
+      return;
+    }
+    DocSymbol sym = this.nSym[nid];
+    OpenOptions opts = defaultOpenOptions();
+    opts.preview = false;
+    opts.line = sym.startLine;
+    opts.column = 1;
+    opts.preserveFocus = false;
+    openFile(this.currentPath, opts);
+  }
+
+  // Finds the deepest symbol node enclosing `line` using symbols.lil's symbolPathAt.
+  int deepestNodeAtLine(int line) {
+    DocSymbol[] chain = symbolPathAt(this.roots, line);
+    if (chain.length == 0) {
+      return -1;
+    }
+    DocSymbol inner = chain[chain.length - 1];
+    for (int i = 0; i < this.nSym.length; i++) {
+      if (this.nSym[i] == inner) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  void syncCursorHighlight() {
+    if (!this.followCursor || this.nSym.length == 0 || this.isLargeDeferred) {
+      return;
+    }
+    CodeEditor? ce = activeCodeEditor();
+    if (ce == null) {
+      return;
+    }
+    Position? pos = (ce as JsValue as CodeEditor).getPosition();
+    if (pos == null) {
+      return;
+    }
+    int line = (pos as JsValue as Position).lineNumber;
+    int target = this.deepestNodeAtLine(line);
+    if (target < 0) {
+      return;
+    }
+    // Expand collapsed ancestors if needed so the followed symbol is visible.
+    bool expandedAny = false;
+    int p = this.nParent[target];
+    while (p >= 0) {
+      if (this.nCollapsed[p]) {
+        this.nCollapsed[p] = false;
+        expandedAny = true;
+      }
+      p = this.nParent[p];
+    }
+    if (expandedAny) {
+      this.selectedNode = target;
+      this.rebuildRowsAndRender();
+      if (this.nRow[target] >= 0) {
+        this.ensureRowVisible(this.nRow[target]);
+      }
+      return;
+    }
+    int r = this.nRow[target];
+    if (r >= 0) {
+      this.selectRow(r, true);
+    }
+  }
+}
+
+OutlineController? activeOutlineController = null;
+
+export void attachOutline(HTMLElement root, ViewPane pane) {
+  activeOutlineController = new OutlineController(root, pane);
+}
+
+export void refreshOutline() {
+  OutlineController? c = activeOutlineController;
+  if (c != null) {
+    c.scanActive(false);
+  }
+}

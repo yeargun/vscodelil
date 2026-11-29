@@ -1,0 +1,17 @@
+// Benchmark entry shim for Case 4: Problem Matcher Engine
+// (src/workbench/contrib/tasks/problemMatcher.lil vs vs/workbench/contrib/tasks/common/problemMatcher.ts)
+
+import {
+  ProblemCollector,
+  getProblemMatcher,
+  matchProblemsBatch,
+  severityToMarkerSeverity
+} from "../../src/workbench/contrib/tasks/problemMatcher";
+
+export {
+  getProblemMatcher,
+  matchProblemsBatch,
+  severityToMarkerSeverity
+};
+
+export constructor ProblemCollector;

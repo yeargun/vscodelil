@@ -1,0 +1,1446 @@
+// Main-process Debug Adapter Protocol (DAP) transport + built-in zero-dependency
+// Node.js Inspector-to-DAP Adapter (Chrome DevTools Protocol <-> DAP).
+//
+// Supports three modes:
+//   1. External DAP adapter (`adapterCommand`): standard Content-Length framed JSON-RPC over stdio.
+//   2. Built-in Node.js debugger (`type: "node" | "pwa-node"`): spawns Node/Electron with
+//      `--inspect-brk=0`, connects via global WebSocket, translates CDP <-> DAP.
+//   3. Simple script runner (`type: "node-run"` or `noDebug: true`): streams stdout/stderr as DAP
+//      output events and emits exited/terminated on exit.
+
+import { app, ipcMain, spawn, existsSync, basename, resolve, process, console, setTimeout, clearTimeout, ChildProcess } from "./node";
+import { jsonStringify, jsonParse, toStr, newObject, setProp } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+
+enum AdapterMode {
+  External,
+  NodeInspector,
+  NodeRun
+}
+
+enum DapSessionState {
+  Starting,
+  Running,
+  Stopped
+}
+
+// ---- helpers -------------------------------------------------------------------------
+
+int toIntSafe(JsValue v, int fallback) {
+  if (typeof v == "number") {
+    return (v as float).floor().toInt();
+  }
+  return fallback;
+}
+
+string toStrOr(JsValue v, string fallback) {
+  if (v is string) {
+    return v;
+  }
+  return fallback;
+}
+
+string[] toStrArray(JsValue v) {
+  string[] out = [];
+  if (v.truthy() && v.isArray()) {
+    int n = v.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      out.push(toStr(v[i]));
+    }
+  }
+  return out;
+}
+
+string escapeRegexLiteral(string s) {
+  return s.replace(new Regex("[\\\\^$.*+?()[\\]{}|/-]", "g"), "\\$&");
+}
+
+string urlToFsPath(string url) {
+  if (!url.startsWith("file://")) {
+    return url;
+  }
+  string p = url.slice(7);
+  try {
+    p = globalThis.decodeURIComponent(p) as string;
+  } catch (auto e) {
+  }
+  if (p.length >= 3 && p.charAt(0) == "/" && p.charAt(2) == ":") {
+    return p.slice(1);
+  }
+  return p;
+}
+
+bool isInspectorBannerLine(string line) {
+  string t = line.trim();
+  if (t.startsWith("Debugger listening on ws://") || t.startsWith("Debugger listening on wss://")) {
+    return true;
+  }
+  if (t.startsWith("For help, see: https://nodejs.org/")) {
+    return true;
+  }
+  if (t == "Debugger attached." || t == "Waiting for the debugger to disconnect...") {
+    return true;
+  }
+  if (t.startsWith("Debugger ending on ws://")) {
+    return true;
+  }
+  return false;
+}
+
+string extractWsUrl(string text) {
+  int idx = text.indexOf("ws://");
+  if (idx < 0) {
+    idx = text.indexOf("wss://");
+  }
+  if (idx < 0) {
+    return "";
+  }
+  int end = idx;
+  int n = text.length;
+  while (end < n) {
+    int ch = text.charCodeAt(end);
+    if (ch <= 32) {
+      break;
+    }
+    end = end + 1;
+  }
+  return text.slice(idx, end).trim();
+}
+
+string scopeDisplayName(string cdpType, string cdpName) {
+  string base = match (cdpType) {
+    "local" => "Local",
+    "closure" => "Closure",
+    "block" => "Block",
+    "catch" => "Catch",
+    "with" => "With",
+    "script" => "Script",
+    "module" => "Module",
+    "eval" => "Eval",
+    "global" => "Global",
+    _ => cdpType
+  };
+  if (cdpType == "closure" && cdpName.length > 0) {
+    return "Closure (" + cdpName + ")";
+  }
+  return base;
+}
+
+string formatPreviewProp(JsValue p) {
+  string ptype = toStrOr(p.type, "");
+  string pval = toStrOr(p.value, "");
+  string psub = toStrOr(p.subtype, "");
+  if (ptype == "string") {
+    return "\"" + pval + "\"";
+  }
+  if (ptype == "undefined") {
+    return "undefined";
+  }
+  if (psub == "null") {
+    return "null";
+  }
+  if (pval.length > 0) {
+    return pval;
+  }
+  return ptype;
+}
+
+string formatRemoteObject(JsValue obj) {
+  if (!obj.truthy()) {
+    return "undefined";
+  }
+  string otype = toStrOr(obj.type, "undefined");
+  string subtype = toStrOr(obj.subtype, "");
+  if (otype == "undefined") {
+    return "undefined";
+  }
+  if (subtype == "null") {
+    return "null";
+  }
+  if (otype == "string") {
+    string s = toStrOr(obj.value, "");
+    try {
+      return jsonStringify(s as JsValue);
+    } catch (auto e) {
+      return "\"" + s + "\"";
+    }
+  }
+  if (otype == "number") {
+    if (obj.unserializableValue is string) {
+      return obj.unserializableValue as string;
+    }
+    if (obj.description is string) {
+      return obj.description as string;
+    }
+    return toStr(obj.value);
+  }
+  if (otype == "boolean") {
+    return if (obj.value.truthy()) { "true" } else { "false" };
+  }
+  if (otype == "bigint" || otype == "symbol") {
+    return toStrOr(obj.description, toStr(obj.value));
+  }
+  if (otype == "function") {
+    string desc = toStrOr(obj.description, "function ()");
+    int nl = desc.indexOf("\n");
+    string first = if (nl >= 0) { desc.slice(0, nl).trim() } else { desc.trim() };
+    if (first.length > 80) {
+      first = first.slice(0, 77) + "...";
+    }
+    return first;
+  }
+  // Object / Array / Map / Set / Error / RegExp / Date
+  JsValue preview = obj.preview;
+  if (preview.truthy() && preview.properties.truthy() && preview.properties.isArray()) {
+    int pn = preview.properties.length as JsValue as int;
+    bool overflow = preview.overflow.truthy();
+    if (subtype == "array") {
+      string[] parts = [];
+      for (int i = 0; i < pn; i++) {
+        parts.push(formatPreviewProp(preview.properties[i]));
+      }
+      if (overflow) {
+        parts.push("...");
+      }
+      string prefix = toStrOr(obj.description, "Array");
+      return prefix + " [" + parts.join(", ") + "]";
+    }
+    if (subtype == "error" || subtype == "regexp" || subtype == "date") {
+      return toStrOr(obj.description, toStrOr(obj.className, "Object"));
+    }
+    string[] kv = [];
+    for (int i = 0; i < pn; i++) {
+      JsValue prop = preview.properties[i];
+      string pname = toStrOr(prop.name, "");
+      kv.push(pname + ": " + formatPreviewProp(prop));
+    }
+    if (overflow) {
+      kv.push("...");
+    }
+    string cls = toStrOr(obj.className, "");
+    string body = "{" + kv.join(", ") + "}";
+    if (cls.length > 0 && cls != "Object") {
+      return cls + " " + body;
+    }
+    return body;
+  }
+  string desc = toStrOr(obj.description, "");
+  if (desc.length > 0) {
+    return desc;
+  }
+  string cls = toStrOr(obj.className, "");
+  if (cls.length > 0) {
+    return cls;
+  }
+  return otype;
+}
+
+string remoteObjectType(JsValue obj) {
+  if (!obj.truthy()) {
+    return "undefined";
+  }
+  string subtype = toStrOr(obj.subtype, "");
+  if (subtype.length > 0) {
+    return subtype;
+  }
+  string cls = toStrOr(obj.className, "");
+  string otype = toStrOr(obj.type, "");
+  if (otype == "object" && cls.length > 0) {
+    return cls;
+  }
+  return otype;
+}
+
+string formatExceptionDetails(JsValue details) {
+  if (!details.truthy()) {
+    return "Evaluation failed";
+  }
+  JsValue ex = details.exception;
+  if (ex.truthy()) {
+    string desc = toStrOr(ex.description, "");
+    if (desc.length > 0) {
+      int nl = desc.indexOf("\n");
+      return if (nl > 0) { desc.slice(0, nl) } else { desc };
+    }
+    if (ex.value is string) {
+      return ex.value as string;
+    }
+  }
+  return toStrOr(details.text, "Uncaught exception");
+}
+
+// ---- Pending CDP callback ------------------------------------------------------------
+
+class PendingCdp {
+  int id;
+  func(JsValue, string)->void cb;
+  init(int id, func(JsValue, string)->void cb) {
+    this.id = id;
+    this.cb = cb;
+  }
+}
+
+// ---- DapSession ----------------------------------------------------------------------
+
+class DapSession {
+  string id;
+  AdapterMode mode;
+  DapSessionState state = DapSessionState.Starting;
+  JsValue sender;
+  int senderId;
+  ChildProcess? child = null;
+  int nextSeq = 1;
+  bool terminated = false;
+  bool stopOnEntry = false;
+  bool noDebug = false;
+  string program = "";
+
+  // External DAP framing buffer (Node Buffer)
+  JsValue rawBuf;
+
+  // Node Inspector (CDP) state
+  JsValue ws;
+  bool wsOpen = false;
+  bool wsConnecting = false;
+  bool initRequested = false;
+  bool initializedSent = false;
+  bool configDone = false;
+  bool runIfWaitingSent = false;
+  bool firstPauseHandled = false;
+  bool pendingStep = false;
+  bool pendingPause = false;
+  string stderrBuf = "";
+  int nextCdpId = 1;
+  Map<int, PendingCdp> cdpPending = new Map();
+  Map<string, string> scriptIdToPath = new Map();
+  Map<string, string[]> fileBpIds = new Map();
+  JsValue[] callFrames = [];
+  int nextVarRef = 1;
+  Map<int, string> varRefToObjectId = new Map();
+  Map<int, JsValue> varRefToThisObj = new Map();
+  JsValue[] queuedRequests = [];
+  int connectTimer = -1;
+
+  init(string id, AdapterMode mode, JsValue sender, int senderId, bool stopOnEntry, bool noDebug, string program) {
+    this.id = id;
+    this.mode = mode;
+    this.sender = sender;
+    this.senderId = senderId;
+    this.stopOnEntry = stopOnEntry;
+    this.noDebug = noDebug;
+    this.program = program;
+    this.rawBuf = globalThis.Buffer.alloc(0);
+    this.ws = null as JsValue;
+  }
+
+  void sendToRenderer(JsValue dapMsg) {
+    if (!this.sender.truthy()) {
+      return;
+    }
+    try {
+      if (!(this.sender.isDestroyed() as bool)) {
+        this.sender.send("dap.message", object { sessionId: this.id, message: dapMsg });
+      }
+    } catch (auto e) {
+    }
+  }
+
+  void emitEvent(string eventName, JsValue body) {
+    int seq = this.nextSeq;
+    this.nextSeq = seq + 1;
+    this.sendToRenderer(object {
+      seq: seq,
+      type: "event",
+      event: eventName,
+      body: body
+    });
+  }
+
+  void emitOutput(string category, string text, string sourcePath, int line) {
+    if (text.length == 0) {
+      return;
+    }
+    JsValue body = object {
+      category: category,
+      output: text
+    };
+    if (sourcePath.length > 0) {
+      setProp(body, "source", object { name: basename(sourcePath), path: sourcePath });
+      if (line > 0) {
+        setProp(body, "line", line as JsValue);
+      }
+    }
+    this.emitEvent("output", body);
+  }
+
+  void respondOk(int reqSeq, string command, JsValue body) {
+    int seq = this.nextSeq;
+    this.nextSeq = seq + 1;
+    this.sendToRenderer(object {
+      seq: seq,
+      type: "response",
+      request_seq: reqSeq,
+      success: true,
+      command: command,
+      body: body
+    });
+  }
+
+  void respondError(int reqSeq, string command, string message) {
+    int seq = this.nextSeq;
+    this.nextSeq = seq + 1;
+    this.sendToRenderer(object {
+      seq: seq,
+      type: "response",
+      request_seq: reqSeq,
+      success: false,
+      command: command,
+      message: message
+    });
+  }
+
+  void emitTerminatedOnce() {
+    if (this.terminated) {
+      return;
+    }
+    this.terminated = true;
+    this.state = DapSessionState.Stopped;
+    this.emitEvent("terminated", object {});
+  }
+
+  // ---- Mode 1: External DAP framing --------------------------------------------------
+
+  void sendExternalRequest(int reqSeq, string command, JsValue args) {
+    ChildProcess? c = this.child;
+    if (c == null) {
+      this.respondError(reqSeq, command, "Debug adapter process is not running");
+      return;
+    }
+    JsValue stdin = c.stdin;
+    if (!stdin.truthy() || stdin.destroyed.truthy()) {
+      this.respondError(reqSeq, command, "Debug adapter stdin is closed");
+      return;
+    }
+    JsValue payload = object {
+      seq: reqSeq,
+      type: "request",
+      command: command,
+      arguments: if (args.truthy()) { args } else { object {} }
+    };
+    string json = jsonStringify(payload);
+    int byteLen = globalThis.Buffer.byteLength(json, "utf8") as JsValue as int;
+    string frame = "Content-Length: " + toStr(byteLen as JsValue) + "\r\n\r\n" + json;
+    try {
+      stdin.write(frame, "utf8");
+    } catch (auto e) {
+      this.respondError(reqSeq, command, "Failed writing DAP request: " + toStr(e as JsValue));
+    }
+  }
+
+  void onExternalStdout(JsValue chunk) {
+    JsValue buf = if (globalThis.Buffer.isBuffer(chunk).truthy()) {
+      chunk
+    } else {
+      globalThis.Buffer.from(toStr(chunk), "utf8")
+    };
+    this.rawBuf = globalThis.Buffer.concat([this.rawBuf, buf] as JsValue);
+    while (true) {
+      int sepIdx = this.rawBuf.indexOf("\r\n\r\n") as JsValue as int;
+      if (sepIdx < 0) {
+        break;
+      }
+      string header = this.rawBuf.slice(0, sepIdx).toString("ascii") as string;
+      int contentLen = -1;
+      for (string line of header.split("\r\n")) {
+        int colon = line.indexOf(":");
+        if (colon > 0) {
+          string key = line.slice(0, colon).trim().toLowerCase();
+          if (key == "content-length") {
+            contentLen = toIntSafe(globalThis.parseInt(line.slice(colon + 1).trim(), 10), -1);
+          }
+        }
+      }
+      if (contentLen < 0) {
+        this.rawBuf = this.rawBuf.slice(sepIdx + 4);
+        continue;
+      }
+      int total = sepIdx + 4 + contentLen;
+      int avail = this.rawBuf.length as JsValue as int;
+      if (avail < total) {
+        break;
+      }
+      string bodyStr = this.rawBuf.slice(sepIdx + 4, total).toString("utf8") as string;
+      this.rawBuf = this.rawBuf.slice(total);
+      try {
+        JsValue msg = jsonParse(bodyStr);
+        this.sendToRenderer(msg);
+      } catch (auto e) {
+      }
+    }
+  }
+
+  // ---- Mode 2: Built-in Node Inspector (CDP <-> DAP) ---------------------------------
+
+  int allocVarRef(string objectId) {
+    int ref = this.nextVarRef;
+    this.nextVarRef = ref + 1;
+    this.varRefToObjectId.set(ref, objectId);
+    return ref;
+  }
+
+  void clearPauseState() {
+    this.callFrames = [];
+    this.nextVarRef = 1;
+    this.varRefToObjectId = new Map();
+    this.varRefToThisObj = new Map();
+  }
+
+  void cdpSend(string method, JsValue params, func(JsValue, string)->void cb) {
+    if (!this.wsOpen || !this.ws.truthy()) {
+      cb(null as JsValue, "Inspector WebSocket is not connected");
+      return;
+    }
+    int id = this.nextCdpId;
+    this.nextCdpId = id + 1;
+    this.cdpPending.set(id, new PendingCdp(id, cb));
+    JsValue msg = object {
+      id: id,
+      method: method,
+      params: if (params.truthy()) { params } else { object {} }
+    };
+    try {
+      this.ws.send(jsonStringify(msg));
+    } catch (auto e) {
+      this.cdpPending.delete(id);
+      cb(null as JsValue, toStr(e as JsValue));
+    }
+  }
+
+  void connectInspector(string wsUrl) {
+    if (this.wsConnecting || this.wsOpen || this.terminated) {
+      return;
+    }
+    this.wsConnecting = true;
+    DapSession self = this;
+    try {
+      JsValue WsCtor = globalThis.WebSocket;
+      JsValue sock = new WsCtor(wsUrl);
+      this.ws = sock;
+      sock.addEventListener("open", (JsValue _ev) => {
+        if (self.terminated) {
+          try { sock.close(); } catch (auto e) {}
+          return;
+        }
+        self.wsOpen = true;
+        self.state = DapSessionState.Running;
+        self.enableCdpDomains();
+      });
+      sock.addEventListener("message", (JsValue ev) => {
+        if (self.terminated) {
+          return;
+        }
+        string raw = toStr(ev.data);
+        try {
+          JsValue msg = jsonParse(raw);
+          self.onCdpMessage(msg);
+        } catch (auto e) {
+        }
+      });
+      sock.addEventListener("error", (JsValue _ev) => {
+        self.wsOpen = false;
+      });
+      sock.addEventListener("close", (JsValue _ev) => {
+        self.wsOpen = false;
+        self.failAllPendingCdp("Inspector connection closed");
+      });
+    } catch (auto e) {
+      this.wsConnecting = false;
+      this.emitOutput("stderr", "Failed to connect to Node.js inspector: " + toStr(e as JsValue) + "\n", "", 0);
+    }
+  }
+
+  void failAllPendingCdp(string reason) {
+    PendingCdp[] list = [];
+    for (int k, PendingCdp p of this.cdpPending) {
+      list.push(p);
+    }
+    this.cdpPending = new Map();
+    for (PendingCdp p of list) {
+      p.cb(null as JsValue, reason);
+    }
+  }
+
+  void enableCdpDomains() {
+    DapSession self = this;
+    this.cdpSend("Debugger.enable", object {}, (JsValue _r1, string _e1) => {
+      self.cdpSend("Runtime.enable", object {}, (JsValue _r2, string _e2) => {
+        self.maybeSendInitialized();
+        self.flushQueuedRequests();
+      });
+    });
+  }
+
+  void maybeSendInitialized() {
+    if (this.initializedSent || !this.wsOpen || !this.initRequested) {
+      return;
+    }
+    this.initializedSent = true;
+    this.emitEvent("initialized", object {});
+  }
+
+  void flushQueuedRequests() {
+    if (this.queuedRequests.length == 0) {
+      return;
+    }
+    JsValue[] q = this.queuedRequests;
+    this.queuedRequests = [];
+    for (JsValue req of q) {
+      this.handleNodeDapRequest(toIntSafe(req.seq, 0), toStrOr(req.command, ""), req.arguments);
+    }
+  }
+
+  void onCdpMessage(JsValue msg) {
+    if (typeof msg.id == "number") {
+      int id = toIntSafe(msg.id, -1);
+      PendingCdp? pending = this.cdpPending.get(id);
+      if (pending != null) {
+        this.cdpPending.delete(id);
+        PendingCdp p = pending;
+        if (msg.error.truthy()) {
+          string errMsg = toStrOr(msg.error.message, "CDP error");
+          p.cb(null as JsValue, errMsg);
+        } else {
+          p.cb(msg.result, "");
+        }
+      }
+      return;
+    }
+    string method = toStrOr(msg.method, "");
+    JsValue params = msg.params;
+    if (method == "Debugger.scriptParsed") {
+      string sid = toStrOr(params.scriptId, "");
+      string url = toStrOr(params.url, "");
+      if (sid.length > 0 && url.length > 0) {
+        this.scriptIdToPath.set(sid, urlToFsPath(url));
+      }
+    } else if (method == "Debugger.paused") {
+      this.onCdpPaused(params);
+    } else if (method == "Debugger.resumed") {
+      this.clearPauseState();
+      this.emitEvent("continued", object { threadId: 1, allThreadsContinued: true });
+    } else if (method == "Runtime.exceptionThrown") {
+      if (params.truthy() && params.exceptionDetails.truthy()) {
+        string text = formatExceptionDetails(params.exceptionDetails);
+        this.emitOutput("stderr", text + "\n", "", 0);
+      }
+    }
+  }
+
+  void onCdpPaused(JsValue params) {
+    bool isFirst = !this.firstPauseHandled;
+    this.firstPauseHandled = true;
+    JsValue hitBps = params.hitBreakpoints;
+    int hitCount = if (hitBps.truthy() && hitBps.isArray()) { hitBps.length as JsValue as int } else { 0 };
+    if (isFirst && !this.stopOnEntry && hitCount == 0) {
+      // Synthetic --inspect-brk=0 entry pause: auto-resume when user didn't request stopOnEntry
+      this.cdpSend("Debugger.resume", object {}, (JsValue _r, string _e) => {});
+      return;
+    }
+    this.clearPauseState();
+    JsValue frames = params.callFrames;
+    if (frames.truthy() && frames.isArray()) {
+      int n = frames.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        this.callFrames.push(frames[i]);
+      }
+    }
+    string cdpReason = toStrOr(params.reason, "");
+    string dapReason = "pause";
+    if (hitCount > 0) {
+      dapReason = "breakpoint";
+    } else if (cdpReason == "exception" || cdpReason == "promiseRejection") {
+      dapReason = "exception";
+    } else if (this.pendingStep) {
+      dapReason = "step";
+    } else if (this.pendingPause) {
+      dapReason = "pause";
+    } else if (isFirst && this.stopOnEntry) {
+      dapReason = "entry";
+    }
+    this.pendingStep = false;
+    this.pendingPause = false;
+    string desc = match (dapReason) {
+      "breakpoint" => "Paused on breakpoint",
+      "entry" => "Paused on entry",
+      "step" => "Paused on step",
+      "exception" => "Paused on exception",
+      _ => "Paused"
+    };
+    this.emitEvent("stopped", object {
+      reason: dapReason,
+      description: desc,
+      threadId: 1,
+      allThreadsStopped: true
+    });
+  }
+
+  void onInspectorStderr(string chunk) {
+    this.stderrBuf = this.stderrBuf + chunk;
+    int nl = this.stderrBuf.indexOf("\n");
+    while (nl >= 0) {
+      string line = this.stderrBuf.slice(0, nl);
+      this.stderrBuf = this.stderrBuf.slice(nl + 1);
+      if (!this.wsConnecting) {
+        string wsUrl = extractWsUrl(line);
+        if (wsUrl.length > 0) {
+          this.connectInspector(wsUrl);
+        }
+      }
+      if (line.indexOf("Waiting for the debugger to disconnect") >= 0) {
+        // Script finished: disconnect inspector so Node exits cleanly
+        this.closeWebSocket();
+      }
+      if (!isInspectorBannerLine(line)) {
+        this.emitOutput("stderr", line + "\n", "", 0);
+      }
+      nl = this.stderrBuf.indexOf("\n");
+    }
+  }
+
+  void handleNodeDapRequest(int reqSeq, string command, JsValue args) {
+    DapSession self = this;
+    if (command == "initialize") {
+      this.initRequested = true;
+      this.respondOk(reqSeq, command, object {
+        supportsConfigurationDoneRequest: true,
+        supportsConditionalBreakpoints: true,
+        supportsEvaluateForHovers: true,
+        supportsTerminateRequest: true,
+        supportsSetVariable: false,
+        supportsExceptionInfoRequest: false,
+        exceptionBreakpointFilters: [
+          object { filter: "uncaught", label: "Uncaught Exceptions", default: false },
+          object { filter: "all", label: "Caught Exceptions", default: false }
+        ] as JsValue
+      });
+      this.maybeSendInitialized();
+      return;
+    }
+    if (command == "launch" || command == "attach") {
+      if (args.truthy() && typeof args.stopOnEntry == "boolean") {
+        this.stopOnEntry = args.stopOnEntry.truthy();
+      }
+      this.respondOk(reqSeq, command, object {});
+      return;
+    }
+    if (command == "disconnect" || command == "terminate") {
+      this.respondOk(reqSeq, command, object {});
+      this.stop();
+      return;
+    }
+    if (command == "threads") {
+      this.respondOk(reqSeq, command, object {
+        threads: [object { id: 1, name: "Main Thread" }] as JsValue
+      });
+      return;
+    }
+    // Commands below require the inspector WebSocket to be open
+    if (!this.wsOpen) {
+      if (this.terminated) {
+        this.respondError(reqSeq, command, "Debug session has ended");
+      } else {
+        this.queuedRequests.push(object { seq: reqSeq, command: command, arguments: args });
+      }
+      return;
+    }
+
+    if (command == "setBreakpoints") {
+      this.handleSetBreakpoints(reqSeq, args);
+      return;
+    }
+    if (command == "setExceptionBreakpoints") {
+      string state = "none";
+      if (args.truthy() && args.filters.truthy() && args.filters.isArray()) {
+        string[] flt = toStrArray(args.filters);
+        if (flt.includes("all")) {
+          state = "all";
+        } else if (flt.includes("uncaught")) {
+          state = "uncaught";
+        }
+      }
+      this.cdpSend("Debugger.setPauseOnExceptions", object { state: state }, (JsValue _r, string _e) => {
+        self.respondOk(reqSeq, command, object {});
+      });
+      return;
+    }
+    if (command == "configurationDone") {
+      this.configDone = true;
+      this.respondOk(reqSeq, command, object {});
+      if (!this.runIfWaitingSent) {
+        this.runIfWaitingSent = true;
+        this.cdpSend("Runtime.runIfWaitingForDebugger", object {}, (JsValue _r, string _e) => {});
+      }
+      return;
+    }
+    if (command == "stackTrace") {
+      this.handleStackTrace(reqSeq, args);
+      return;
+    }
+    if (command == "scopes") {
+      this.handleScopes(reqSeq, args);
+      return;
+    }
+    if (command == "variables") {
+      this.handleVariables(reqSeq, args);
+      return;
+    }
+    if (command == "continue") {
+      this.cdpSend("Debugger.resume", object {}, (JsValue _r, string err) => {
+        if (err.length > 0) {
+          self.respondError(reqSeq, command, err);
+        } else {
+          self.respondOk(reqSeq, command, object { allThreadsContinued: true });
+        }
+      });
+      return;
+    }
+    if (command == "next") {
+      this.pendingStep = true;
+      this.cdpSend("Debugger.stepOver", object {}, (JsValue _r, string err) => {
+        if (err.length > 0) {
+          self.pendingStep = false;
+          self.respondError(reqSeq, command, err);
+        } else {
+          self.respondOk(reqSeq, command, object {});
+        }
+      });
+      return;
+    }
+    if (command == "stepIn") {
+      this.pendingStep = true;
+      this.cdpSend("Debugger.stepInto", object {}, (JsValue _r, string err) => {
+        if (err.length > 0) {
+          self.pendingStep = false;
+          self.respondError(reqSeq, command, err);
+        } else {
+          self.respondOk(reqSeq, command, object {});
+        }
+      });
+      return;
+    }
+    if (command == "stepOut") {
+      this.pendingStep = true;
+      this.cdpSend("Debugger.stepOut", object {}, (JsValue _r, string err) => {
+        if (err.length > 0) {
+          self.pendingStep = false;
+          self.respondError(reqSeq, command, err);
+        } else {
+          self.respondOk(reqSeq, command, object {});
+        }
+      });
+      return;
+    }
+    if (command == "pause") {
+      this.pendingPause = true;
+      this.cdpSend("Debugger.pause", object {}, (JsValue _r, string err) => {
+        if (err.length > 0) {
+          self.pendingPause = false;
+          self.respondError(reqSeq, command, err);
+        } else {
+          self.respondOk(reqSeq, command, object {});
+        }
+      });
+      return;
+    }
+    if (command == "evaluate") {
+      this.handleEvaluate(reqSeq, args);
+      return;
+    }
+    this.respondOk(reqSeq, command, object {});
+  }
+
+  void handleSetBreakpoints(int reqSeq, JsValue args) {
+    string filePath = "";
+    if (args.truthy() && args.source.truthy()) {
+      filePath = toStrOr(args.source.path, "");
+    }
+    if (filePath.length == 0) {
+      this.respondOk(reqSeq, "setBreakpoints", object { breakpoints: [] as JsValue });
+      return;
+    }
+    string absPath = resolve(filePath);
+    // Remove previous CDP breakpoints for this file
+    string[]? prevIds = this.fileBpIds.get(absPath);
+    if (prevIds != null) {
+      for (string bpId of prevIds) {
+        this.cdpSend("Debugger.removeBreakpoint", object { breakpointId: bpId }, (JsValue _r, string _e) => {});
+      }
+      this.fileBpIds.delete(absPath);
+    }
+    JsValue reqBps = if (args.truthy() && args.breakpoints.truthy() && args.breakpoints.isArray()) {
+      args.breakpoints
+    } else {
+      [] as JsValue
+    };
+    int count = reqBps.length as JsValue as int;
+    if (count == 0) {
+      this.respondOk(reqSeq, "setBreakpoints", object { breakpoints: [] as JsValue });
+      return;
+    }
+    string urlRegex = "(file://)?" + escapeRegexLiteral(absPath) + "$";
+    string[] newIds = [];
+    JsValue[] dapBps = [];
+    for (int i = 0; i < count; i++) {
+      dapBps.push(object { verified: false, line: 1 });
+    }
+    int[] doneBox = [0];
+    DapSession self = this;
+    for (int i = 0; i < count; i++) {
+      int idx = i;
+      JsValue bp = reqBps[i];
+      int reqLine = toIntSafe(bp.line, 1);
+      int zeroLine = if (reqLine > 0) { reqLine - 1 } else { 0 };
+      string cond = toStrOr(bp.condition, "");
+      JsValue cdpParams = object {
+        lineNumber: zeroLine,
+        urlRegex: urlRegex
+      };
+      if (cond.length > 0) {
+        setProp(cdpParams, "condition", cond as JsValue);
+      }
+      this.cdpSend("Debugger.setBreakpointByUrl", cdpParams, (JsValue res, string err) => {
+        if (err.length == 0 && res.truthy()) {
+          string bid = toStrOr(res.breakpointId, "");
+          if (bid.length > 0) {
+            newIds.push(bid);
+          }
+          int actualLine = reqLine;
+          if (res.locations.truthy() && res.locations.isArray() && (res.locations.length as JsValue as int) > 0) {
+            actualLine = toIntSafe(res.locations[0].lineNumber, zeroLine) + 1;
+          }
+          dapBps[idx] = object { verified: true, line: actualLine, source: object { path: absPath, name: basename(absPath) } };
+        } else {
+          dapBps[idx] = object { verified: false, line: reqLine, message: err };
+        }
+        doneBox[0] = doneBox[0] + 1;
+        if (doneBox[0] == count) {
+          self.fileBpIds.set(absPath, newIds);
+          self.respondOk(reqSeq, "setBreakpoints", object { breakpoints: dapBps as JsValue });
+        }
+      });
+    }
+  }
+
+  void handleStackTrace(int reqSeq, JsValue args) {
+    int startFrame = if (args.truthy()) { toIntSafe(args.startFrame, 0) } else { 0 };
+    int levels = if (args.truthy()) { toIntSafe(args.levels, 0) } else { 0 };
+    int total = this.callFrames.length;
+    int end = if (levels > 0 && startFrame + levels < total) { startFrame + levels } else { total };
+    JsValue[] out = [];
+    for (int i = startFrame; i < end; i++) {
+      JsValue cf = this.callFrames[i];
+      string fnName = toStrOr(cf.functionName, "");
+      if (fnName.length == 0) {
+        fnName = "(anonymous)";
+      }
+      JsValue loc = cf.location;
+      int line = if (loc.truthy()) { toIntSafe(loc.lineNumber, 0) + 1 } else { 1 };
+      int col = if (loc.truthy()) { toIntSafe(loc.columnNumber, 0) + 1 } else { 1 };
+      string scriptId = if (loc.truthy()) { toStrOr(loc.scriptId, "") } else { "" };
+      string path = urlToFsPath(toStrOr(cf.url, ""));
+      if (path.length == 0 && scriptId.length > 0) {
+        path = this.scriptIdToPath.get(scriptId) ?? "";
+      }
+      string sname = if (path.length > 0) { basename(path) } else { "<eval>" };
+      out.push(object {
+        id: i + 1,
+        name: fnName,
+        source: object { name: sname, path: path },
+        line: line,
+        column: col
+      });
+    }
+    this.respondOk(reqSeq, "stackTrace", object {
+      stackFrames: out as JsValue,
+      totalFrames: total
+    });
+  }
+
+  void handleScopes(int reqSeq, JsValue args) {
+    int frameId = if (args.truthy()) { toIntSafe(args.frameId, 1) } else { 1 };
+    int idx = frameId - 1;
+    if (idx < 0 || idx >= this.callFrames.length) {
+      this.respondOk(reqSeq, "scopes", object { scopes: [] as JsValue });
+      return;
+    }
+    JsValue cf = this.callFrames[idx];
+    JsValue chain = cf.scopeChain;
+    JsValue[] scopes = [];
+    if (chain.truthy() && chain.isArray()) {
+      int n = chain.length as JsValue as int;
+      for (int i = 0; i < n; i++) {
+        JsValue sc = chain[i];
+        JsValue scObj = sc.object;
+        if (!scObj.truthy() || !(scObj.objectId is string)) {
+          continue;
+        }
+        string stype = toStrOr(sc.type, "local");
+        string sname = scopeDisplayName(stype, toStrOr(sc.name, ""));
+        int ref = this.allocVarRef(scObj.objectId as string);
+        if (stype == "local" && cf["this"].truthy()) {
+          this.varRefToThisObj.set(ref, cf["this"]);
+        }
+        bool expensive = stype == "global";
+        scopes.push(object {
+          name: sname,
+          variablesReference: ref,
+          expensive: expensive
+        });
+      }
+    }
+    this.respondOk(reqSeq, "scopes", object { scopes: scopes as JsValue });
+  }
+
+  void handleVariables(int reqSeq, JsValue args) {
+    int varRef = if (args.truthy()) { toIntSafe(args.variablesReference, 0) } else { 0 };
+    string? oid = this.varRefToObjectId.get(varRef);
+    if (oid == null) {
+      this.respondOk(reqSeq, "variables", object { variables: [] as JsValue });
+      return;
+    }
+    string objectId = oid;
+    JsValue? thisObj = this.varRefToThisObj.get(varRef);
+    DapSession self = this;
+    this.cdpSend("Runtime.getProperties", object {
+      objectId: objectId,
+      ownProperties: true,
+      accessorPropertiesOnly: false,
+      generatePreview: true
+    }, (JsValue res, string err) => {
+      if (err.length > 0 || !res.truthy()) {
+        self.respondOk(reqSeq, "variables", object { variables: [] as JsValue });
+        return;
+      }
+      JsValue[] vars = [];
+      if (thisObj != null) {
+        JsValue tObj = thisObj as JsValue;
+        string tType = toStrOr(tObj.type, "undefined");
+        if (tType != "undefined") {
+          int tRef = 0;
+          if (tType == "object" && toStrOr(tObj.subtype, "") != "null" && tObj.objectId is string) {
+            tRef = self.allocVarRef(tObj.objectId as string);
+          }
+          vars.push(object {
+            name: "this",
+            value: formatRemoteObject(tObj),
+            type: remoteObjectType(tObj),
+            variablesReference: tRef
+          });
+        }
+      }
+      JsValue list = res.result;
+      if (list.truthy() && list.isArray()) {
+        int n = list.length as JsValue as int;
+        int limit = if (n > 200) { 200 } else { n };
+        for (int i = 0; i < limit; i++) {
+          JsValue prop = list[i];
+          string pname = toStrOr(prop.name, "");
+          if (pname.length == 0 || pname == "__proto__") {
+            continue;
+          }
+          JsValue val = prop.value;
+          if (!val.truthy()) {
+            continue;
+          }
+          int childRef = 0;
+          if (toStrOr(val.type, "") == "object" && toStrOr(val.subtype, "") != "null" && val.objectId is string) {
+            childRef = self.allocVarRef(val.objectId as string);
+          }
+          vars.push(object {
+            name: pname,
+            value: formatRemoteObject(val),
+            type: remoteObjectType(val),
+            variablesReference: childRef
+          });
+        }
+      }
+      self.respondOk(reqSeq, "variables", object { variables: vars as JsValue });
+    });
+  }
+
+  void handleEvaluate(int reqSeq, JsValue args) {
+    string expr = if (args.truthy()) { toStrOr(args.expression, "") } else { "" };
+    if (expr.trim().length == 0) {
+      this.respondOk(reqSeq, "evaluate", object { result: "", variablesReference: 0 });
+      return;
+    }
+    int frameId = if (args.truthy()) { toIntSafe(args.frameId, 0) } else { 0 };
+    string callFrameId = "";
+    if (frameId > 0 && frameId <= this.callFrames.length) {
+      callFrameId = toStrOr(this.callFrames[frameId - 1].callFrameId, "");
+    } else if (this.callFrames.length > 0) {
+      callFrameId = toStrOr(this.callFrames[0].callFrameId, "");
+    }
+    DapSession self = this;
+    func(JsValue, string)->void onResult = (JsValue res, string err) => {
+      if (err.length > 0 || !res.truthy()) {
+        self.respondError(reqSeq, "evaluate", if (err.length > 0) { err } else { "Evaluation failed" });
+        return;
+      }
+      if (res.exceptionDetails.truthy()) {
+        self.respondError(reqSeq, "evaluate", formatExceptionDetails(res.exceptionDetails));
+        return;
+      }
+      JsValue val = res.result;
+      int childRef = 0;
+      if (val.truthy() && toStrOr(val.type, "") == "object" && toStrOr(val.subtype, "") != "null" && val.objectId is string) {
+        childRef = self.allocVarRef(val.objectId as string);
+      }
+      self.respondOk(reqSeq, "evaluate", object {
+        result: formatRemoteObject(val),
+        type: remoteObjectType(val),
+        variablesReference: childRef
+      });
+    };
+    if (callFrameId.length > 0) {
+      this.cdpSend("Debugger.evaluateOnCallFrame", object {
+        callFrameId: callFrameId,
+        expression: expr,
+        includeCommandLineAPI: true,
+        returnByValue: false,
+        generatePreview: true
+      }, onResult);
+    } else {
+      this.cdpSend("Runtime.evaluate", object {
+        expression: expr,
+        includeCommandLineAPI: true,
+        returnByValue: false,
+        generatePreview: true
+      }, onResult);
+    }
+  }
+
+  // ---- Mode 3: Simple script run (noDebug / node-run) --------------------------------
+
+  void handleNodeRunDapRequest(int reqSeq, string command, JsValue args) {
+    if (command == "initialize") {
+      this.respondOk(reqSeq, command, object {
+        supportsConfigurationDoneRequest: true,
+        supportsTerminateRequest: true
+      });
+      this.emitEvent("initialized", object {});
+      return;
+    }
+    if (command == "launch" || command == "configurationDone" || command == "setBreakpoints" || command == "setExceptionBreakpoints") {
+      if (command == "setBreakpoints") {
+        this.respondOk(reqSeq, command, object { breakpoints: [] as JsValue });
+      } else {
+        this.respondOk(reqSeq, command, object {});
+      }
+      return;
+    }
+    if (command == "threads") {
+      this.respondOk(reqSeq, command, object {
+        threads: [object { id: 1, name: "Main Thread" }] as JsValue
+      });
+      return;
+    }
+    if (command == "disconnect" || command == "terminate") {
+      this.respondOk(reqSeq, command, object {});
+      this.stop();
+      return;
+    }
+    this.respondError(reqSeq, command, "Not supported in Run Without Debugging mode");
+  }
+
+  // ---- Unified dispatch & cleanup ----------------------------------------------------
+
+  void handleRequest(int reqSeq, string command, JsValue args) {
+    if (this.mode == AdapterMode.External) {
+      this.sendExternalRequest(reqSeq, command, args);
+    } else if (this.mode == AdapterMode.NodeInspector) {
+      this.handleNodeDapRequest(reqSeq, command, args);
+    } else {
+      this.handleNodeRunDapRequest(reqSeq, command, args);
+    }
+  }
+
+  void closeWebSocket() {
+    this.wsOpen = false;
+    if (this.ws.truthy()) {
+      JsValue sock = this.ws;
+      this.ws = null as JsValue;
+      try {
+        sock.close();
+      } catch (auto e) {
+      }
+    }
+  }
+
+  void stop() {
+    if (this.connectTimer >= 0) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = -1;
+    }
+    this.closeWebSocket();
+    this.failAllPendingCdp("Debug session stopped");
+    JsValue[] q = this.queuedRequests;
+    this.queuedRequests = [];
+    for (JsValue req of q) {
+      this.respondError(toIntSafe(req.seq, 0), toStrOr(req.command, ""), "Debug session stopped");
+    }
+    ChildProcess? c = this.child;
+    this.child = null;
+    if (c != null) {
+      ChildProcess proc = c;
+      try {
+        proc.kill("SIGTERM");
+      } catch (auto e) {
+      }
+    }
+    this.emitTerminatedOnce();
+  }
+}
+
+// ---- Session registry ----------------------------------------------------------------
+
+Map<string, DapSession> sessions = new Map();
+Map<int, bool> trackedSenders = new Map();
+bool dapRegistered = false;
+
+void stopSessionById(string sessionId) {
+  DapSession? s = sessions.get(sessionId);
+  if (s != null) {
+    sessions.delete(sessionId);
+    s.stop();
+  }
+}
+
+export void stopAllDapSessions() {
+  string[] ids = [];
+  for (string id, DapSession _s of sessions) {
+    ids.push(id);
+  }
+  for (string id of ids) {
+    stopSessionById(id);
+  }
+}
+
+void trackSender(JsValue sender, int senderId) {
+  if (trackedSenders.has(senderId)) {
+    return;
+  }
+  trackedSenders.set(senderId, true);
+  sender.once("destroyed", () => {
+    trackedSenders.delete(senderId);
+    string[] toStop = [];
+    for (string id, DapSession s of sessions) {
+      if (s.senderId == senderId) {
+        toStop.push(id);
+      }
+    }
+    for (string id of toStop) {
+      stopSessionById(id);
+    }
+  });
+}
+
+JsValue startSession(JsValue event, JsValue arg) {
+  JsValue opts = if (arg.truthy()) { arg } else { object {} };
+  string sessionId = toStrOr(opts.sessionId, "dap-1");
+  stopSessionById(sessionId);
+
+  string typeName = toStrOr(opts.type, "node").toLowerCase();
+  string program = toStrOr(opts.program, "");
+  string[] progArgs = toStrArray(opts.args);
+  string cwd = toStrOr(opts.cwd, "");
+  string runtimeExec = toStrOr(opts.runtimeExecutable, "");
+  string adapterCmd = toStrOr(opts.adapterCommand, "");
+  string[] adapterArgs = toStrArray(opts.adapterArgs);
+  bool stopOnEntry = opts.stopOnEntry.truthy();
+  bool noDebug = opts.noDebug.truthy();
+
+  AdapterMode mode = AdapterMode.NodeInspector;
+  if (adapterCmd.length > 0) {
+    mode = AdapterMode.External;
+  } else if (typeName == "node-run" || noDebug) {
+    mode = AdapterMode.NodeRun;
+  }
+
+  if (mode != AdapterMode.External) {
+    if (program.length == 0) {
+      return object { ok: false, error: "No program specified in launch configuration." };
+    }
+    if (!existsSync(program)) {
+      return object { ok: false, error: "Program file not found: " + program };
+    }
+  }
+
+  JsValue env = globalThis.Object.assign(object {}, process.env);
+  if (opts.env.truthy() && typeof opts.env == "object") {
+    globalThis.Object.assign(env, opts.env);
+  }
+
+  JsValue spawnOpts = object {
+    env: env,
+    stdio: ["pipe", "pipe", "pipe"] as JsValue,
+    windowsHide: true
+  };
+  if (cwd.length > 0 && existsSync(cwd)) {
+    setProp(spawnOpts, "cwd", cwd as JsValue);
+  }
+
+  string cmd = "";
+  string[] spawnArgs = [];
+  if (mode == AdapterMode.External) {
+    cmd = adapterCmd;
+    spawnArgs = adapterArgs;
+  } else {
+    if (runtimeExec.length > 0) {
+      cmd = runtimeExec;
+    } else {
+      cmd = (process as JsValue).execPath as string;
+      setProp(env, "ELECTRON_RUN_AS_NODE", "1" as JsValue);
+    }
+    if (mode == AdapterMode.NodeInspector) {
+      spawnArgs.push("--inspect-brk=0");
+    }
+    spawnArgs.push(program);
+    for (string a of progArgs) {
+      spawnArgs.push(a);
+    }
+  }
+
+  JsValue sender = event.sender;
+  int senderId = toIntSafe(sender.id, 0);
+  trackSender(sender, senderId);
+
+  DapSession sess = new DapSession(sessionId, mode, sender, senderId, stopOnEntry, noDebug, program);
+  sessions.set(sessionId, sess);
+
+  ChildProcess child = spawn(cmd, spawnArgs as JsValue, spawnOpts);
+  sess.child = child;
+
+  JsValue childJs = child as JsValue;
+  if (child.stdout.truthy()) {
+    if (mode == AdapterMode.External) {
+      child.stdout.on("data", (JsValue chunk) => {
+        sess.onExternalStdout(chunk);
+      });
+    } else {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (JsValue chunk) => {
+        sess.emitOutput("stdout", toStr(chunk), "", 0);
+      });
+    }
+    child.stdout.on("error", (JsValue _e) => {});
+  }
+  if (child.stderr.truthy()) {
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (JsValue chunk) => {
+      string txt = toStr(chunk);
+      if (mode == AdapterMode.NodeInspector) {
+        sess.onInspectorStderr(txt);
+      } else {
+        sess.emitOutput("stderr", txt, "", 0);
+      }
+    });
+    child.stderr.on("error", (JsValue _e) => {});
+  }
+  if (child.stdin.truthy()) {
+    child.stdin.on("error", (JsValue _e) => {});
+  }
+
+  childJs.on("error", (JsValue err) => {
+    sess.emitOutput("stderr", "Debug process error: " + toStr(err) + "\n", "", 0);
+    if (sessions.get(sessionId) == sess) {
+      sessions.delete(sessionId);
+    }
+    sess.stop();
+  });
+
+  childJs.on("exit", (JsValue code, JsValue _sig) => {
+    int exitCode = toIntSafe(code, 0);
+    if (mode == AdapterMode.NodeInspector && sess.stderrBuf.length > 0) {
+      string rem = sess.stderrBuf;
+      sess.stderrBuf = "";
+      if (!isInspectorBannerLine(rem)) {
+        sess.emitOutput("stderr", rem + "\n", "", 0);
+      }
+    }
+    sess.emitEvent("exited", object { exitCode: exitCode });
+    if (sessions.get(sessionId) == sess) {
+      sessions.delete(sessionId);
+    }
+    sess.closeWebSocket();
+    sess.failAllPendingCdp("Target process exited");
+    sess.emitTerminatedOnce();
+  });
+
+  if (mode == AdapterMode.NodeRun) {
+    sess.state = DapSessionState.Running;
+  }
+
+  string modeName = match (mode) {
+    AdapterMode.External => "external",
+    AdapterMode.NodeInspector => "node-inspector",
+    AdapterMode.NodeRun => "node-run"
+  };
+
+  return object {
+    ok: true,
+    sessionId: sessionId,
+    pid: child.pid,
+    mode: modeName
+  };
+}
+
+export void registerDap() {
+  if (dapRegistered) {
+    return;
+  }
+  dapRegistered = true;
+
+  ipcMain.handle("dap.start", (JsValue event, JsValue arg) => {
+    try {
+      return startSession(event, arg);
+    } catch (auto e) {
+      return object { ok: false, error: toStr(e as JsValue) };
+    }
+  });
+
+  ipcMain.handle("dap.send", (JsValue event, JsValue arg) => {
+    if (!arg.truthy()) {
+      return object { ok: false, error: "Invalid dap.send payload" };
+    }
+    string sessionId = toStrOr(arg.sessionId, "");
+    DapSession? sess = sessions.get(sessionId);
+    if (sess == null) {
+      return object { ok: false, error: "Unknown debug session: " + sessionId };
+    }
+    int seq = toIntSafe(arg.seq, 0);
+    string cmd = toStrOr(arg.command, "");
+    sess.handleRequest(seq, cmd, arg.arguments);
+    return object { ok: true };
+  });
+
+  ipcMain.handle("dap.stop", (JsValue event, JsValue arg) => {
+    string sessionId = "";
+    if (arg is string) {
+      sessionId = arg;
+    } else if (arg.truthy()) {
+      sessionId = toStrOr(arg.sessionId, "");
+    }
+    if (sessionId.length > 0) {
+      stopSessionById(sessionId);
+    } else {
+      stopAllDapSessions();
+    }
+    return object { ok: true };
+  });
+
+  app.on("before-quit", () => {
+    stopAllDapSessions();
+  });
+}

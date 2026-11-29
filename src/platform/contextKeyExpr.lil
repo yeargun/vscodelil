@@ -1,0 +1,1494 @@
+// Context key expression engine (vs/platform/contextkey/common/contextkey.ts & scanner.ts).
+//
+// Parses, normalizes (DNF), negates, serializes, extracts keys from, and evaluates VS Code
+// `when` clauses. All AST nodes live in flat parallel arrays indexed by integer handles, and
+// compiled expression roots are cached in a Map<string, int> so repeated evaluations perform
+// zero parsing and zero heap allocations.
+
+import { sortBy, compareStrings } from "vscode-base/src/common/strings";
+import { isUndefined, toStr, jsonParse } from "vscode-base/src/common/js";
+import { isWindows } from "vscode-base/src/common/platform";
+
+extern JsValue globalThis;
+extern float parseFloat(string value);
+extern bool isNaN(float value);
+
+export enum ExprKind {
+  False,
+  True,
+  Defined,
+  Not,
+  Equals,
+  NotEquals,
+  Greater,
+  GreaterEquals,
+  Smaller,
+  SmallerEquals,
+  Regex,
+  NotRegex,
+  In,
+  NotIn,
+  And,
+  Or
+}
+
+enum TokenKind {
+  LParen,
+  RParen,
+  Neg,
+  Eq,
+  NotEq,
+  Lt,
+  LtEq,
+  Gt,
+  GtEq,
+  RegexOp,
+  RegexStr,
+  True,
+  False,
+  In,
+  Not,
+  And,
+  Or,
+  Str,
+  QuotedStr,
+  Error,
+  Eof
+}
+
+// ---- Flat AST arena (index 0 = False, index 1 = True) ----------------------------------
+
+int NODE_FALSE = 0;
+int NODE_TRUE = 1;
+int MAX_DNF_TERMS = 256;
+
+ExprKind[] nodeKind = [ExprKind.False, ExprKind.True];
+int[] nodeA = [0, 0];              // And/Or: start offset in nodeChildren; numeric cmp: 1 if valid num; NotRegex: inner regex node
+int[] nodeB = [0, 0];              // And/Or: child count in nodeChildren
+int[] nodeNeg = [1, 0];            // Cached negated node handle (-1 when uncomputed)
+string[] nodeKey = ["", ""];       // Context key name
+string[] nodeVal = ["", ""];       // Expected value, valueKey (In/NotIn), raw numeric text, or "/pattern/flags"
+float[] nodeNum = [0.0, 0.0];      // Parsed float RHS for <, <=, >, >=
+Regex?[] nodeRegex = [null, null]; // Compiled RegExp for Regex / NotRegex
+int[] nodeChildren = [];           // Packed child handles for And / Or nodes
+
+Map<string, int> exprCache = new Map();
+
+// ---- Reusable scanner / parser scratch state (zero per-token object allocations) -------
+
+TokenKind[] tokKind = [];
+string[] tokText = [];
+int tokCount = 0;
+int tokPos = 0;
+bool parseFailed = false;
+
+// ---- Arena allocation & helpers --------------------------------------------------------
+
+int allocNode(ExprKind kind, int a, int b, string key, string val, float num, Regex? re) {
+  int id = nodeKind.length;
+  nodeKind.push(kind);
+  nodeA.push(a);
+  nodeB.push(b);
+  nodeNeg.push(-1);
+  nodeKey.push(key);
+  nodeVal.push(val);
+  nodeNum.push(num);
+  nodeRegex.push(re);
+  return id;
+}
+
+int exprKindRank(ExprKind k) {
+  return match (k) {
+    ExprKind.False => 0,
+    ExprKind.True => 1,
+    ExprKind.Defined => 2,
+    ExprKind.Not => 3,
+    ExprKind.Equals => 4,
+    ExprKind.NotEquals => 5,
+    ExprKind.And => 6,
+    ExprKind.Regex => 7,
+    ExprKind.NotRegex => 8,
+    ExprKind.Or => 9,
+    ExprKind.In => 10,
+    ExprKind.NotIn => 11,
+    ExprKind.Greater => 12,
+    ExprKind.GreaterEquals => 13,
+    ExprKind.Smaller => 14,
+    ExprKind.SmallerEquals => 15,
+  };
+}
+
+int cmpNumericNode(int a, int b) {
+  int kc = compareStrings(nodeKey[a], nodeKey[b]);
+  if (kc != 0) {
+    return kc;
+  }
+  if (nodeA[a] == 1 && nodeA[b] == 1) {
+    float na = nodeNum[a];
+    float nb = nodeNum[b];
+    if (na < nb) { return -1; }
+    if (na > nb) { return 1; }
+    return 0;
+  }
+  return compareStrings(nodeVal[a], nodeVal[b]);
+}
+
+int cmpNode(int a, int b) {
+  if (a == b) {
+    return 0;
+  }
+  ExprKind ka = nodeKind[a];
+  ExprKind kb = nodeKind[b];
+  if (ka != kb) {
+    return exprKindRank(ka) - exprKindRank(kb);
+  }
+  return match (ka) {
+    ExprKind.False => 0,
+    ExprKind.True => 0,
+    ExprKind.Defined => compareStrings(nodeKey[a], nodeKey[b]),
+    ExprKind.Not => compareStrings(nodeKey[a], nodeKey[b]),
+    ExprKind.Equals => cmpKeyVal(a, b),
+    ExprKind.NotEquals => cmpKeyVal(a, b),
+    ExprKind.In => cmpKeyVal(a, b),
+    ExprKind.NotIn => cmpKeyVal(a, b),
+    ExprKind.Regex => cmpKeyVal(a, b),
+    ExprKind.NotRegex => cmpKeyVal(a, b),
+    ExprKind.Greater => cmpNumericNode(a, b),
+    ExprKind.GreaterEquals => cmpNumericNode(a, b),
+    ExprKind.Smaller => cmpNumericNode(a, b),
+    ExprKind.SmallerEquals => cmpNumericNode(a, b),
+    ExprKind.And => cmpListNode(a, b),
+    ExprKind.Or => cmpListNode(a, b),
+  };
+}
+
+int cmpKeyVal(int a, int b) {
+  int kc = compareStrings(nodeKey[a], nodeKey[b]);
+  if (kc != 0) {
+    return kc;
+  }
+  return compareStrings(nodeVal[a], nodeVal[b]);
+}
+
+int cmpListNode(int a, int b) {
+  int lenA = nodeB[a];
+  int lenB = nodeB[b];
+  if (lenA < lenB) { return -1; }
+  if (lenA > lenB) { return 1; }
+  int offA = nodeA[a];
+  int offB = nodeA[b];
+  for (int i = 0; i < lenA; i++) {
+    int r = cmpNode(nodeChildren[offA + i], nodeChildren[offB + i]);
+    if (r != 0) {
+      return r;
+    }
+  }
+  return 0;
+}
+
+bool nodesEqual(int a, int b) {
+  return cmpNode(a, b) == 0;
+}
+
+int makeDefined(string key) {
+  return allocNode(ExprKind.Defined, 0, 0, key, "", 0.0, null);
+}
+
+int makeNot(string key) {
+  return allocNode(ExprKind.Not, 0, 0, key, "", 0.0, null);
+}
+
+int makeEquals(string key, string val) {
+  return allocNode(ExprKind.Equals, 0, 0, key, val, 0.0, null);
+}
+
+int makeNotEquals(string key, string val) {
+  return allocNode(ExprKind.NotEquals, 0, 0, key, val, 0.0, null);
+}
+
+int makeIn(string key, string valueKey) {
+  return allocNode(ExprKind.In, 0, 0, key, valueKey, 0.0, null);
+}
+
+int makeNotIn(string key, string valueKey) {
+  return allocNode(ExprKind.NotIn, 0, 0, key, valueKey, 0.0, null);
+}
+
+int makeNumericCmp(ExprKind kind, string key, string rawVal) {
+  string trimmed = rawVal.trim();
+  if (trimmed.length > 0) {
+    float n = parseFloat(trimmed);
+    if (!isNaN(n)) {
+      return allocNode(kind, 1, 0, key, toStr(n as JsValue), n, null);
+    }
+  }
+  return allocNode(kind, 0, 0, key, rawVal, 0.0, null);
+}
+
+string sanitizeRegexFlags(string raw) {
+  bool fI = false;
+  bool fM = false;
+  bool fS = false;
+  bool fU = false;
+  for (int i = 0; i < raw.length; i++) {
+    int ch = raw.charCodeAt(i);
+    if (ch == 105) { fI = true; }      // 'i'
+    else if (ch == 109) { fM = true; } // 'm'
+    else if (ch == 115) { fS = true; } // 's'
+    else if (ch == 117) { fU = true; } // 'u'
+    // Intentionally strip 'g' and 'y' so .test() stays stateless across evaluations.
+  }
+  string out = "";
+  if (fI) { out = out + "i"; }
+  if (fM) { out = out + "m"; }
+  if (fS) { out = out + "s"; }
+  if (fU) { out = out + "u"; }
+  return out;
+}
+
+int makeRegex(string key, string pattern, string rawFlags) {
+  string flags = sanitizeRegexFlags(rawFlags);
+  Regex? compiled = null;
+  string serialized = "/invalid/";
+  try {
+    compiled = new Regex(pattern, flags);
+    serialized = "/" + pattern + "/" + flags;
+  } catch (auto e) {
+    compiled = null;
+    serialized = "/invalid/";
+  }
+  return allocNode(ExprKind.Regex, 0, 0, key, serialized, 0.0, compiled);
+}
+
+int makeNotRegexFrom(int regexNode) {
+  int id = allocNode(ExprKind.NotRegex, regexNode, 0, nodeKey[regexNode], nodeVal[regexNode], 0.0, nodeRegex[regexNode]);
+  nodeNeg[id] = regexNode;
+  nodeNeg[regexNode] = id;
+  return id;
+}
+
+int[] getOrTerminals(int node) {
+  if (nodeKind[node] == ExprKind.Or) {
+    int off = nodeA[node];
+    int cnt = nodeB[node];
+    int[] out = [];
+    for (int i = 0; i < cnt; i++) {
+      out.push(nodeChildren[off + i]);
+    }
+    return out;
+  }
+  return [node];
+}
+
+int makeAnd(int[] raw, bool checkRedundant) {
+  int[] flat = [];
+  bool hasTrue = false;
+  for (int i = 0; i < raw.length; i++) {
+    int e = raw[i];
+    ExprKind k = nodeKind[e];
+    if (k == ExprKind.True) {
+      hasTrue = true;
+      continue;
+    }
+    if (k == ExprKind.False) {
+      return NODE_FALSE;
+    }
+    if (k == ExprKind.And) {
+      int off = nodeA[e];
+      int cnt = nodeB[e];
+      for (int j = 0; j < cnt; j++) {
+        flat.push(nodeChildren[off + j]);
+      }
+    } else {
+      flat.push(e);
+    }
+  }
+  if (flat.length == 0) {
+    return if (hasTrue) { NODE_TRUE } else { NODE_TRUE };
+  }
+  if (flat.length == 1) {
+    return flat[0];
+  }
+
+  int[] sorted = sortBy(flat, (int a, int b) => cmpNode(a, b));
+  int[] uniq = [sorted[0]];
+  for (int i = 1; i < sorted.length; i++) {
+    if (!nodesEqual(uniq[uniq.length - 1], sorted[i])) {
+      uniq.push(sorted[i]);
+    }
+  }
+  if (uniq.length == 1) {
+    return uniq[0];
+  }
+
+  // Distribute OR over AND to match upstream DNF normalization, bounded by MAX_DNF_TERMS.
+  int[] expr = uniq;
+  while (expr.length > 1) {
+    int orIdx = -1;
+    for (int i = expr.length - 1; i >= 0; i--) {
+      if (nodeKind[expr[i]] == ExprKind.Or) {
+        orIdx = i;
+        break;
+      }
+    }
+    if (orIdx < 0) {
+      break;
+    }
+    int orNode = expr[orIdx];
+    int orCount = nodeB[orNode];
+    int otherIdx = if (orIdx == expr.length - 1) { expr.length - 2 } else { expr.length - 1 };
+    int otherNode = expr[otherIdx];
+    int otherTerms = if (nodeKind[otherNode] == ExprKind.Or) { nodeB[otherNode] } else { 1 };
+    if (orCount * otherTerms > MAX_DNF_TERMS) {
+      break;
+    }
+    expr.splice(orIdx, 1);
+    int second = expr.pop();
+    bool isFinished = expr.length == 0;
+    int off = nodeA[orNode];
+    int[] distItems = [];
+    for (int i = 0; i < orCount; i++) {
+      distItems.push(makeAnd([nodeChildren[off + i], second], checkRedundant));
+    }
+    int distributed = makeOr(distItems, isFinished);
+    if (nodeKind[distributed] == ExprKind.False) {
+      return NODE_FALSE;
+    }
+    expr.push(distributed);
+    expr = sortBy(expr, (int a, int b) => cmpNode(a, b));
+  }
+
+  if (expr.length == 1) {
+    return expr[0];
+  }
+
+  // Flatten any nested AND created by OR collapsing into a single AND.
+  bool hasNestedAnd = false;
+  for (int i = 0; i < expr.length; i++) {
+    if (nodeKind[expr[i]] == ExprKind.And) {
+      hasNestedAnd = true;
+      break;
+    }
+  }
+  if (hasNestedAnd) {
+    int[] flattened = [];
+    for (int i = 0; i < expr.length; i++) {
+      int item = expr[i];
+      if (nodeKind[item] == ExprKind.And) {
+        int off = nodeA[item];
+        int cnt = nodeB[item];
+        for (int j = 0; j < cnt; j++) {
+          flattened.push(nodeChildren[off + j]);
+        }
+      } else {
+        flattened.push(item);
+      }
+    }
+    int[] resorted = sortBy(flattened, (int a, int b) => cmpNode(a, b));
+    int[] dedup = [resorted[0]];
+    for (int i = 1; i < resorted.length; i++) {
+      if (!nodesEqual(dedup[dedup.length - 1], resorted[i])) {
+        dedup.push(resorted[i]);
+      }
+    }
+    expr = dedup;
+    if (expr.length == 1) {
+      return expr[0];
+    }
+  }
+
+  // Contradiction elimination: A && !A ==> false.
+  if (checkRedundant) {
+    for (int i = 0; i < expr.length; i++) {
+      int negI = negateContextKeyExpr(expr[i]);
+      for (int j = i + 1; j < expr.length; j++) {
+        if (nodesEqual(negI, expr[j])) {
+          return NODE_FALSE;
+        }
+      }
+    }
+  }
+
+  int startOff = nodeChildren.length;
+  for (int i = 0; i < expr.length; i++) {
+    nodeChildren.push(expr[i]);
+  }
+  return allocNode(ExprKind.And, startOff, expr.length, "", "", 0.0, null);
+}
+
+int makeOr(int[] raw, bool checkRedundant) {
+  int[] flat = [];
+  bool hasFalse = false;
+  for (int i = 0; i < raw.length; i++) {
+    int e = raw[i];
+    ExprKind k = nodeKind[e];
+    if (k == ExprKind.False) {
+      hasFalse = true;
+      continue;
+    }
+    if (k == ExprKind.True) {
+      return NODE_TRUE;
+    }
+    if (k == ExprKind.Or) {
+      int off = nodeA[e];
+      int cnt = nodeB[e];
+      for (int j = 0; j < cnt; j++) {
+        flat.push(nodeChildren[off + j]);
+      }
+    } else {
+      flat.push(e);
+    }
+  }
+  if (flat.length == 0) {
+    return if (hasFalse) { NODE_FALSE } else { NODE_FALSE };
+  }
+  if (flat.length == 1) {
+    return flat[0];
+  }
+
+  int[] sorted = sortBy(flat, (int a, int b) => cmpNode(a, b));
+  int[] uniq = [sorted[0]];
+  for (int i = 1; i < sorted.length; i++) {
+    if (!nodesEqual(uniq[uniq.length - 1], sorted[i])) {
+      uniq.push(sorted[i]);
+    }
+  }
+  if (uniq.length == 1) {
+    return uniq[0];
+  }
+
+  // Tautology elimination: A || !A ==> true.
+  if (checkRedundant) {
+    for (int i = 0; i < uniq.length; i++) {
+      int negI = negateContextKeyExpr(uniq[i]);
+      for (int j = i + 1; j < uniq.length; j++) {
+        if (nodesEqual(negI, uniq[j])) {
+          return NODE_TRUE;
+        }
+      }
+    }
+  }
+
+  int startOff = nodeChildren.length;
+  for (int i = 0; i < uniq.length; i++) {
+    nodeChildren.push(uniq[i]);
+  }
+  return allocNode(ExprKind.Or, startOff, uniq.length, "", "", 0.0, null);
+}
+
+// ---- Scanner ---------------------------------------------------------------------------
+
+void pushTok(TokenKind kind, string text) {
+  tokKind.push(kind);
+  tokText.push(text);
+  tokCount = tokCount + 1;
+}
+
+bool isWhitespaceCode(int c) {
+  return c == 32 || c == 9 || c == 10 || c == 13 || c == 160;
+}
+
+bool isRegexFlagCode(int c) {
+  return c == 105 || c == 103 || c == 115 || c == 109 || c == 121 || c == 117;
+}
+
+bool isWordStopCode(int c) {
+  // Whitespace or operator/quote/paren delimiters
+  if (isWhitespaceCode(c)) {
+    return true;
+  }
+  return c == 40 || c == 41 || c == 33 || c == 61 || c == 60 || c == 62 || c == 38 || c == 124 || c == 39 || c == 34;
+}
+
+void scanTokens(string input) {
+  tokKind = [];
+  tokText = [];
+  tokCount = 0;
+  int len = input.length;
+  int i = 0;
+
+  while (i < len) {
+    int ch = input.charCodeAt(i);
+
+    if (isWhitespaceCode(ch)) {
+      i = i + 1;
+      continue;
+    }
+
+    if (ch == 40) { // '('
+      pushTok(TokenKind.LParen, "(");
+      i = i + 1;
+      continue;
+    }
+    if (ch == 41) { // ')'
+      pushTok(TokenKind.RParen, ")");
+      i = i + 1;
+      continue;
+    }
+
+    if (ch == 33) { // '!'
+      if (i + 1 < len && input.charCodeAt(i + 1) == 61) {
+        if (i + 2 < len && input.charCodeAt(i + 2) == 61) {
+          pushTok(TokenKind.NotEq, "!==");
+          i = i + 3;
+        } else {
+          pushTok(TokenKind.NotEq, "!=");
+          i = i + 2;
+        }
+      } else {
+        pushTok(TokenKind.Neg, "!");
+        i = i + 1;
+      }
+      continue;
+    }
+
+    if (ch == 61) { // '='
+      if (i + 1 < len && input.charCodeAt(i + 1) == 61) {
+        if (i + 2 < len && input.charCodeAt(i + 2) == 61) {
+          pushTok(TokenKind.Eq, "===");
+          i = i + 3;
+        } else {
+          pushTok(TokenKind.Eq, "==");
+          i = i + 2;
+        }
+      } else if (i + 1 < len && input.charCodeAt(i + 1) == 126) { // '~'
+        pushTok(TokenKind.RegexOp, "=~");
+        i = i + 2;
+      } else {
+        pushTok(TokenKind.Error, "=");
+        i = i + 1;
+      }
+      continue;
+    }
+
+    if (ch == 60) { // '<'
+      if (i + 1 < len && input.charCodeAt(i + 1) == 61) {
+        pushTok(TokenKind.LtEq, "<=");
+        i = i + 2;
+      } else {
+        pushTok(TokenKind.Lt, "<");
+        i = i + 1;
+      }
+      continue;
+    }
+
+    if (ch == 62) { // '>'
+      if (i + 1 < len && input.charCodeAt(i + 1) == 61) {
+        pushTok(TokenKind.GtEq, ">=");
+        i = i + 2;
+      } else {
+        pushTok(TokenKind.Gt, ">");
+        i = i + 1;
+      }
+      continue;
+    }
+
+    if (ch == 38) { // '&'
+      if (i + 1 < len && input.charCodeAt(i + 1) == 38) {
+        pushTok(TokenKind.And, "&&");
+        i = i + 2;
+      } else {
+        pushTok(TokenKind.Error, "&");
+        i = i + 1;
+      }
+      continue;
+    }
+
+    if (ch == 124) { // '|'
+      if (i + 1 < len && input.charCodeAt(i + 1) == 124) {
+        pushTok(TokenKind.Or, "||");
+        i = i + 2;
+      } else {
+        pushTok(TokenKind.Error, "|");
+        i = i + 1;
+      }
+      continue;
+    }
+
+    if (ch == 39 || ch == 34) { // '\'' or '"'
+      int quote = ch;
+      int start = i;
+      i = i + 1;
+      string buf = "";
+      int segStart = i;
+      bool closed = false;
+      while (i < len) {
+        int c = input.charCodeAt(i);
+        if (c == 92 && i + 1 < len) { // '\\'
+          int next = input.charCodeAt(i + 1);
+          if (next == quote || next == 92) {
+            if (i > segStart) {
+              buf = buf + input.slice(segStart, i);
+            }
+            buf = buf + input.charAt(i + 1);
+            i = i + 2;
+            segStart = i;
+            continue;
+          }
+          i = i + 2;
+          continue;
+        }
+        if (c == quote) {
+          if (i > segStart) {
+            buf = buf + input.slice(segStart, i);
+          }
+          i = i + 1;
+          closed = true;
+          break;
+        }
+        i = i + 1;
+      }
+      if (!closed) {
+        pushTok(TokenKind.Error, input.slice(start, i));
+      } else {
+        pushTok(TokenKind.QuotedStr, buf);
+      }
+      continue;
+    }
+
+    if (ch == 47) { // '/'
+      int start = i;
+      int p = i + 1;
+      bool inEscape = false;
+      bool inCharClass = false;
+      bool closed = false;
+      while (p < len) {
+        int c = input.charCodeAt(p);
+        if (inEscape) {
+          inEscape = false;
+        } else if (c == 47 && !inCharClass) {
+          p = p + 1;
+          closed = true;
+          break;
+        } else if (c == 91) { // '['
+          inCharClass = true;
+        } else if (c == 92) { // '\\'
+          inEscape = true;
+        } else if (c == 93) { // ']'
+          inCharClass = false;
+        }
+        p = p + 1;
+      }
+      if (!closed) {
+        pushTok(TokenKind.Error, input.slice(start, p));
+        i = p;
+      } else {
+        while (p < len && isRegexFlagCode(input.charCodeAt(p))) {
+          p = p + 1;
+        }
+        pushTok(TokenKind.RegexStr, input.slice(start, p));
+        i = p;
+      }
+      continue;
+    }
+
+    // Unquoted identifier / key / value
+    int wordStart = i;
+    i = i + 1;
+    while (i < len && !isWordStopCode(input.charCodeAt(i))) {
+      i = i + 1;
+    }
+    string word = input.slice(wordStart, i);
+    if (word == "true") {
+      pushTok(TokenKind.True, "true");
+    } else if (word == "false") {
+      pushTok(TokenKind.False, "false");
+    } else if (word == "in") {
+      pushTok(TokenKind.In, "in");
+    } else if (word == "not") {
+      pushTok(TokenKind.Not, "not");
+    } else {
+      pushTok(TokenKind.Str, word);
+    }
+  }
+
+  pushTok(TokenKind.Eof, "");
+}
+
+// ---- Recursive-descent parser ----------------------------------------------------------
+
+TokenKind peekKind() {
+  if (tokPos >= tokCount) {
+    return TokenKind.Eof;
+  }
+  return tokKind[tokPos];
+}
+
+string peekText() {
+  if (tokPos >= tokCount) {
+    return "";
+  }
+  return tokText[tokPos];
+}
+
+bool matchTok(TokenKind expected) {
+  if (peekKind() == expected) {
+    tokPos = tokPos + 1;
+    return true;
+  }
+  return false;
+}
+
+int parseExpr() {
+  return parseOr();
+}
+
+int parseOr() {
+  int first = parseAnd();
+  if (parseFailed) {
+    return NODE_FALSE;
+  }
+  if (!matchTok(TokenKind.Or)) {
+    return first;
+  }
+  int[] items = [first];
+  items.push(parseAnd());
+  if (parseFailed) {
+    return NODE_FALSE;
+  }
+  while (matchTok(TokenKind.Or)) {
+    items.push(parseAnd());
+    if (parseFailed) {
+      return NODE_FALSE;
+    }
+  }
+  return makeOr(items, true);
+}
+
+int parseAnd() {
+  int first = parseTerm();
+  if (parseFailed) {
+    return NODE_FALSE;
+  }
+  if (!matchTok(TokenKind.And)) {
+    return first;
+  }
+  int[] items = [first];
+  items.push(parseTerm());
+  if (parseFailed) {
+    return NODE_FALSE;
+  }
+  while (matchTok(TokenKind.And)) {
+    items.push(parseTerm());
+    if (parseFailed) {
+      return NODE_FALSE;
+    }
+  }
+  return makeAnd(items, true);
+}
+
+int parseTerm() {
+  if (matchTok(TokenKind.Neg)) {
+    TokenKind k = peekKind();
+    if (k == TokenKind.True) {
+      tokPos = tokPos + 1;
+      return NODE_FALSE;
+    }
+    if (k == TokenKind.False) {
+      tokPos = tokPos + 1;
+      return NODE_TRUE;
+    }
+    if (k == TokenKind.LParen) {
+      tokPos = tokPos + 1;
+      int inner = parseExpr();
+      if (parseFailed || !matchTok(TokenKind.RParen)) {
+        parseFailed = true;
+        return NODE_FALSE;
+      }
+      return negateContextKeyExpr(inner);
+    }
+    if (k == TokenKind.Neg) {
+      int inner = parseTerm();
+      if (parseFailed) {
+        return NODE_FALSE;
+      }
+      return negateContextKeyExpr(inner);
+    }
+    if (k == TokenKind.Str) {
+      string key = peekText();
+      tokPos = tokPos + 1;
+      return makeNot(key);
+    }
+    parseFailed = true;
+    return NODE_FALSE;
+  }
+  return parsePrimary();
+}
+
+string parseValue(bool[] wasQuotedOut) {
+  TokenKind k = peekKind();
+  if (k == TokenKind.QuotedStr) {
+    string s = peekText();
+    tokPos = tokPos + 1;
+    wasQuotedOut[0] = true;
+    return s;
+  }
+  if (k == TokenKind.Str || k == TokenKind.RegexStr) {
+    string s = peekText();
+    tokPos = tokPos + 1;
+    wasQuotedOut[0] = false;
+    return s;
+  }
+  if (k == TokenKind.True) {
+    tokPos = tokPos + 1;
+    wasQuotedOut[0] = false;
+    return "true";
+  }
+  if (k == TokenKind.False) {
+    tokPos = tokPos + 1;
+    wasQuotedOut[0] = false;
+    return "false";
+  }
+  if (k == TokenKind.In) {
+    tokPos = tokPos + 1;
+    wasQuotedOut[0] = false;
+    return "in";
+  }
+  if (k == TokenKind.Not) {
+    tokPos = tokPos + 1;
+    wasQuotedOut[0] = false;
+    return "not";
+  }
+  // Allows "foo == " (empty right-hand side) as used by VS Code extensions.
+  wasQuotedOut[0] = false;
+  return "";
+}
+
+int parseRegexRhs(string key) {
+  TokenKind k = peekKind();
+  if (k == TokenKind.RegexStr) {
+    string lex = peekText();
+    tokPos = tokPos + 1;
+    int lastSlash = lex.lastIndexOf("/");
+    if (lastSlash <= 0) {
+      parseFailed = true;
+      return NODE_FALSE;
+    }
+    string pattern = lex.slice(1, lastSlash);
+    string flags = lex.slice(lastSlash + 1);
+    return makeRegex(key, pattern, flags);
+  }
+  if (k == TokenKind.QuotedStr) {
+    // Support legacy quoted regex syntax: `foo =~ '/bar/i'`
+    string raw = peekText().trim();
+    tokPos = tokPos + 1;
+    int first = raw.indexOf("/");
+    int last = raw.lastIndexOf("/");
+    if (first >= 0 && last > first) {
+      string pattern = raw.slice(first + 1, last);
+      string flags = raw.slice(last + 1);
+      return makeRegex(key, pattern, flags);
+    }
+    parseFailed = true;
+    return NODE_FALSE;
+  }
+  parseFailed = true;
+  return NODE_FALSE;
+}
+
+int parsePrimary() {
+  TokenKind k = peekKind();
+  if (k == TokenKind.True) {
+    tokPos = tokPos + 1;
+    return NODE_TRUE;
+  }
+  if (k == TokenKind.False) {
+    tokPos = tokPos + 1;
+    return NODE_FALSE;
+  }
+  if (k == TokenKind.LParen) {
+    tokPos = tokPos + 1;
+    int inner = parseExpr();
+    if (parseFailed || !matchTok(TokenKind.RParen)) {
+      parseFailed = true;
+      return NODE_FALSE;
+    }
+    return inner;
+  }
+  if (k == TokenKind.Str) {
+    string key = peekText();
+    tokPos = tokPos + 1;
+
+    if (matchTok(TokenKind.RegexOp)) {
+      return parseRegexRhs(key);
+    }
+
+    if (matchTok(TokenKind.Not)) {
+      if (!matchTok(TokenKind.In)) {
+        parseFailed = true;
+        return NODE_FALSE;
+      }
+      bool[] q = [false];
+      string rhs = parseValue(q);
+      return makeNotIn(key, rhs);
+    }
+
+    TokenKind op = peekKind();
+    if (op == TokenKind.Eq) {
+      tokPos = tokPos + 1;
+      bool[] q = [false];
+      string rhs = parseValue(q);
+      if (!q[0]) {
+        if (rhs == "true") {
+          return makeDefined(key);
+        }
+        if (rhs == "false") {
+          return makeNot(key);
+        }
+      }
+      return makeEquals(key, rhs);
+    }
+    if (op == TokenKind.NotEq) {
+      tokPos = tokPos + 1;
+      bool[] q = [false];
+      string rhs = parseValue(q);
+      if (!q[0]) {
+        if (rhs == "true") {
+          return makeNot(key);
+        }
+        if (rhs == "false") {
+          return makeDefined(key);
+        }
+      }
+      return makeNotEquals(key, rhs);
+    }
+    if (op == TokenKind.Lt) {
+      tokPos = tokPos + 1;
+      bool[] q = [false];
+      return makeNumericCmp(ExprKind.Smaller, key, parseValue(q));
+    }
+    if (op == TokenKind.LtEq) {
+      tokPos = tokPos + 1;
+      bool[] q = [false];
+      return makeNumericCmp(ExprKind.SmallerEquals, key, parseValue(q));
+    }
+    if (op == TokenKind.Gt) {
+      tokPos = tokPos + 1;
+      bool[] q = [false];
+      return makeNumericCmp(ExprKind.Greater, key, parseValue(q));
+    }
+    if (op == TokenKind.GtEq) {
+      tokPos = tokPos + 1;
+      bool[] q = [false];
+      return makeNumericCmp(ExprKind.GreaterEquals, key, parseValue(q));
+    }
+    if (op == TokenKind.In) {
+      tokPos = tokPos + 1;
+      bool[] q = [false];
+      return makeIn(key, parseValue(q));
+    }
+
+    return makeDefined(key);
+  }
+
+  parseFailed = true;
+  return NODE_FALSE;
+}
+
+// ---- Evaluation helpers ----------------------------------------------------------------
+
+bool jsIsNil(JsValue v) {
+  return isUndefined(v) || JS.strictEqual(v, null as JsValue);
+}
+
+bool jsLooseEquals(JsValue v, string expected) {
+  if (jsIsNil(v)) {
+    return false;
+  }
+  if (v is string) {
+    return v == expected;
+  }
+  if (v is float) {
+    string t = expected.trim();
+    if (t.length == 0) {
+      return false;
+    }
+    float parsed = globalThis.Number(t) as JsValue as float;
+    return !isNaN(parsed) && parsed == v;
+  }
+  if (v is bool) {
+    if (v) {
+      return expected == "true" || expected == "1";
+    }
+    return expected == "false" || expected == "0";
+  }
+  return toStr(v) == expected;
+}
+
+bool evalNumericJs(ExprKind kind, JsValue v, int id) {
+  if (nodeA[id] == 0 || jsIsNil(v)) {
+    return false;
+  }
+  float lhs = 0.0;
+  if (v is float) {
+    lhs = v;
+  } else if (v is string) {
+    lhs = parseFloat(v);
+  } else {
+    return false;
+  }
+  if (isNaN(lhs)) {
+    return false;
+  }
+  float rhs = nodeNum[id];
+  return match (kind) {
+    ExprKind.Greater => lhs > rhs,
+    ExprKind.GreaterEquals => lhs >= rhs,
+    ExprKind.Smaller => lhs < rhs,
+    ExprKind.SmallerEquals => lhs <= rhs,
+    _ => false,
+  };
+}
+
+bool evalNumericMap(ExprKind kind, string? raw, int id) {
+  if (nodeA[id] == 0 || raw == null) {
+    return false;
+  }
+  float lhs = parseFloat(raw);
+  if (isNaN(lhs)) {
+    return false;
+  }
+  float rhs = nodeNum[id];
+  return match (kind) {
+    ExprKind.Greater => lhs > rhs,
+    ExprKind.GreaterEquals => lhs >= rhs,
+    ExprKind.Smaller => lhs < rhs,
+    ExprKind.SmallerEquals => lhs <= rhs,
+    _ => false,
+  };
+}
+
+bool stringListContains(string source, string needle) {
+  string trimmed = source.trim();
+  if (trimmed.length == 0) {
+    return false;
+  }
+  // Support JSON-encoded arrays/objects inside string context maps.
+  int first = trimmed.charCodeAt(0);
+  if (first == 91 || first == 123) { // '[' or '{'
+    try {
+      JsValue parsed = jsonParse(trimmed);
+      return evalInJsValues(needle as JsValue, parsed);
+    } catch (auto e) {
+    }
+  }
+  // Comma-separated membership list ("a,b,c")
+  string[] parts = trimmed.split(",");
+  bool winUri = isWindows() && needle.startsWith("file:///");
+  string needleLower = if (winUri) { needle.toLowerCase() } else { "" };
+  for (int i = 0; i < parts.length; i++) {
+    string p = parts[i].trim();
+    if (p == needle) {
+      return true;
+    }
+    if (winUri && p.toLowerCase() == needleLower) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool evalInJsValues(JsValue item, JsValue source) {
+  if (jsIsNil(source) || jsIsNil(item)) {
+    return false;
+  }
+  if (source.isArray()) {
+    int n = source.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      if (JS.strictEqual(source[i], item)) {
+        return true;
+      }
+    }
+    if (item is string) {
+      string itemStr = item;
+      if (isWindows() && itemStr.startsWith("file:///")) {
+        string lower = itemStr.toLowerCase();
+        for (int i = 0; i < n; i++) {
+          JsValue el = source[i];
+          if (el is string && el.toLowerCase() == lower) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  if (source is string) {
+    return stringListContains(source, toStr(item));
+  }
+  if (typeof source == "object") {
+    // Support JS Map and Set instances cleanly
+    if (typeof source.has == "function") {
+      return source.has(item).truthy();
+    }
+    if (item is string) {
+      string itemStr = item;
+      JsValue hasOwn = globalThis.Object.prototype.hasOwnProperty;
+      if (hasOwn.call(source, itemStr).truthy()) {
+        return true;
+      }
+      if (isWindows() && itemStr.startsWith("file:///")) {
+        string lower = itemStr.toLowerCase();
+        JsValue keys = globalThis.Object.keys(source);
+        int n = keys.length as JsValue as int;
+        for (int i = 0; i < n; i++) {
+          string k = keys[i] as string;
+          if (k.toLowerCase() == lower) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool evalRegexJs(int id, JsValue v) {
+  Regex? re = nodeRegex[id];
+  if (re == null || jsIsNil(v)) {
+    return false;
+  }
+  return re.test(toStr(v));
+}
+
+bool evalRegexMap(int id, string? v) {
+  Regex? re = nodeRegex[id];
+  if (re == null || v == null) {
+    return false;
+  }
+  return re.test(v);
+}
+
+bool isMapTruthy(string? v) {
+  if (v == null) {
+    return false;
+  }
+  return v.length > 0 && v != "false" && v != "0";
+}
+
+bool evalAndJs(int id, func(string)->JsValue lookup) {
+  int off = nodeA[id];
+  int cnt = nodeB[id];
+  for (int i = 0; i < cnt; i++) {
+    if (!evalContextKeyExpr(nodeChildren[off + i], lookup)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool evalOrJs(int id, func(string)->JsValue lookup) {
+  int off = nodeA[id];
+  int cnt = nodeB[id];
+  for (int i = 0; i < cnt; i++) {
+    if (evalContextKeyExpr(nodeChildren[off + i], lookup)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool evalNodeMap(int id, Map<string, string> ctx) {
+  if (id < 0 || id >= nodeKind.length) {
+    return false;
+  }
+  ExprKind k = nodeKind[id];
+  return match (k) {
+    ExprKind.False => false,
+    ExprKind.True => true,
+    ExprKind.Defined => isMapTruthy(ctx.get(nodeKey[id])),
+    ExprKind.Not => !isMapTruthy(ctx.get(nodeKey[id])),
+    ExprKind.Equals => evalMapEquals(ctx.get(nodeKey[id]), nodeVal[id]),
+    ExprKind.NotEquals => !evalMapEquals(ctx.get(nodeKey[id]), nodeVal[id]),
+    ExprKind.Greater => evalNumericMap(ExprKind.Greater, ctx.get(nodeKey[id]), id),
+    ExprKind.GreaterEquals => evalNumericMap(ExprKind.GreaterEquals, ctx.get(nodeKey[id]), id),
+    ExprKind.Smaller => evalNumericMap(ExprKind.Smaller, ctx.get(nodeKey[id]), id),
+    ExprKind.SmallerEquals => evalNumericMap(ExprKind.SmallerEquals, ctx.get(nodeKey[id]), id),
+    ExprKind.Regex => evalRegexMap(id, ctx.get(nodeKey[id])),
+    ExprKind.NotRegex => !evalRegexMap(id, ctx.get(nodeKey[id])),
+    ExprKind.In => evalMapIn(nodeKey[id], nodeVal[id], ctx),
+    ExprKind.NotIn => !evalMapIn(nodeKey[id], nodeVal[id], ctx),
+    ExprKind.And => evalAndMap(id, ctx),
+    ExprKind.Or => evalOrMap(id, ctx),
+  };
+}
+
+bool evalMapEquals(string? actual, string expected) {
+  if (actual == null) {
+    return false;
+  }
+  return actual == expected;
+}
+
+bool evalMapIn(string key, string valueKey, Map<string, string> ctx) {
+  string? item = ctx.get(key);
+  string? source = ctx.get(valueKey);
+  if (item == null || source == null) {
+    return false;
+  }
+  return stringListContains(source, item);
+}
+
+bool evalAndMap(int id, Map<string, string> ctx) {
+  int off = nodeA[id];
+  int cnt = nodeB[id];
+  for (int i = 0; i < cnt; i++) {
+    if (!evalNodeMap(nodeChildren[off + i], ctx)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool evalOrMap(int id, Map<string, string> ctx) {
+  int off = nodeA[id];
+  int cnt = nodeB[id];
+  for (int i = 0; i < cnt; i++) {
+    if (evalNodeMap(nodeChildren[off + i], ctx)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---- Public API ------------------------------------------------------------------------
+
+export int compileContextKeyExpr(string expr) {
+  int? cached = exprCache.get(expr);
+  if (cached != null) {
+    return cached;
+  }
+  string trimmed = expr.trim();
+  if (trimmed.length == 0) {
+    exprCache.set(expr, NODE_TRUE);
+    return NODE_TRUE;
+  }
+  scanTokens(trimmed);
+  tokPos = 0;
+  parseFailed = false;
+  int root = parseExpr();
+  if (parseFailed || peekKind() != TokenKind.Eof) {
+    root = NODE_FALSE;
+  }
+  exprCache.set(expr, root);
+  return root;
+}
+
+export bool evalContextKeyExpr(int root, func(string)->JsValue lookup) {
+  if (root < 0 || root >= nodeKind.length) {
+    return false;
+  }
+  ExprKind k = nodeKind[root];
+  return match (k) {
+    ExprKind.False => false,
+    ExprKind.True => true,
+    ExprKind.Defined => lookup(nodeKey[root]).truthy(),
+    ExprKind.Not => !lookup(nodeKey[root]).truthy(),
+    ExprKind.Equals => jsLooseEquals(lookup(nodeKey[root]), nodeVal[root]),
+    ExprKind.NotEquals => !jsLooseEquals(lookup(nodeKey[root]), nodeVal[root]),
+    ExprKind.Greater => evalNumericJs(ExprKind.Greater, lookup(nodeKey[root]), root),
+    ExprKind.GreaterEquals => evalNumericJs(ExprKind.GreaterEquals, lookup(nodeKey[root]), root),
+    ExprKind.Smaller => evalNumericJs(ExprKind.Smaller, lookup(nodeKey[root]), root),
+    ExprKind.SmallerEquals => evalNumericJs(ExprKind.SmallerEquals, lookup(nodeKey[root]), root),
+    ExprKind.Regex => evalRegexJs(root, lookup(nodeKey[root])),
+    ExprKind.NotRegex => !evalRegexJs(root, lookup(nodeKey[root])),
+    ExprKind.In => evalInJsValues(lookup(nodeKey[root]), lookup(nodeVal[root])),
+    ExprKind.NotIn => !evalInJsValues(lookup(nodeKey[root]), lookup(nodeVal[root])),
+    ExprKind.And => evalAndJs(root, lookup),
+    ExprKind.Or => evalOrJs(root, lookup),
+  };
+}
+
+export bool evalWhenWithMap(string when, Map<string, string> ctx) {
+  int root = compileContextKeyExpr(when);
+  return evalNodeMap(root, ctx);
+}
+
+export bool evalWhenWithJsLookup(string when, func(string)->JsValue lookup) {
+  int root = compileContextKeyExpr(when);
+  return evalContextKeyExpr(root, lookup);
+}
+
+export int negateContextKeyExpr(int root) {
+  if (root < 0 || root >= nodeKind.length) {
+    return NODE_TRUE;
+  }
+  int cached = nodeNeg[root];
+  if (cached >= 0) {
+    return cached;
+  }
+  ExprKind k = nodeKind[root];
+  int neg = match (k) {
+    ExprKind.False => NODE_TRUE,
+    ExprKind.True => NODE_FALSE,
+    ExprKind.Defined => makeNot(nodeKey[root]),
+    ExprKind.Not => makeDefined(nodeKey[root]),
+    ExprKind.Equals => makeNotEquals(nodeKey[root], nodeVal[root]),
+    ExprKind.NotEquals => makeEquals(nodeKey[root], nodeVal[root]),
+    ExprKind.Greater => allocNode(ExprKind.SmallerEquals, nodeA[root], 0, nodeKey[root], nodeVal[root], nodeNum[root], null),
+    ExprKind.GreaterEquals => allocNode(ExprKind.Smaller, nodeA[root], 0, nodeKey[root], nodeVal[root], nodeNum[root], null),
+    ExprKind.Smaller => allocNode(ExprKind.GreaterEquals, nodeA[root], 0, nodeKey[root], nodeVal[root], nodeNum[root], null),
+    ExprKind.SmallerEquals => allocNode(ExprKind.Greater, nodeA[root], 0, nodeKey[root], nodeVal[root], nodeNum[root], null),
+    ExprKind.Regex => makeNotRegexFrom(root),
+    ExprKind.NotRegex => nodeA[root],
+    ExprKind.In => makeNotIn(nodeKey[root], nodeVal[root]),
+    ExprKind.NotIn => makeIn(nodeKey[root], nodeVal[root]),
+    ExprKind.And => negateAndNode(root),
+    ExprKind.Or => negateOrNode(root),
+  };
+  nodeNeg[root] = neg;
+  if (nodeNeg[neg] < 0) {
+    nodeNeg[neg] = root;
+  }
+  return neg;
+}
+
+int negateAndNode(int root) {
+  int off = nodeA[root];
+  int cnt = nodeB[root];
+  int[] negated = [];
+  for (int i = 0; i < cnt; i++) {
+    negated.push(negateContextKeyExpr(nodeChildren[off + i]));
+  }
+  return makeOr(negated, true);
+}
+
+int negateOrNode(int root) {
+  int off = nodeA[root];
+  int cnt = nodeB[root];
+  int[] negated = [];
+  for (int i = 0; i < cnt; i++) {
+    negated.push(negateContextKeyExpr(nodeChildren[off + i]));
+  }
+  if (negated.length == 0) {
+    return NODE_TRUE;
+  }
+  // Distribute AND over OR terminals, matching upstream ContextKeyOrExpr.negate().
+  int acc = negated[0];
+  for (int k = 1; k < negated.length; k++) {
+    int rightNode = negated[k];
+    int[] leftTerms = getOrTerminals(acc);
+    int[] rightTerms = getOrTerminals(rightNode);
+    if (leftTerms.length * rightTerms.length > MAX_DNF_TERMS) {
+      int[] rest = [acc];
+      for (int m = k; m < negated.length; m++) {
+        rest.push(negated[m]);
+      }
+      return makeAnd(rest, true);
+    }
+    int[] combined = [];
+    for (int i = 0; i < leftTerms.length; i++) {
+      for (int j = 0; j < rightTerms.length; j++) {
+        combined.push(makeAnd([leftTerms[i], rightTerms[j]], false));
+      }
+    }
+    acc = makeOr(combined, false);
+  }
+  return makeOr([acc], true);
+}
+
+string serializeAndNode(int root) {
+  int off = nodeA[root];
+  int cnt = nodeB[root];
+  string[] parts = [];
+  for (int i = 0; i < cnt; i++) {
+    int child = nodeChildren[off + i];
+    string s = serializeContextKeyExpr(child);
+    if (nodeKind[child] == ExprKind.Or) {
+      parts.push("(" + s + ")");
+    } else {
+      parts.push(s);
+    }
+  }
+  return parts.join(" && ");
+}
+
+string serializeOrNode(int root) {
+  int off = nodeA[root];
+  int cnt = nodeB[root];
+  string[] parts = [];
+  for (int i = 0; i < cnt; i++) {
+    parts.push(serializeContextKeyExpr(nodeChildren[off + i]));
+  }
+  return parts.join(" || ");
+}
+
+export string serializeContextKeyExpr(int root) {
+  if (root < 0 || root >= nodeKind.length) {
+    return "false";
+  }
+  ExprKind k = nodeKind[root];
+  return match (k) {
+    ExprKind.False => "false",
+    ExprKind.True => "true",
+    ExprKind.Defined => nodeKey[root],
+    ExprKind.Not => "!" + nodeKey[root],
+    ExprKind.Equals => nodeKey[root] + " == '" + nodeVal[root] + "'",
+    ExprKind.NotEquals => nodeKey[root] + " != '" + nodeVal[root] + "'",
+    ExprKind.Greater => nodeKey[root] + " > " + nodeVal[root],
+    ExprKind.GreaterEquals => nodeKey[root] + " >= " + nodeVal[root],
+    ExprKind.Smaller => nodeKey[root] + " < " + nodeVal[root],
+    ExprKind.SmallerEquals => nodeKey[root] + " <= " + nodeVal[root],
+    ExprKind.Regex => nodeKey[root] + " =~ " + nodeVal[root],
+    ExprKind.NotRegex => "!(" + nodeKey[root] + " =~ " + nodeVal[root] + ")",
+    ExprKind.In => nodeKey[root] + " in '" + nodeVal[root] + "'",
+    ExprKind.NotIn => nodeKey[root] + " not in '" + nodeVal[root] + "'",
+    ExprKind.And => serializeAndNode(root),
+    ExprKind.Or => serializeOrNode(root),
+  };
+}
+
+void collectKeysRec(int id, string[] out, Map<string, bool> seen) {
+  if (id < 0 || id >= nodeKind.length) {
+    return;
+  }
+  ExprKind k = nodeKind[id];
+  if (k == ExprKind.False || k == ExprKind.True) {
+    return;
+  }
+  if (k == ExprKind.And || k == ExprKind.Or) {
+    int off = nodeA[id];
+    int cnt = nodeB[id];
+    for (int i = 0; i < cnt; i++) {
+      collectKeysRec(nodeChildren[off + i], out, seen);
+    }
+    return;
+  }
+  string key = nodeKey[id];
+  if (key.length > 0 && !seen.has(key)) {
+    seen.set(key, true);
+    out.push(key);
+  }
+  if (k == ExprKind.In || k == ExprKind.NotIn) {
+    string vk = nodeVal[id];
+    if (vk.length > 0 && !seen.has(vk)) {
+      seen.set(vk, true);
+      out.push(vk);
+    }
+  }
+}
+
+export string[] extractContextKeys(int root) {
+  string[] out = [];
+  Map<string, bool> seen = new Map();
+  collectKeysRec(root, out, seen);
+  return out;
+}
+
+export void clearContextKeyExprCache() {
+  exprCache.clear();
+  nodeKind = [ExprKind.False, ExprKind.True];
+  nodeA = [0, 0];
+  nodeB = [0, 0];
+  nodeNeg = [1, 0];
+  nodeKey = ["", ""];
+  nodeVal = ["", ""];
+  nodeNum = [0.0, 0.0];
+  nodeRegex = [null, null];
+  nodeChildren = [];
+  tokKind = [];
+  tokText = [];
+  tokCount = 0;
+  tokPos = 0;
+  parseFailed = false;
+}

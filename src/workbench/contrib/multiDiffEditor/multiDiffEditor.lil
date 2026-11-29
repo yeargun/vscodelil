@@ -1,0 +1,959 @@
+// Multi-Diff Editor (vs/workbench/contrib/multiDiffEditor): opens as a CustomEditorInput
+// ("workbench.editor.multiDiffEditor") rendering collapsible per-file diff cards powered by
+// lineDiff.lil, with context folding (3 context lines + click-to-expand hidden ranges),
+// Side-by-Side / Inline view modes, Ignore Whitespace toggle, word-level diff highlights,
+// and automatic Git SCM loading or programmatic entry lists.
+
+import {
+  HTMLElement,
+  Event,
+  el,
+  div,
+  span,
+  append,
+  codicon,
+  clearNode,
+  toggleClass,
+  show
+} from "vscode-base/src/browser/dom";
+import { basename, dirname, relativePath, sortBy, compareFileNames } from "vscode-base/src/common/strings";
+import { toStr } from "vscode-base/src/common/js";
+import { readFile } from "../../../base/host";
+import { registerCommand, executeCommand } from "../../../platform/commands";
+import { CustomEditorInput, OpenOptions, pinnedOptions, openCustomEditor, openFile } from "../../services/editorService";
+import { iconClassString, FILE } from "../../services/fileIcons";
+import { notifyInfo, notifyError } from "../../services/notification";
+import { workspace } from "../../services/workspace";
+import { Repository, repository, git, GitResult } from "../../services/scm";
+import {
+  LineDiffResult,
+  WordDiffResult,
+  splitLinesFast,
+  computeLineDiff,
+  computeWordDiff,
+  hasConflictMarkers
+} from "../mergeEditor/lineDiff";
+
+// ---- constants & enums ----------------------------------------------------------------
+
+int CONTEXT_LINES = 3;
+int MAX_EXPAND_CHUNK = 200;
+
+export enum DiffViewMode {
+  SideBySide,
+  Inline
+}
+
+export enum FileChangeKind {
+  Modified,
+  Added,
+  Deleted,
+  Renamed,
+  Untracked,
+  Conflicted
+}
+
+string changeKindLetter(FileChangeKind k) {
+  return match (k) {
+    FileChangeKind.Modified => "M",
+    FileChangeKind.Added => "A",
+    FileChangeKind.Deleted => "D",
+    FileChangeKind.Renamed => "R",
+    FileChangeKind.Untracked => "U",
+    FileChangeKind.Conflicted => "!"
+  };
+}
+
+string changeKindClass(FileChangeKind k) {
+  return match (k) {
+    FileChangeKind.Modified => "status-modified",
+    FileChangeKind.Added => "status-added",
+    FileChangeKind.Deleted => "status-deleted",
+    FileChangeKind.Renamed => "status-renamed",
+    FileChangeKind.Untracked => "status-untracked",
+    FileChangeKind.Conflicted => "status-conflicted"
+  };
+}
+
+// ---- data model -----------------------------------------------------------------------
+
+export class MultiDiffEntry {
+  string path;
+  string label;
+  string originalText;
+  string modifiedText;
+  FileChangeKind kind;
+
+  init(string path, string label, string originalText, string modifiedText, FileChangeKind kind = FileChangeKind.Modified) {
+    this.path = path;
+    this.label = label;
+    this.originalText = originalText;
+    this.modifiedText = modifiedText;
+    this.kind = kind;
+  }
+}
+
+class DiffCardState {
+  MultiDiffEntry entry;
+  string[] origLines;
+  string[] modLines;
+  LineDiffResult diff;
+  int added = 0;
+  int removed = 0;
+  bool collapsed = false;
+  bool bodyRendered = false;
+  HTMLElement? cardEl = null;
+  HTMLElement? bodyEl = null;
+  HTMLElement? twistieEl = null;
+  HTMLElement? statsEl = null;
+
+  init(MultiDiffEntry entry, bool ignoreTrimWhitespace) {
+    this.entry = entry;
+    this.origLines = splitLinesFast(entry.originalText);
+    this.modLines = splitLinesFast(entry.modifiedText);
+    this.diff = computeLineDiff(this.origLines, this.modLines, ignoreTrimWhitespace);
+    this.added = this.diff.addedLines();
+    this.removed = this.diff.removedLines();
+  }
+
+  void recompute(bool ignoreTrimWhitespace) {
+    this.diff = computeLineDiff(this.origLines, this.modLines, ignoreTrimWhitespace);
+    this.added = this.diff.addedLines();
+    this.removed = this.diff.removedLines();
+    this.bodyRendered = false;
+  }
+}
+
+// ---- module globals (declared before functions that read them) ------------------------
+
+class MultiDiffRegistryState {
+  bool registered = false;
+  int customCounter = 0;
+  Map<string, MultiDiffController> controllers = new Map();
+  MultiDiffController? active = null;
+}
+
+MultiDiffRegistryState multiDiffRegistry = new MultiDiffRegistryState();
+
+// ---- helpers --------------------------------------------------------------------------
+
+void appendWordDiffText(HTMLElement codeEl, string text, int[] starts, int[] ends, string hlCls) {
+  if (text.length == 0) {
+    codeEl.textContent = " ";
+    return;
+  }
+  if (starts.length == 0) {
+    codeEl.textContent = text;
+    return;
+  }
+  int cursor = 0;
+  for (int i = 0; i < starts.length; i++) {
+    int s = starts[i];
+    int e = ends[i];
+    if (s > cursor) {
+      span(codeEl, "", text.slice(cursor, s));
+    }
+    if (e > s) {
+      span(codeEl, hlCls, text.slice(s, e));
+    }
+    if (e > cursor) {
+      cursor = e;
+    }
+  }
+  if (cursor < text.length) {
+    span(codeEl, "", text.slice(cursor));
+  }
+}
+
+string displayDirFor(MultiDiffEntry entry) {
+  string raw = if (entry.label.length > 0) { entry.label } else { entry.path };
+  if (workspace.folder.length > 0 && raw.startsWith(workspace.folder + "/")) {
+    raw = relativePath(workspace.folder, raw);
+  }
+  string dir = dirname(raw);
+  return if (dir == "." || dir == "/") { "" } else { dir };
+}
+
+string displayNameFor(MultiDiffEntry entry) {
+  string raw = if (entry.label.length > 0) { entry.label } else { entry.path };
+  string b = basename(raw);
+  return if (b.length > 0) { b } else { "Untitled" };
+}
+
+// ---- Git SCM change loader ------------------------------------------------------------
+
+async MultiDiffEntry[] loadGitChangedEntries() {
+  string root = "";
+  Repository? repo = repository;
+  if (repo != null && repo.root.length > 0) {
+    root = repo.root;
+  } else if (workspace.folder.length > 0) {
+    GitResult top = await git(workspace.folder, ["rev-parse", "--show-toplevel"]);
+    if (top.code == 0) {
+      root = top.stdout.trim();
+    }
+  }
+  if (root.length == 0) {
+    return [];
+  }
+
+  GitResult st = await git(root, ["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"]);
+  if (st.code != 0) {
+    return [];
+  }
+
+  string[] rawLines = splitLinesFast(st.stdout);
+  MultiDiffEntry[] entries = [];
+  Map<string, bool> seen = new Map();
+
+  for (int i = 0; i < rawLines.length; i++) {
+    string line = rawLines[i];
+    if (line.length < 4) {
+      continue;
+    }
+    string x = line.charAt(0);
+    string y = line.charAt(1);
+    string pathPart = line.slice(3);
+    string origRel = pathPart;
+    string rel = pathPart;
+
+    int arrow = pathPart.indexOf(" -> ");
+    if (arrow > 0 && (x == "R" || y == "R" || x == "C")) {
+      origRel = pathPart.slice(0, arrow);
+      rel = pathPart.slice(arrow + 4);
+    }
+
+    if (seen.get(rel) != null) {
+      continue;
+    }
+    seen.set(rel, true);
+
+    string absPath = root + "/" + rel;
+    FileChangeKind kind = FileChangeKind.Modified;
+    string xy = x + y;
+    if (xy == "??") {
+      kind = FileChangeKind.Untracked;
+    } else if (xy == "UU" || xy == "AA" || xy == "DD" || xy == "AU" || xy == "UA" || xy == "DU" || xy == "UD") {
+      kind = FileChangeKind.Conflicted;
+    } else if (x == "D" || y == "D") {
+      kind = FileChangeKind.Deleted;
+    } else if (x == "A") {
+      kind = FileChangeKind.Added;
+    } else if (x == "R" || y == "R") {
+      kind = FileChangeKind.Renamed;
+    } else {
+      kind = FileChangeKind.Modified;
+    }
+
+    string origText = "";
+    if (kind != FileChangeKind.Untracked && kind != FileChangeKind.Added) {
+      GitResult headRes = await git(root, ["show", "HEAD:" + origRel]);
+      if (headRes.code == 0) {
+        origText = headRes.stdout;
+      }
+    }
+
+    string modText = "";
+    if (kind != FileChangeKind.Deleted) {
+      try {
+        modText = await readFile(absPath);
+      } catch (auto err) {
+        modText = "";
+      }
+    }
+
+    entries.push(new MultiDiffEntry(absPath, rel, origText, modText, kind));
+  }
+
+  return sortBy(entries, (MultiDiffEntry a, MultiDiffEntry b) => compareFileNames(a.label, b.label));
+}
+
+// ---- MultiDiffController --------------------------------------------------------------
+
+class MultiDiffController {
+  string key;
+  string title;
+  bool gitBacked;
+  HTMLElement hostEl;
+  HTMLElement rootEl;
+  HTMLElement summaryEl;
+  HTMLElement viewModeBtn;
+  HTMLElement wsToggleBtn;
+  HTMLElement listEl;
+
+  DiffCardState[] cards = [];
+  DiffViewMode viewMode = DiffViewMode.SideBySide;
+  bool ignoreTrimWhitespace = false;
+  bool loading = false;
+  bool disposed = false;
+
+  init(string key, string title, bool gitBacked, MultiDiffEntry[] initialEntries, HTMLElement container) {
+    this.key = key;
+    this.title = title;
+    this.gitBacked = gitBacked;
+    this.hostEl = container;
+    this.rootEl = div(container, "multi-diff-editor vscodelil-multi-diff");
+    this.rootEl.tabIndex = 0;
+
+    MultiDiffController self = this;
+
+    // Header toolbar
+    HTMLElement toolbar = div(this.rootEl, "multi-diff-toolbar");
+    HTMLElement left = div(toolbar, "multi-diff-toolbar-left");
+    codicon(left, "diff");
+    span(left, "multi-diff-title", title);
+    this.summaryEl = div(left, "multi-diff-summary");
+
+    HTMLElement right = div(toolbar, "multi-diff-toolbar-actions");
+    this.addIconAction(right, "collapse-all", "Collapse All", () => { self.collapseAll(); });
+    this.addIconAction(right, "expand-all", "Expand All", () => { self.expandAll(); });
+    div(right, "multi-diff-toolbar-sep");
+    this.viewModeBtn = this.addToggleAction(right, "split-horizontal", "Side-by-Side", "Toggle Side-by-Side / Inline Diff", true, () => {
+      self.toggleViewMode();
+    });
+    this.wsToggleBtn = this.addToggleAction(right, "whitespace", "Ignore Whitespace", "Toggle Ignore Trim Whitespace", false, () => {
+      self.toggleIgnoreWhitespace();
+    });
+    div(right, "multi-diff-toolbar-sep");
+    this.addIconAction(right, "refresh", "Refresh Changes", () => { self.refresh(); });
+
+    // Scrollable card list
+    this.listEl = div(this.rootEl, "multi-diff-scroll");
+
+    if (gitBacked) {
+      this.refresh();
+    } else {
+      this.setEntries(initialEntries);
+    }
+  }
+
+  HTMLElement addIconAction(HTMLElement parent, string iconName, string tooltip, func()->void onClick) {
+    HTMLElement btn = append(parent, el("button", "multi-diff-icon-btn"));
+    codicon(btn, iconName);
+    btn.title = tooltip;
+    btn.setAttribute("aria-label", tooltip);
+    btn.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      onClick();
+    });
+    return btn;
+  }
+
+  HTMLElement addToggleAction(HTMLElement parent, string iconName, string label, string tooltip, bool active, func()->void onClick) {
+    HTMLElement btn = append(parent, el("button", if (active) { "multi-diff-toggle-btn active" } else { "multi-diff-toggle-btn" }));
+    codicon(btn, iconName);
+    span(btn, "multi-diff-toggle-label", label);
+    btn.title = tooltip;
+    btn.addEventListener("click", (Event e) => {
+      e.preventDefault();
+      onClick();
+    });
+    return btn;
+  }
+
+  void setEntries(MultiDiffEntry[] entries) {
+    this.cards = [];
+    for (int i = 0; i < entries.length; i++) {
+      this.cards.push(new DiffCardState(entries[i], this.ignoreTrimWhitespace));
+    }
+    this.renderCards();
+  }
+
+  async void refresh() {
+    if (this.disposed || this.loading) {
+      return;
+    }
+    if (!this.gitBacked) {
+      for (int i = 0; i < this.cards.length; i++) {
+        this.cards[i].recompute(this.ignoreTrimWhitespace);
+      }
+      this.renderCards();
+      return;
+    }
+    this.loading = true;
+    clearNode(this.listEl);
+    HTMLElement loadingEl = div(this.listEl, "multi-diff-empty");
+    codicon(loadingEl, "loading codicon-modifier-spin");
+    span(loadingEl, "", "Loading Git changes...");
+
+    MultiDiffEntry[] entries = [];
+    try {
+      entries = await loadGitChangedEntries();
+    } catch (auto err) {
+      if (!this.disposed) {
+        notifyError("Failed to load Git changes for Multi-Diff Editor.");
+      }
+    }
+    this.loading = false;
+    if (this.disposed) {
+      return;
+    }
+    this.setEntries(entries);
+  }
+
+  void toggleViewMode() {
+    if (this.viewMode == DiffViewMode.SideBySide) {
+      this.viewMode = DiffViewMode.Inline;
+    } else {
+      this.viewMode = DiffViewMode.SideBySide;
+    }
+    clearNode(this.viewModeBtn);
+    if (this.viewMode == DiffViewMode.SideBySide) {
+      codicon(this.viewModeBtn, "split-horizontal");
+      span(this.viewModeBtn, "multi-diff-toggle-label", "Side-by-Side");
+      toggleClass(this.viewModeBtn, "active", true);
+    } else {
+      codicon(this.viewModeBtn, "list-flat");
+      span(this.viewModeBtn, "multi-diff-toggle-label", "Inline");
+      toggleClass(this.viewModeBtn, "active", false);
+    }
+    for (int i = 0; i < this.cards.length; i++) {
+      DiffCardState card = this.cards[i];
+      card.bodyRendered = false;
+      if (!card.collapsed) {
+        this.renderCardBody(card);
+      }
+    }
+  }
+
+  void toggleIgnoreWhitespace() {
+    this.ignoreTrimWhitespace = !this.ignoreTrimWhitespace;
+    toggleClass(this.wsToggleBtn, "active", this.ignoreTrimWhitespace);
+    for (int i = 0; i < this.cards.length; i++) {
+      DiffCardState card = this.cards[i];
+      card.recompute(this.ignoreTrimWhitespace);
+      this.updateCardStats(card);
+      if (!card.collapsed) {
+        this.renderCardBody(card);
+      }
+    }
+    this.renderSummary();
+  }
+
+  void collapseAll() {
+    for (int i = 0; i < this.cards.length; i++) {
+      this.setCardCollapsed(this.cards[i], true);
+    }
+  }
+
+  void expandAll() {
+    for (int i = 0; i < this.cards.length; i++) {
+      this.setCardCollapsed(this.cards[i], false);
+    }
+  }
+
+  void setCardCollapsed(DiffCardState card, bool collapsed) {
+    card.collapsed = collapsed;
+    HTMLElement? b = card.bodyEl;
+    if (b != null) {
+      show(b, !collapsed);
+      if (!collapsed && !card.bodyRendered) {
+        this.renderCardBody(card);
+      }
+    }
+    HTMLElement? tw = card.twistieEl;
+    if (tw != null) {
+      tw.className = if (collapsed) { "multi-diff-twistie codicon codicon-chevron-right" } else { "multi-diff-twistie codicon codicon-chevron-down" };
+    }
+    HTMLElement? c = card.cardEl;
+    if (c != null) {
+      toggleClass(c, "collapsed", collapsed);
+    }
+  }
+
+  void renderSummary() {
+    clearNode(this.summaryEl);
+    int fileCount = this.cards.length;
+    int totalAdd = 0;
+    int totalDel = 0;
+    for (int i = 0; i < fileCount; i++) {
+      totalAdd = totalAdd + this.cards[i].added;
+      totalDel = totalDel + this.cards[i].removed;
+    }
+    string filesLabel = if (fileCount == 1) { "1 file changed" } else { `${fileCount} files changed` };
+    span(this.summaryEl, "multi-diff-summary-files", filesLabel);
+    if (totalAdd > 0) {
+      span(this.summaryEl, "multi-diff-pill pill-add", `+${totalAdd}`);
+    }
+    if (totalDel > 0) {
+      span(this.summaryEl, "multi-diff-pill pill-del", `-${totalDel}`);
+    }
+  }
+
+  void updateCardStats(DiffCardState card) {
+    HTMLElement? st = card.statsEl;
+    if (st == null) { return; }
+    clearNode(st);
+    if (card.added > 0) {
+      span(st, "multi-diff-pill pill-add", `+${card.added}`);
+    }
+    if (card.removed > 0) {
+      span(st, "multi-diff-pill pill-del", `-${card.removed}`);
+    }
+    if (card.added == 0 && card.removed == 0) {
+      span(st, "multi-diff-pill pill-none", "0");
+    }
+  }
+
+  void renderCards() {
+    this.renderSummary();
+    clearNode(this.listEl);
+
+    if (this.cards.length == 0) {
+      HTMLElement empty = div(this.listEl, "multi-diff-empty");
+      codicon(empty, "check");
+      span(empty, "", "No modified files to display.");
+      return;
+    }
+
+    MultiDiffController self = this;
+    for (int i = 0; i < this.cards.length; i++) {
+      DiffCardState card = this.cards[i];
+      HTMLElement cardEl = div(this.listEl, "multi-diff-card");
+      card.cardEl = cardEl;
+
+      // Sticky card header
+      HTMLElement header = div(cardEl, "multi-diff-card-header");
+      HTMLElement twistie = append(header, el("span", "multi-diff-twistie codicon codicon-chevron-down"));
+      card.twistieEl = twistie;
+
+      HTMLElement iconEl = span(header, "multi-diff-file-icon " + iconClassString(card.entry.path, FILE), "");
+      iconEl.setAttribute("aria-hidden", "true");
+
+      HTMLElement nameWrap = div(header, "multi-diff-file-name-wrap");
+      span(nameWrap, "multi-diff-file-basename", displayNameFor(card.entry));
+      string dir = displayDirFor(card.entry);
+      if (dir.length > 0) {
+        span(nameWrap, "multi-diff-file-dir", dir);
+      }
+
+      span(header, "multi-diff-status-badge " + changeKindClass(card.entry.kind), changeKindLetter(card.entry.kind));
+
+      HTMLElement stats = div(header, "multi-diff-card-stats");
+      card.statsEl = stats;
+      this.updateCardStats(card);
+
+      HTMLElement actions = div(header, "multi-diff-card-actions");
+      if (card.entry.kind == FileChangeKind.Conflicted || hasConflictMarkers(card.entry.modifiedText)) {
+        HTMLElement mergeBtn = append(actions, el("button", "multi-diff-card-btn merge-link-btn"));
+        codicon(mergeBtn, "git-merge");
+        span(mergeBtn, "", "Resolve in Merge Editor");
+        mergeBtn.title = "Open in 3-Way Merge Editor";
+        string mp = card.entry.path;
+        mergeBtn.addEventListener("click", (Event e) => {
+          e.stopPropagation();
+          executeCommand("mergeEditor.open", mp as JsValue);
+        });
+      }
+
+      if (card.entry.path.length > 0 && card.entry.kind != FileChangeKind.Deleted) {
+        HTMLElement openBtn = append(actions, el("button", "multi-diff-card-btn"));
+        codicon(openBtn, "go-to-file");
+        openBtn.title = "Open File";
+        openBtn.setAttribute("aria-label", "Open File");
+        string fp = card.entry.path;
+        openBtn.addEventListener("click", (Event e) => {
+          e.stopPropagation();
+          openFile(fp, pinnedOptions());
+        });
+      }
+
+      header.addEventListener("click", (Event e) => {
+        self.setCardCollapsed(card, !card.collapsed);
+      });
+
+      // Card body
+      HTMLElement bodyEl = div(cardEl, "multi-diff-card-body");
+      card.bodyEl = bodyEl;
+      if (card.collapsed) {
+        show(bodyEl, false);
+        twistie.className = "multi-diff-twistie codicon codicon-chevron-right";
+        cardEl.classList.add("collapsed");
+      } else {
+        this.renderCardBody(card);
+      }
+    }
+  }
+
+  void renderCardBody(DiffCardState card) {
+    HTMLElement? b = card.bodyEl;
+    if (b == null) { return; }
+    HTMLElement bodyEl = b;
+    clearNode(bodyEl);
+    card.bodyRendered = true;
+
+    LineDiffResult diff = card.diff;
+    if (diff.isEmpty()) {
+      HTMLElement same = div(bodyEl, "multi-diff-no-changes");
+      same.textContent = if (this.ignoreTrimWhitespace) { "Only whitespace differences (ignored)." } else { "Files are identical." };
+      return;
+    }
+
+    int origLen = card.origLines.length;
+    int modLen = card.modLines.length;
+    bool sideBySide = this.viewMode == DiffViewMode.SideBySide;
+    HTMLElement tableEl = div(bodyEl, if (sideBySide) { "multi-diff-grid mode-sbs" } else { "multi-diff-grid mode-inline" });
+
+    // Group hunks within 2 * CONTEXT_LINES so 100K-line files only emit changed chunks + 3 context lines!
+    int prevShownOrigEnd = 1;
+    int prevShownModEnd = 1;
+
+    int hi = 0;
+    while (hi < diff.count) {
+      int groupStart = hi;
+      int groupEnd = hi;
+      while (groupEnd + 1 < diff.count) {
+        int curOrigEnd = diff.origEnd[groupEnd];
+        int nextOrigStart = diff.origStart[groupEnd + 1];
+        if (nextOrigStart - curOrigEnd <= CONTEXT_LINES * 2) {
+          groupEnd = groupEnd + 1;
+        } else {
+          break;
+        }
+      }
+
+      int chunkOrigStart = diff.origStart[groupStart] - CONTEXT_LINES;
+      if (chunkOrigStart < prevShownOrigEnd) { chunkOrigStart = prevShownOrigEnd; }
+      int chunkModStart = diff.modStart[groupStart] - CONTEXT_LINES;
+      if (chunkModStart < prevShownModEnd) { chunkModStart = prevShownModEnd; }
+
+      int chunkOrigEnd = diff.origEnd[groupEnd] + CONTEXT_LINES;
+      if (chunkOrigEnd > origLen + 1) { chunkOrigEnd = origLen + 1; }
+      int chunkModEnd = diff.modEnd[groupEnd] + CONTEXT_LINES;
+      if (chunkModEnd > modLen + 1) { chunkModEnd = modLen + 1; }
+
+      // Hidden unchanged gap before this chunk
+      int hiddenCount = chunkOrigStart - prevShownOrigEnd;
+      if (hiddenCount > 0) {
+        this.appendHiddenFoldRow(tableEl, card, prevShownOrigEnd, chunkOrigStart, prevShownModEnd, sideBySide);
+      }
+
+      // Render context + hunks inside [groupStart..groupEnd]
+      int curO = chunkOrigStart;
+      int curM = chunkModStart;
+
+      for (int h = groupStart; h <= groupEnd; h++) {
+        int hsO = diff.origStart[h];
+        int heO = diff.origEnd[h];
+        int hsM = diff.modStart[h];
+        int heM = diff.modEnd[h];
+
+        // Leading unchanged context lines before hunk h
+        while (curO < hsO && curM < hsM) {
+          this.appendContextRow(tableEl, curO, curM, card.origLines[curO - 1], sideBySide);
+          curO = curO + 1;
+          curM = curM + 1;
+        }
+
+        // Changed hunk lines
+        this.appendChangedHunk(tableEl, card, hsO, heO, hsM, heM, sideBySide);
+        curO = heO;
+        curM = heM;
+      }
+
+      // Trailing unchanged context lines after groupEnd
+      while (curO < chunkOrigEnd && curM < chunkModEnd) {
+        this.appendContextRow(tableEl, curO, curM, card.origLines[curO - 1], sideBySide);
+        curO = curO + 1;
+        curM = curM + 1;
+      }
+
+      prevShownOrigEnd = chunkOrigEnd;
+      prevShownModEnd = chunkModEnd;
+      hi = groupEnd + 1;
+    }
+
+    // Trailing hidden unchanged lines after final chunk
+    int tailHidden = (origLen + 1) - prevShownOrigEnd;
+    if (tailHidden > 0) {
+      this.appendHiddenFoldRow(tableEl, card, prevShownOrigEnd, origLen + 1, prevShownModEnd, sideBySide);
+    }
+  }
+
+  void appendHiddenFoldRow(HTMLElement tableEl, DiffCardState card, int origStart1, int origEnd1, int modStart1, bool sideBySide) {
+    int count = origEnd1 - origStart1;
+    if (count <= 0) { return; }
+
+    HTMLElement row = div(tableEl, "multi-diff-fold-row");
+    codicon(row, "unfold");
+    string label = `${count} unchanged lines hidden (Click to expand)`;
+    if (count == 1) {
+      label = "1 unchanged line hidden (Click to expand)";
+    } else if (count > MAX_EXPAND_CHUNK) {
+      label = `${count} unchanged lines hidden (Click to expand next ${MAX_EXPAND_CHUNK})`;
+    }
+    span(row, "multi-diff-fold-label", label);
+
+    MultiDiffController self = this;
+    row.addEventListener("click", (Event e) => {
+      e.stopPropagation();
+      int reveal = if (count > MAX_EXPAND_CHUNK) { MAX_EXPAND_CHUNK } else { count };
+      HTMLElement frag = el("div", "multi-diff-expanded-group");
+      for (int k = 0; k < reveal; k++) {
+        int oLine = origStart1 + k;
+        int mLine = modStart1 + k;
+        self.appendContextRow(frag, oLine, mLine, card.origLines[oLine - 1], sideBySide);
+      }
+      if (reveal < count) {
+        self.appendHiddenFoldRow(frag, card, origStart1 + reveal, origEnd1, modStart1 + reveal, sideBySide);
+      }
+      row.replaceWith(frag);
+    });
+  }
+
+  void appendContextRow(HTMLElement parent, int origLine1, int modLine1, string text, bool sideBySide) {
+    string safeText = if (text.length > 0) { text } else { " " };
+    if (sideBySide) {
+      HTMLElement row = div(parent, "diff-sbs-row diff-row-ctx");
+      HTMLElement left = div(row, "diff-sbs-cell diff-sbs-left");
+      span(left, "diff-ln", `${origLine1}`);
+      span(left, "diff-sign", " ");
+      HTMLElement lc = span(left, "diff-code", "");
+      lc.textContent = safeText;
+
+      HTMLElement right = div(row, "diff-sbs-cell diff-sbs-right");
+      span(right, "diff-ln", `${modLine1}`);
+      span(right, "diff-sign", " ");
+      HTMLElement rc = span(right, "diff-code", "");
+      rc.textContent = safeText;
+    } else {
+      HTMLElement row = div(parent, "diff-inline-row diff-row-ctx");
+      span(row, "diff-ln", `${origLine1}`);
+      span(row, "diff-ln", `${modLine1}`);
+      span(row, "diff-sign", " ");
+      HTMLElement c = span(row, "diff-code", "");
+      c.textContent = safeText;
+    }
+  }
+
+  void appendChangedHunk(HTMLElement parent, DiffCardState card, int hsO, int heO, int hsM, int heM, bool sideBySide) {
+    int origCount = heO - hsO;
+    int modCount = heM - hsM;
+    int paired = if (origCount < modCount) { origCount } else { modCount };
+
+    if (sideBySide) {
+      int totalRows = if (origCount > modCount) { origCount } else { modCount };
+      for (int k = 0; k < totalRows; k++) {
+        bool hasL = k < origCount;
+        bool hasR = k < modCount;
+        HTMLElement row = div(parent, "diff-sbs-row");
+
+        if (hasL && hasR) {
+          string oLine = card.origLines[hsO + k - 1];
+          string mLine = card.modLines[hsM + k - 1];
+          WordDiffResult wd = computeWordDiff(oLine, mLine);
+
+          HTMLElement left = div(row, "diff-sbs-cell diff-sbs-left diff-cell-del");
+          span(left, "diff-ln", `${hsO + k}`);
+          span(left, "diff-sign", "-");
+          HTMLElement lc = span(left, "diff-code", "");
+          appendWordDiffText(lc, oLine, wd.origStart, wd.origEnd, "diff-word-del");
+
+          HTMLElement right = div(row, "diff-sbs-cell diff-sbs-right diff-cell-add");
+          span(right, "diff-ln", `${hsM + k}`);
+          span(right, "diff-sign", "+");
+          HTMLElement rc = span(right, "diff-code", "");
+          appendWordDiffText(rc, mLine, wd.modStart, wd.modEnd, "diff-word-add");
+        } else if (hasL) {
+          string oLine = card.origLines[hsO + k - 1];
+          HTMLElement left = div(row, "diff-sbs-cell diff-sbs-left diff-cell-del");
+          span(left, "diff-ln", `${hsO + k}`);
+          span(left, "diff-sign", "-");
+          HTMLElement lc = span(left, "diff-code", "");
+          lc.textContent = if (oLine.length > 0) { oLine } else { " " };
+
+          HTMLElement right = div(row, "diff-sbs-cell diff-sbs-right diff-cell-empty");
+          span(right, "diff-ln", "");
+          span(right, "diff-sign", "");
+          span(right, "diff-code", " ");
+        } else {
+          string mLine = card.modLines[hsM + k - 1];
+          HTMLElement left = div(row, "diff-sbs-cell diff-sbs-left diff-cell-empty");
+          span(left, "diff-ln", "");
+          span(left, "diff-sign", "");
+          span(left, "diff-code", " ");
+
+          HTMLElement right = div(row, "diff-sbs-cell diff-sbs-right diff-cell-add");
+          span(right, "diff-ln", `${hsM + k}`);
+          span(right, "diff-sign", "+");
+          HTMLElement rc = span(right, "diff-code", "");
+          rc.textContent = if (mLine.length > 0) { mLine } else { " " };
+        }
+      }
+      return;
+    }
+
+    // Inline (unified) mode: emit removed lines, then added lines, with word diffs on paired lines
+    WordDiffResult[] wordDiffs = [];
+    for (int k = 0; k < paired; k++) {
+      wordDiffs.push(computeWordDiff(card.origLines[hsO + k - 1], card.modLines[hsM + k - 1]));
+    }
+
+    for (int k = 0; k < origCount; k++) {
+      string oLine = card.origLines[hsO + k - 1];
+      HTMLElement row = div(parent, "diff-inline-row diff-cell-del");
+      span(row, "diff-ln", `${hsO + k}`);
+      span(row, "diff-ln", "");
+      span(row, "diff-sign", "-");
+      HTMLElement c = span(row, "diff-code", "");
+      if (k < paired) {
+        WordDiffResult wd = wordDiffs[k];
+        appendWordDiffText(c, oLine, wd.origStart, wd.origEnd, "diff-word-del");
+      } else {
+        c.textContent = if (oLine.length > 0) { oLine } else { " " };
+      }
+    }
+
+    for (int k = 0; k < modCount; k++) {
+      string mLine = card.modLines[hsM + k - 1];
+      HTMLElement row = div(parent, "diff-inline-row diff-cell-add");
+      span(row, "diff-ln", "");
+      span(row, "diff-ln", `${hsM + k}`);
+      span(row, "diff-sign", "+");
+      HTMLElement c = span(row, "diff-code", "");
+      if (k < paired) {
+        WordDiffResult wd = wordDiffs[k];
+        appendWordDiffText(c, mLine, wd.modStart, wd.modEnd, "diff-word-add");
+      } else {
+        c.textContent = if (mLine.length > 0) { mLine } else { " " };
+      }
+    }
+  }
+
+  void focus() {
+    multiDiffRegistry.active = this;
+    this.rootEl.focus();
+  }
+
+  void dispose() {
+    this.disposed = true;
+    MultiDiffController? act = multiDiffRegistry.active;
+    if (act != null && act == this) {
+      multiDiffRegistry.active = null;
+    }
+  }
+}
+
+// ---- opening helpers ------------------------------------------------------------------
+
+void openMultiDiffEditorInternal(string key, string title, bool gitBacked, MultiDiffEntry[] entries) {
+  MultiDiffController? existing = multiDiffRegistry.controllers.get(key);
+  if (existing != null) {
+    if (gitBacked) {
+      existing.refresh();
+    } else {
+      existing.setEntries(entries);
+    }
+  }
+
+  CustomEditorInput input = new CustomEditorInput(
+    "workbench.editor.multiDiffEditor",
+    key,
+    title,
+    (HTMLElement host) => {
+      MultiDiffController? prev = multiDiffRegistry.controllers.get(key);
+      if (prev != null) {
+        prev.dispose();
+      }
+      MultiDiffController ctrl = new MultiDiffController(key, title, gitBacked, entries, host);
+      multiDiffRegistry.controllers.set(key, ctrl);
+      multiDiffRegistry.active = ctrl;
+    }
+  );
+  input.icon = "diff";
+  input.onFocus = () => {
+    MultiDiffController? ctrl = multiDiffRegistry.controllers.get(key);
+    if (ctrl != null) {
+      ctrl.focus();
+    }
+  };
+  input.onDispose = () => {
+    MultiDiffController? ctrl = multiDiffRegistry.controllers.get(key);
+    if (ctrl != null) {
+      ctrl.dispose();
+      multiDiffRegistry.controllers.delete(key);
+    }
+  };
+
+  OpenOptions opts = pinnedOptions();
+  openCustomEditor(input, opts);
+}
+
+export void openScmMultiDiff() {
+  openMultiDiffEditorInternal("scm:changes", "Changes (Multi-Diff)", true, []);
+}
+
+export void openMultiDiffEntries(string title, MultiDiffEntry[] entries) {
+  multiDiffRegistry.customCounter = multiDiffRegistry.customCounter + 1;
+  string tabTitle = if (title.length > 0) { title } else { "Multi-Diff" };
+  string key = "entries:" + tabTitle + ":" + multiDiffRegistry.customCounter;
+  openMultiDiffEditorInternal(key, tabTitle, false, entries);
+}
+
+FileChangeKind parseEntryKind(string s) {
+  if (s == "added" || s == "A") { return FileChangeKind.Added; }
+  if (s == "deleted" || s == "D") { return FileChangeKind.Deleted; }
+  if (s == "renamed" || s == "R") { return FileChangeKind.Renamed; }
+  if (s == "untracked" || s == "U") { return FileChangeKind.Untracked; }
+  if (s == "conflicted" || s == "!") { return FileChangeKind.Conflicted; }
+  return FileChangeKind.Modified;
+}
+
+void handleOpenEntriesCommand(JsValue arg) {
+  if (!arg.truthy()) {
+    notifyInfo("No diff entries provided to Multi-Diff Editor.");
+    return;
+  }
+  string title = if (arg.title is string) { arg.title as string } else { "Multi-Diff" };
+  JsValue rawList = arg.entries;
+  MultiDiffEntry[] entries = [];
+  if (rawList.truthy()) {
+    int n = rawList.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue item = rawList[i];
+      if (!item.truthy()) { continue; }
+      string p = if (item.path is string) { item.path as string } else { "" };
+      string lab = if (item.label is string) { item.label as string } else { p };
+      string orig = if (item.originalText is string) { item.originalText as string } else { "" };
+      string mod = if (item.modifiedText is string) { item.modifiedText as string } else { "" };
+      FileChangeKind kind = if (item.status is string) { parseEntryKind(toStr(item.status)) } else { FileChangeKind.Modified };
+      entries.push(new MultiDiffEntry(p, lab, orig, mod, kind));
+    }
+  }
+  openMultiDiffEntries(title, entries);
+}
+
+// ---- registration ---------------------------------------------------------------------
+
+export void registerMultiDiffEditor() {
+  if (multiDiffRegistry.registered) {
+    return;
+  }
+  multiDiffRegistry.registered = true;
+
+  registerCommand("multiDiffEditor.open", "View All Changes (Multi-Diff Editor)", "Git", (JsValue arg) => {
+    if (arg.truthy() && arg.entries.truthy()) {
+      handleOpenEntriesCommand(arg);
+      return;
+    }
+    openScmMultiDiff();
+  });
+
+  registerCommand("multiDiffEditor.openEntries", "Open Entries in Multi-Diff Editor", "Multi-Diff Editor", (JsValue arg) => {
+    handleOpenEntriesCommand(arg);
+  });
+
+  registerCommand("multiDiffEditor.collapseAll", "Collapse All Diffs", "Multi-Diff Editor", (JsValue arg) => {
+    MultiDiffController? ctrl = multiDiffRegistry.active;
+    if (ctrl != null) {
+      ctrl.collapseAll();
+    }
+  });
+
+  registerCommand("multiDiffEditor.expandAll", "Expand All Diffs", "Multi-Diff Editor", (JsValue arg) => {
+    MultiDiffController? ctrl = multiDiffRegistry.active;
+    if (ctrl != null) {
+      ctrl.expandAll();
+    }
+  });
+}

@@ -1,0 +1,632 @@
+// Renderer Local History service (mirrors vs/workbench/contrib/localHistory +
+// workingCopyHistoryService): persists per-file snapshots via main-process IPC with a
+// seamless in-memory fallback when running in Browser Web Workbench.
+
+import { invoke, readFile, writeFile } from "../../base/host";
+import { registerCommand, executeCommand } from "../../platform/commands";
+import { getValue } from "../../platform/configuration";
+import { CodeEditor, TextModel } from "../../lib/monaco";
+import { Emitter } from "vscode-base/src/common/event";
+import { basename, dirname, relativePath, sortBy, compareStrings, padStart } from "vscode-base/src/common/strings";
+import { openFile, openDiff, DiffInput, defaultOpenOptions, pinnedOptions, activeFile, activeCodeEditor, openFiles, notifyFileChanged } from "./editorService";
+import { showQuickPick, showInputBox, QuickPickItem, QuickPickOptions, InputBoxOptions } from "./quickInput";
+import { notifyInfo, notifyWarning, notifyError } from "./notification";
+import { workspace } from "./workspace";
+import { iconClasses, FILE } from "./fileIcons";
+
+extern JsValue globalThis;
+
+int DEFAULT_MAX_ENTRIES = 50;
+int DEFAULT_MAX_KB = 256;
+
+export class LocalHistoryEntry {
+  string id;
+  string source;
+  float timestamp;
+  string path;
+  init(string id, string source, float timestamp, string path) {
+    this.id = id;
+    this.source = source;
+    this.timestamp = timestamp;
+    this.path = path;
+  }
+}
+
+export constructor LocalHistoryEntry;
+
+class MemorySnapshot {
+  LocalHistoryEntry entry;
+  string content;
+  init(LocalHistoryEntry entry, string content) {
+    this.entry = entry;
+    this.content = content;
+  }
+}
+
+// Fires the file path whose local history changed, or "" when all history was cleared.
+export Emitter<string> onDidChangeLocalHistory = new Emitter();
+
+bool useMemoryFallback = false;
+Map<string, MemorySnapshot[]> memoryStore = new Map();
+int memoryIdCounter = 0;
+bool registered = false;
+
+// ---- config and formatting helpers ------------------------------------------------------
+
+bool isLocalHistoryEnabled() {
+  JsValue v = getValue("workbench.localHistory.enabled");
+  if (v is bool) {
+    return v;
+  }
+  return true;
+}
+
+int maxEntriesSetting() {
+  JsValue v = getValue("workbench.localHistory.maxFileEntries");
+  if (v is float) {
+    int n = (v as JsValue as float).floor().toInt();
+    if (n > 0) {
+      return n;
+    }
+  }
+  return DEFAULT_MAX_ENTRIES;
+}
+
+int maxSizeBytesSetting() {
+  JsValue v = getValue("workbench.localHistory.maxFileSize");
+  if (v is float) {
+    int kb = (v as JsValue as float).floor().toInt();
+    if (kb > 0) {
+      return kb * 1024;
+    }
+  }
+  return DEFAULT_MAX_KB * 1024;
+}
+
+export string formatLocalHistoryDate(float timestamp) {
+  try {
+    JsValue D = globalThis.Date;
+    JsValue d = new D(timestamp);
+    int y = d.getFullYear() as JsValue as int;
+    int mo = (d.getMonth() as JsValue as int) + 1;
+    int day = d.getDate() as JsValue as int;
+    int h = d.getHours() as JsValue as int;
+    int mi = d.getMinutes() as JsValue as int;
+    int s = d.getSeconds() as JsValue as int;
+    return `${y}-` + padStart(`${mo}`, 2, "0") + "-" + padStart(`${day}`, 2, "0") + " "
+      + padStart(`${h}`, 2, "0") + ":" + padStart(`${mi}`, 2, "0") + ":" + padStart(`${s}`, 2, "0");
+  } catch (auto e) {
+    return "";
+  }
+}
+
+int compareEntryNewestFirst(LocalHistoryEntry a, LocalHistoryEntry b) {
+  if (a.timestamp > b.timestamp) {
+    return -1;
+  }
+  if (a.timestamp < b.timestamp) {
+    return 1;
+  }
+  return compareStrings(b.id, a.id);
+}
+
+// ---- in-memory fallback (Browser Web Workbench) -----------------------------------------
+
+LocalHistoryEntry? memoryAdd(string filePath, string content, string source, bool allowDuplicate) {
+  int maxBytes = maxSizeBytesSetting();
+  if (content.length > maxBytes) {
+    return null;
+  }
+  int maxEntries = maxEntriesSetting();
+  MemorySnapshot[]? existing = memoryStore.get(filePath);
+  MemorySnapshot[] list = if (existing != null) { existing } else { [] };
+  if (!allowDuplicate && list.length > 0) {
+    MemorySnapshot last = list[list.length - 1];
+    if (last.content == content) {
+      return last.entry;
+    }
+  }
+  memoryIdCounter = memoryIdCounter + 1;
+  float ts = globalThis.Date.now() as JsValue as float;
+  if (list.length > 0 && ts <= list[list.length - 1].entry.timestamp) {
+    ts = list[list.length - 1].entry.timestamp + 1.0;
+  }
+  string id = "mem" + memoryIdCounter;
+  LocalHistoryEntry entry = new LocalHistoryEntry(id, source, ts, filePath);
+  list.push(new MemorySnapshot(entry, content));
+  while (list.length > maxEntries) {
+    list.splice(0, 1);
+  }
+  memoryStore.set(filePath, list);
+  onDidChangeLocalHistory.fire(filePath);
+  return entry;
+}
+
+LocalHistoryEntry[] memoryList(string filePath) {
+  MemorySnapshot[]? existing = memoryStore.get(filePath);
+  LocalHistoryEntry[] out = [];
+  if (existing == null) {
+    return out;
+  }
+  for (MemorySnapshot s of existing) {
+    out.push(s.entry);
+  }
+  return sortBy(out, compareEntryNewestFirst);
+}
+
+string? memoryRead(string filePath, string id) {
+  MemorySnapshot[]? existing = memoryStore.get(filePath);
+  if (existing == null) {
+    return null;
+  }
+  for (MemorySnapshot s of existing) {
+    if (s.entry.id == id) {
+      return s.content;
+    }
+  }
+  return null;
+}
+
+bool memoryDelete(string filePath, string id) {
+  MemorySnapshot[]? existing = memoryStore.get(filePath);
+  if (existing == null) {
+    return false;
+  }
+  for (int i = 0; i < existing.length; i++) {
+    if (existing[i].entry.id == id) {
+      existing.splice(i, 1);
+      if (existing.length == 0) {
+        memoryStore.delete(filePath);
+      }
+      onDidChangeLocalHistory.fire(filePath);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool memoryRename(string filePath, string id, string nextSource) {
+  MemorySnapshot[]? existing = memoryStore.get(filePath);
+  if (existing == null) {
+    return false;
+  }
+  for (MemorySnapshot s of existing) {
+    if (s.entry.id == id) {
+      s.entry.source = nextSource;
+      onDidChangeLocalHistory.fire(filePath);
+      return true;
+    }
+  }
+  return false;
+}
+
+string[] memoryListResources() {
+  string[] out = [];
+  for (string p, MemorySnapshot[] list of memoryStore) {
+    if (list.length > 0) {
+      out.push(p);
+    }
+  }
+  return sortBy(out, compareStrings);
+}
+
+bool memoryDeleteAll() {
+  memoryStore.clear();
+  onDidChangeLocalHistory.fire("");
+  return true;
+}
+
+// ---- IPC-backed operations --------------------------------------------------------------
+
+async LocalHistoryEntry? addEntryInternal(string filePath, string content, string source, bool allowDuplicate) {
+  if (filePath.length == 0) {
+    return null;
+  }
+  string effectiveSource = if (source.trim().length > 0) { source.trim() } else { "File Saved" };
+  if (useMemoryFallback) {
+    return memoryAdd(filePath, content, effectiveSource, allowDuplicate);
+  }
+  try {
+    JsValue r = await invoke("localHistory.addEntry", object {
+      path: filePath,
+      content: content,
+      source: effectiveSource,
+      allowDuplicate: allowDuplicate,
+      maxEntries: maxEntriesSetting(),
+      maxSizeBytes: maxSizeBytesSetting()
+    });
+    if (!r.truthy() || typeof r != "object") {
+      useMemoryFallback = true;
+      return memoryAdd(filePath, content, effectiveSource, allowDuplicate);
+    }
+    if (r.skipped.truthy()) {
+      return null;
+    }
+    string id = if (r.id is string) { r.id as string } else { "" };
+    if (id.length == 0) {
+      return null;
+    }
+    string src = if (r.source is string && (r.source as string).length > 0) { r.source as string } else { effectiveSource };
+    float ts = if (r.timestamp is float) { r.timestamp as JsValue as float } else { globalThis.Date.now() as JsValue as float };
+    LocalHistoryEntry entry = new LocalHistoryEntry(id, src, ts, filePath);
+    if (!r.deduplicated.truthy()) {
+      onDidChangeLocalHistory.fire(filePath);
+    }
+    return entry;
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryAdd(filePath, content, effectiveSource, allowDuplicate);
+  }
+}
+
+// Called by textFiles.lil on save to snapshot the saved contents.
+export async LocalHistoryEntry? recordLocalHistorySave(string filePath, string content, string source) {
+  if (!isLocalHistoryEnabled()) {
+    return null;
+  }
+  return await addEntryInternal(filePath, content, source, false);
+}
+
+// Creates a named checkpoint entry even if contents match the previous snapshot.
+export async LocalHistoryEntry? createLocalHistoryEntry(string filePath, string content, string source) {
+  return await addEntryInternal(filePath, content, source, true);
+}
+
+export async LocalHistoryEntry[] listLocalHistoryEntries(string filePath) {
+  if (filePath.length == 0) {
+    return [];
+  }
+  if (useMemoryFallback) {
+    return memoryList(filePath);
+  }
+  try {
+    JsValue r = await invoke("localHistory.listEntries", object { path: filePath });
+    if (!r.truthy() || !r.isArray()) {
+      useMemoryFallback = true;
+      return memoryList(filePath);
+    }
+    LocalHistoryEntry[] out = [];
+    int n = r.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue item = r[i];
+      if (!item.truthy() || !(item.id is string)) {
+        continue;
+      }
+      string id = item.id as string;
+      string src = if (item.source is string && (item.source as string).length > 0) { item.source as string } else { "File Saved" };
+      float ts = if (item.timestamp is float) { item.timestamp as JsValue as float } else { 0.0 };
+      string p = if (item.path is string && (item.path as string).length > 0) { item.path as string } else { filePath };
+      out.push(new LocalHistoryEntry(id, src, ts, p));
+    }
+    return sortBy(out, compareEntryNewestFirst);
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryList(filePath);
+  }
+}
+
+export async string? readLocalHistoryEntry(string filePath, string id) {
+  if (filePath.length == 0 || id.length == 0) {
+    return null;
+  }
+  if (useMemoryFallback) {
+    return memoryRead(filePath, id);
+  }
+  try {
+    JsValue r = await invoke("localHistory.readEntry", object { path: filePath, id: id });
+    if (r is string) {
+      return r;
+    }
+    // Check memory store in case this entry was created during fallback.
+    string? mem = memoryRead(filePath, id);
+    if (mem != null) {
+      return mem;
+    }
+    return null;
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryRead(filePath, id);
+  }
+}
+
+export async bool deleteLocalHistoryEntry(string filePath, string id) {
+  if (filePath.length == 0 || id.length == 0) {
+    return false;
+  }
+  if (useMemoryFallback) {
+    return memoryDelete(filePath, id);
+  }
+  try {
+    JsValue r = await invoke("localHistory.deleteEntry", object { path: filePath, id: id });
+    if (!(r is bool)) {
+      useMemoryFallback = true;
+      return memoryDelete(filePath, id);
+    }
+    if (r) {
+      onDidChangeLocalHistory.fire(filePath);
+    }
+    return r;
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryDelete(filePath, id);
+  }
+}
+
+export async bool renameLocalHistoryEntry(string filePath, string id, string nextSource) {
+  string trimmed = nextSource.trim();
+  if (filePath.length == 0 || id.length == 0 || trimmed.length == 0) {
+    return false;
+  }
+  if (useMemoryFallback) {
+    return memoryRename(filePath, id, trimmed);
+  }
+  try {
+    JsValue r = await invoke("localHistory.renameEntry", object { path: filePath, id: id, source: trimmed });
+    if (!(r is bool)) {
+      useMemoryFallback = true;
+      return memoryRename(filePath, id, trimmed);
+    }
+    if (r) {
+      onDidChangeLocalHistory.fire(filePath);
+    }
+    return r;
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryRename(filePath, id, trimmed);
+  }
+}
+
+export async string[] listLocalHistoryResources() {
+  if (useMemoryFallback) {
+    return memoryListResources();
+  }
+  try {
+    JsValue r = await invoke("localHistory.listAllResources", null as JsValue);
+    if (!r.truthy() || !r.isArray()) {
+      useMemoryFallback = true;
+      return memoryListResources();
+    }
+    string[] out = [];
+    int n = r.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue item = r[i];
+      if (item is string && item.length > 0) {
+        out.push(item);
+      }
+    }
+    return out;
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryListResources();
+  }
+}
+
+export async bool deleteAllLocalHistory() {
+  if (useMemoryFallback) {
+    return memoryDeleteAll();
+  }
+  try {
+    JsValue r = await invoke("localHistory.deleteAll", null as JsValue);
+    if (!(r is bool)) {
+      useMemoryFallback = true;
+      return memoryDeleteAll();
+    }
+    if (r) {
+      onDidChangeLocalHistory.fire("");
+    }
+    return r;
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryDeleteAll();
+  }
+}
+
+// ---- Compare & Restore helpers ----------------------------------------------------------
+
+export async void compareLocalHistoryEntry(LocalHistoryEntry entry) {
+  string? content = await readLocalHistoryEntry(entry.path, entry.id);
+  if (content == null) {
+    notifyWarning("Unable to load local history entry for '" + basename(entry.path) + "'.");
+    return;
+  }
+  string name = basename(entry.path);
+  string dateLabel = formatLocalHistoryDate(entry.timestamp).split("/").join("-");
+  string title = name + " (" + entry.source + " • " + dateLabel + ") ↔ " + name;
+  openDiff(new DiffInput("local-history:" + entry.path + ":" + entry.id, title, content, entry.path), defaultOpenOptions());
+}
+
+export async bool restoreLocalHistoryEntry(LocalHistoryEntry entry) {
+  string? content = await readLocalHistoryEntry(entry.path, entry.id);
+  if (content == null) {
+    notifyError("Unable to read local history snapshot for '" + basename(entry.path) + "'.");
+    return false;
+  }
+  string snapText = content;
+  bool ok = await writeFile(entry.path, snapText);
+  if (!ok) {
+    notifyError("Unable to restore '" + basename(entry.path) + "'.");
+    return false;
+  }
+  // Reload any clean open editor for this file.
+  notifyFileChanged(entry.path);
+  // If the file is currently active and dirty, revert it so its buffer matches the restored disk file.
+  if (activeFile() == entry.path) {
+    CodeEditor? ce = activeCodeEditor();
+    if (ce != null) {
+      TextModel? m = (ce as JsValue as CodeEditor).getModel();
+      if (m != null && (m as JsValue as TextModel).getValue() != snapText) {
+        executeCommand("workbench.action.files.revert", null as JsValue);
+      }
+    }
+  }
+  openFile(entry.path, pinnedOptions());
+  await createLocalHistoryEntry(entry.path, snapText, "File Restored");
+  notifyInfo("Restored '" + basename(entry.path) + "' from local history.");
+  return true;
+}
+
+// ---- Commands ---------------------------------------------------------------------------
+
+string descriptionForResource(string filePath) {
+  string dir = dirname(filePath);
+  if (workspace.folder.length > 0 && (dir == workspace.folder || dir.startsWith(workspace.folder + "/"))) {
+    return relativePath(workspace.folder, dir);
+  }
+  return dir;
+}
+
+async void cmdRestoreViaPicker() {
+  string[] resources = await listLocalHistoryResources();
+  if (resources.length == 0) {
+    notifyInfo("No local history entries found.");
+    return;
+  }
+  // Put active file and open editors first, then remaining paths alphabetically.
+  string active = activeFile();
+  string[] open = openFiles();
+  string[] ordered = [];
+  if (active.length > 0 && resources.indexOf(active) >= 0) {
+    ordered.push(active);
+  }
+  for (string p of open) {
+    if (resources.indexOf(p) >= 0 && ordered.indexOf(p) < 0) {
+      ordered.push(p);
+    }
+  }
+  for (string p of sortBy(resources, compareStrings)) {
+    if (ordered.indexOf(p) < 0) {
+      ordered.push(p);
+    }
+  }
+
+  QuickPickItem[] fileItems = [];
+  for (string p of ordered) {
+    QuickPickItem item = new QuickPickItem(basename(p), p as JsValue);
+    item.description = descriptionForResource(p);
+    item.iconClasses = iconClasses(p, FILE);
+    fileItems.push(item);
+  }
+
+  QuickPickOptions fileOpts = new QuickPickOptions();
+  fileOpts.placeholder = "Select the file to show local history for";
+  fileOpts.matchOnDescription = true;
+  fileOpts.sortByLabel = false;
+
+  showQuickPick(fileItems, fileOpts, (QuickPickItem[] pickedFiles) => {
+    if (pickedFiles.length == 0) {
+      return;
+    }
+    string chosenPath = pickedFiles[0].data as string;
+    pickEntryForPath(chosenPath);
+  });
+}
+
+async void pickEntryForPath(string filePath) {
+  LocalHistoryEntry[] entries = await listLocalHistoryEntries(filePath);
+  if (entries.length == 0) {
+    notifyInfo("No local history entries found for '" + basename(filePath) + "'.");
+    return;
+  }
+  QuickPickItem[] items = [];
+  for (LocalHistoryEntry e of entries) {
+    QuickPickItem item = new QuickPickItem(e.source, e as JsValue);
+    item.icon = "history";
+    item.description = formatLocalHistoryDate(e.timestamp);
+    items.push(item);
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select the local history entry to open";
+  opts.matchOnDescription = true;
+  opts.sortByLabel = false;
+
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    LocalHistoryEntry chosen = picked[0].data as JsValue as LocalHistoryEntry;
+    compareLocalHistoryEntry(chosen);
+  });
+}
+
+void cmdCreateEntry() {
+  string filePath = activeFile();
+  if (filePath.length == 0) {
+    notifyInfo("Open a file to create a local history entry.");
+    return;
+  }
+  InputBoxOptions opts = new InputBoxOptions();
+  opts.title = "Create Local History Entry";
+  opts.placeholder = "Enter the new name of the local history entry for '" + basename(filePath) + "'";
+  showInputBox(opts, (string label) => {
+    string trimmed = label.trim();
+    if (trimmed.length == 0) {
+      return;
+    }
+    createEntryFromActive(filePath, trimmed);
+  });
+}
+
+async void createEntryFromActive(string filePath, string label) {
+  string content = "";
+  bool gotFromEditor = false;
+  if (activeFile() == filePath) {
+    CodeEditor? ce = activeCodeEditor();
+    if (ce != null) {
+      TextModel? m = (ce as JsValue as CodeEditor).getModel();
+      if (m != null) {
+        content = (m as JsValue as TextModel).getValue();
+        gotFromEditor = true;
+      }
+    }
+  }
+  if (!gotFromEditor) {
+    content = await readFile(filePath);
+  }
+  LocalHistoryEntry? created = await createLocalHistoryEntry(filePath, content, label);
+  if (created != null) {
+    notifyInfo("Created local history entry '" + label + "' for '" + basename(filePath) + "'.");
+  } else {
+    notifyWarning("Could not create local history entry (file may exceed size limit).");
+  }
+}
+
+async void cmdDeleteAll() {
+  bool confirmed = true;
+  try {
+    JsValue choice = await invoke("window.messageBox", object {
+      type: "warning",
+      message: "Do you want to delete all entries of all files in local history?",
+      detail: "This action is irreversible!",
+      buttons: ["Delete All", "Cancel"] as JsValue,
+      defaultId: 0,
+      cancelId: 1
+    });
+    if (choice is float && (choice as JsValue as float) != 0.0) {
+      confirmed = false;
+    }
+  } catch (auto e) {
+  }
+  if (!confirmed) {
+    return;
+  }
+  bool ok = await deleteAllLocalHistory();
+  if (ok) {
+    notifyInfo("All local history entries have been deleted.");
+  }
+}
+
+export void registerLocalHistory() {
+  if (registered) {
+    return;
+  }
+  registered = true;
+  registerCommand("workbench.action.localHistory.restoreViaPicker", "Find Entry to Restore", "Local History", (JsValue a) => {
+    cmdRestoreViaPicker();
+  });
+  registerCommand("workbench.action.localHistory.create", "Create Entry", "Local History", (JsValue a) => {
+    cmdCreateEntry();
+  });
+  registerCommand("workbench.action.localHistory.deleteAll", "Delete All", "Local History", (JsValue a) => {
+    cmdDeleteAll();
+  });
+}

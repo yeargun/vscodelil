@@ -1,0 +1,544 @@
+// Tasks contribution (vs/workbench/contrib/tasks/browser/task.contribution.ts):
+// Registers all VS Code Task commands, keybindings, QuickPick task pickers,
+// `.vscode/tasks.json` configuration templates, and the `task ` quick access provider.
+
+import { parse, modify, applyEdits } from "jsonc-parser";
+import { jsonPretty } from "vscode-base/src/common/js";
+import { stat, readFile, writeFile, mkdir } from "../../../base/host";
+import { registerCommand, registerKeybinding, executeCommand, setContextBool } from "../../../platform/commands";
+import { workspace, hasFolder } from "../../services/workspace";
+import { openFile, pinnedOptions } from "../../services/editorService";
+import { notifyInfo, notifyWarning, notifyError } from "../../services/notification";
+import { QuickPickItem, QuickPickOptions, QuickPickButton, QuickAccessProvider, showQuickPick, registerQuickAccessProvider, TRIGGER_REMOVE_ITEM } from "../../services/quickInput";
+import {
+  TaskDefinition,
+  TaskGroupKind,
+  RunningTask,
+  TaskOutputEvent,
+  TaskOutputKind,
+  initTaskService,
+  detectTasks,
+  getConfiguredTasks,
+  getDetectedTasks,
+  getActiveTasks,
+  getLastExecutedTask,
+  workspaceTasksJsonPath,
+  runTask,
+  runTaskByLabel,
+  rerunLastTask,
+  terminateRunningTask,
+  terminateAllTasks,
+  onTaskOutput
+} from "./taskService";
+
+extern JsValue globalThis;
+
+JsValue JSONC_PARSE_OPTS = object { allowTrailingComma: true };
+JsValue JSONC_MODIFY_OPTS = object { formattingOptions: object { tabSize: 4, insertSpaces: true, eol: "\n" } };
+
+class TaskTemplate {
+  string id;
+  string label;
+  string description;
+  string content;
+
+  init(string id, string label, string description, string content) {
+    this.id = id;
+    this.label = label;
+    this.description = description;
+    this.content = content;
+  }
+}
+
+TaskTemplate[] TASK_TEMPLATES = [
+  new TaskTemplate(
+    "others",
+    "Others",
+    "Example to run an arbitrary external command",
+    "{\n\t// See https://go.microsoft.com/fwlink/?LinkId=733558\n\t// for the documentation about the tasks.json format\n\t\"version\": \"2.0.0\",\n\t\"tasks\": [\n\t\t{\n\t\t\t\"label\": \"echo\",\n\t\t\t\"type\": \"shell\",\n\t\t\t\"command\": \"echo Hello\"\n\t\t}\n\t]\n}\n"
+  ),
+  new TaskTemplate(
+    "tsc",
+    "TypeScript - tsc",
+    "Compiles a TypeScript project with $tsc problem matcher",
+    "{\n\t\"version\": \"2.0.0\",\n\t\"tasks\": [\n\t\t{\n\t\t\t\"label\": \"tsc: build\",\n\t\t\t\"type\": \"shell\",\n\t\t\t\"command\": \"npx tsc --noEmit\",\n\t\t\t\"group\": {\n\t\t\t\t\"kind\": \"build\",\n\t\t\t\t\"isDefault\": true\n\t\t\t},\n\t\t\t\"problemMatcher\": [\"$tsc\"]\n\t\t}\n\t]\n}\n"
+  ),
+  new TaskTemplate(
+    "npm",
+    "npm",
+    "Runs an npm build script",
+    "{\n\t\"version\": \"2.0.0\",\n\t\"tasks\": [\n\t\t{\n\t\t\t\"label\": \"npm: build\",\n\t\t\t\"type\": \"shell\",\n\t\t\t\"command\": \"npm run build\",\n\t\t\t\"group\": {\n\t\t\t\t\"kind\": \"build\",\n\t\t\t\t\"isDefault\": true\n\t\t\t},\n\t\t\t\"problemMatcher\": [\"$tsc\"]\n\t\t}\n\t]\n}\n"
+  ),
+  new TaskTemplate(
+    "cargo",
+    "Cargo (Rust)",
+    "Builds a Rust project with $rustc problem matcher",
+    "{\n\t\"version\": \"2.0.0\",\n\t\"tasks\": [\n\t\t{\n\t\t\t\"label\": \"cargo: build\",\n\t\t\t\"type\": \"shell\",\n\t\t\t\"command\": \"cargo build\",\n\t\t\t\"group\": {\n\t\t\t\t\"kind\": \"build\",\n\t\t\t\t\"isDefault\": true\n\t\t\t},\n\t\t\t\"problemMatcher\": [\"$rustc\"]\n\t\t}\n\t]\n}\n"
+  ),
+  new TaskTemplate(
+    "gcc",
+    "GCC / Make",
+    "Builds a C/C++ project with $gcc problem matcher",
+    "{\n\t\"version\": \"2.0.0\",\n\t\"tasks\": [\n\t\t{\n\t\t\t\"label\": \"build\",\n\t\t\t\"type\": \"shell\",\n\t\t\t\"command\": \"make\",\n\t\t\t\"group\": {\n\t\t\t\t\"kind\": \"build\",\n\t\t\t\t\"isDefault\": true\n\t\t\t},\n\t\t\t\"problemMatcher\": [\"$gcc\"]\n\t\t}\n\t]\n}\n"
+  )
+];
+
+string taskDescription(TaskDefinition t) {
+  string parts = t.source;
+  if (t.group == TaskGroupKind.Build) {
+    string tag = if (t.isDefault) { "default build" } else { "build" };
+    parts = if (parts.length > 0) { parts + " · " + tag } else { tag };
+  } else if (t.group == TaskGroupKind.Test) {
+    string tag = if (t.isDefault) { "default test" } else { "test" };
+    parts = if (parts.length > 0) { parts + " · " + tag } else { tag };
+  }
+  return parts;
+}
+
+string taskDetailText(TaskDefinition t) {
+  if (t.detail.length > 0) {
+    return t.detail;
+  }
+  if (t.args.length > 0) {
+    return t.command + " " + t.args.join(" ");
+  }
+  return t.command;
+}
+
+QuickPickItem makeTaskQuickPickItem(TaskDefinition t, string separator) {
+  QuickPickItem item = new QuickPickItem(t.label, t as JsValue);
+  item.description = taskDescription(t);
+  item.detail = taskDetailText(t);
+  item.icon = if (t.configured) { "tools" } else { "play" };
+  item.separator = separator;
+  return item;
+}
+
+QuickPickItem[] buildAllTaskPickItems(TaskDefinition[] configured, TaskDefinition[] detected) {
+  QuickPickItem[] items = [];
+  for (int i = 0; i < configured.length; i++) {
+    string sep = if (i == 0) { "configured" } else { "" };
+    items.push(makeTaskQuickPickItem(configured[i], sep));
+  }
+  for (int i = 0; i < detected.length; i++) {
+    string sep = if (i == 0) { "detected" } else { "" };
+    items.push(makeTaskQuickPickItem(detected[i], sep));
+  }
+  return items;
+}
+
+async void executeAndNotify(TaskDefinition task) {
+  RunningTask? started = await runTask(task);
+  if (started == null && task.command.length > 0) {
+    notifyError("Could not run task '" + task.label + "'.");
+  }
+}
+
+// ---- Command handlers ---------------------------------------------------------------------
+
+async void cmdRunTask(JsValue arg) {
+  if (!hasFolder()) {
+    notifyWarning("Tasks are only available on a workspace folder.");
+    return;
+  }
+  if (arg is string) {
+    string label = arg;
+    if (label.length > 0) {
+      RunningTask? rt = await runTaskByLabel(label);
+      if (rt == null) {
+        notifyWarning("Task '" + label + "' was not found.");
+      }
+      return;
+    }
+  }
+  await detectTasks();
+  TaskDefinition[] configured = getConfiguredTasks();
+  TaskDefinition[] detected = getDetectedTasks();
+  QuickPickItem[] items = buildAllTaskPickItems(configured, detected);
+  if (items.length == 0) {
+    QuickPickItem createItem = new QuickPickItem("Create tasks.json file from template", "__create__" as JsValue);
+    createItem.icon = "add";
+    items.push(createItem);
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select the task to run";
+  opts.title = "Run Task";
+  opts.matchOnDescription = true;
+  opts.matchOnDetail = true;
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    JsValue d = picked[0].data;
+    if (d is string && d == "__create__") {
+      cmdConfigureTaskRunner();
+      return;
+    }
+    TaskDefinition task = d as TaskDefinition;
+    executeAndNotify(task);
+  });
+}
+
+async void cmdRunGroupTask(TaskGroupKind groupKind, string groupLabel) {
+  if (!hasFolder()) {
+    notifyWarning("Tasks are only available on a workspace folder.");
+    return;
+  }
+  TaskDefinition[] all = await detectTasks();
+  TaskDefinition[] matching = [];
+  TaskDefinition? defaultTask = null;
+  for (int i = 0; i < all.length; i++) {
+    TaskDefinition t = all[i];
+    if (t.group == groupKind) {
+      matching.push(t);
+      if (t.isDefault && defaultTask == null) {
+        defaultTask = t;
+      }
+    }
+  }
+  if (defaultTask != null) {
+    TaskDefinition dt = defaultTask;
+    executeAndNotify(dt);
+    return;
+  }
+  if (matching.length == 0) {
+    if (groupKind == TaskGroupKind.Build) {
+      notifyInfo("No build task to run found. Configure Build Task...");
+      cmdConfigureDefaultBuildTask();
+    } else {
+      notifyInfo("No " + groupLabel + " task found.");
+    }
+    return;
+  }
+  QuickPickItem[] items = [];
+  for (int i = 0; i < matching.length; i++) {
+    items.push(makeTaskQuickPickItem(matching[i], ""));
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select the " + groupLabel + " task to run";
+  opts.title = if (groupKind == TaskGroupKind.Build) { "Run Build Task" } else { "Run Test Task" };
+  opts.matchOnDescription = true;
+  opts.matchOnDetail = true;
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    TaskDefinition task = picked[0].data as TaskDefinition;
+    executeAndNotify(task);
+  });
+}
+
+async void cmdRerunLastTask() {
+  TaskDefinition? last = getLastExecutedTask();
+  if (last == null) {
+    notifyInfo("No task has been run yet. Select a task to run.");
+    cmdRunTask(null as JsValue);
+    return;
+  }
+  await rerunLastTask();
+}
+
+async void cmdTerminateTask() {
+  RunningTask[] active = getActiveTasks();
+  if (active.length == 0) {
+    notifyInfo("No task is currently running.");
+    return;
+  }
+  if (active.length == 1) {
+    RunningTask only = active[0];
+    await terminateRunningTask(only.taskId);
+    notifyInfo("Terminated task '" + only.task.label + "'.");
+    return;
+  }
+  QuickPickItem[] items = [];
+  QuickPickItem allItem = new QuickPickItem("Terminate All Tasks", "__all__" as JsValue);
+  allItem.icon = "stop-circle";
+  allItem.description = "" + active.length + " running";
+  items.push(allItem);
+  for (int i = 0; i < active.length; i++) {
+    RunningTask rt = active[i];
+    QuickPickItem item = new QuickPickItem(rt.task.label, rt.taskId as JsValue);
+    item.icon = "loading~spin";
+    item.description = if (rt.pid > 0) { "pid " + rt.pid } else { "running" };
+    item.separator = if (i == 0) { "running tasks" } else { "" };
+    items.push(item);
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select a task to terminate";
+  opts.title = "Terminate Task";
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    string target = picked[0].data as string;
+    if (target == "__all__") {
+      terminateAllTasks();
+      notifyInfo("Terminated all running tasks.");
+    } else {
+      terminateRunningTask(target);
+      notifyInfo("Terminated task '" + picked[0].label + "'.");
+    }
+  });
+}
+
+void cmdShowRunningTasks() {
+  RunningTask[] active = getActiveTasks();
+  if (active.length == 0) {
+    notifyInfo("There are no running tasks.");
+    return;
+  }
+  QuickPickItem[] items = [];
+  for (int i = 0; i < active.length; i++) {
+    RunningTask rt = active[i];
+    QuickPickItem item = new QuickPickItem(rt.task.label, rt as JsValue);
+    item.icon = "loading~spin";
+    item.description = if (rt.pid > 0) { "pid " + rt.pid } else { "running" };
+    item.detail = taskDetailText(rt.task);
+    item.buttons = [new QuickPickButton("codicon codicon-trash", "Terminate Task")];
+    items.push(item);
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select a running task to view its output";
+  opts.title = "Running Tasks";
+  opts.onButton = (QuickPickItem item, int btnIdx) => {
+    RunningTask rt = item.data as RunningTask;
+    terminateRunningTask(rt.taskId);
+    return TRIGGER_REMOVE_ITEM;
+  };
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    RunningTask rt = picked[0].data as RunningTask;
+    onTaskOutput.fire(new TaskOutputEvent(rt.channelName, rt.taskId, rt.task.label, "stdout", "", TaskOutputKind.Show));
+    executeCommand("workbench.panel.output", null as JsValue);
+  });
+}
+
+async void createAndOpenTasksJson(string content) {
+  string folder = workspace.folder;
+  if (folder.length == 0) {
+    notifyWarning("Tasks are only available on a workspace folder.");
+    return;
+  }
+  string vscodeDir = folder + "/.vscode";
+  string filePath = vscodeDir + "/tasks.json";
+  await mkdir(vscodeDir);
+  bool ok = await writeFile(filePath, content);
+  if (ok) {
+    openFile(filePath, pinnedOptions());
+  } else {
+    notifyError("Failed to create .vscode/tasks.json.");
+  }
+}
+
+void showTemplatePicker() {
+  QuickPickItem[] items = [];
+  for (int i = 0; i < TASK_TEMPLATES.length; i++) {
+    TaskTemplate tpl = TASK_TEMPLATES[i];
+    QuickPickItem item = new QuickPickItem(tpl.label, tpl as JsValue);
+    item.description = tpl.description;
+    item.icon = "file-code";
+    items.push(item);
+  }
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select a Task Template";
+  opts.title = "Create tasks.json file from template";
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    TaskTemplate tpl = picked[0].data as TaskTemplate;
+    createAndOpenTasksJson(tpl.content);
+  });
+}
+
+async void cmdConfigureTaskRunner() {
+  if (!hasFolder()) {
+    notifyWarning("Tasks are only available on a workspace folder.");
+    return;
+  }
+  string filePath = workspaceTasksJsonPath();
+  auto existing = await stat(filePath);
+  if (existing != null) {
+    openFile(filePath, pinnedOptions());
+    return;
+  }
+  showTemplatePicker();
+}
+
+JsValue taskDefinitionToJson(TaskDefinition t, bool asDefaultBuild) {
+  JsValue groupVal = if (asDefaultBuild) {
+    object { kind: "build", isDefault: true }
+  } else {
+    if (t.group == TaskGroupKind.Build) {
+      "build" as JsValue
+    } else {
+      if (t.group == TaskGroupKind.Test) {
+        "test" as JsValue
+      } else {
+        undefined
+      }
+    }
+  };
+
+  JsValue entry = object {
+    label: t.label,
+    type: if (t.type == "npm" || t.type == "cargo" || t.type == "make") { "shell" } else { t.type },
+    command: t.command
+  };
+  if (t.args.length > 0) {
+    JS.set(entry, "args", t.args as JsValue);
+  }
+  if (!JS.strictEqual(groupVal, undefined)) {
+    JS.set(entry, "group", groupVal);
+  }
+  if (t.problemMatcherRaw.truthy() && (!t.problemMatcherRaw.isArray() || (t.problemMatcherRaw.length as JsValue as int) > 0)) {
+    JS.set(entry, "problemMatcher", t.problemMatcherRaw);
+  }
+  return entry;
+}
+
+async void writeDefaultBuildTask(TaskDefinition chosen) {
+  string folder = workspace.folder;
+  string vscodeDir = folder + "/.vscode";
+  string filePath = vscodeDir + "/tasks.json";
+  await mkdir(vscodeDir);
+
+  auto st = await stat(filePath);
+  if (st == null) {
+    JsValue doc = object {
+      version: "2.0.0",
+      tasks: [taskDefinitionToJson(chosen, true)] as JsValue
+    };
+    await writeFile(filePath, jsonPretty(doc) + "\n");
+    openFile(filePath, pinnedOptions());
+    return;
+  }
+
+  string raw = await readFile(filePath);
+  string nextText = "";
+  try {
+    JsValue parsed = parse(raw, undefined, JSONC_PARSE_OPTS);
+    if (parsed.truthy() && typeof parsed == "object") {
+      JsValue tasksArr = parsed.tasks;
+      if (tasksArr.truthy() && tasksArr.isArray()) {
+        int n = tasksArr.length as JsValue as int;
+        int matchIdx = -1;
+        for (int i = 0; i < n; i++) {
+          JsValue entry = tasksArr[i];
+          if (entry.truthy() && entry.label is string && (entry.label as string) == chosen.label) {
+            matchIdx = i;
+            break;
+          }
+        }
+        if (matchIdx >= 0) {
+          JsValue[] path = ["tasks" as JsValue, matchIdx as JsValue, "group" as JsValue];
+          JsValue edits = modify(raw, path as JsValue, object { kind: "build", isDefault: true }, JSONC_MODIFY_OPTS);
+          nextText = applyEdits(raw, edits) as string;
+        } else {
+          JsValue[] path = ["tasks" as JsValue, (-1) as JsValue];
+          JsValue edits = modify(raw, path as JsValue, taskDefinitionToJson(chosen, true), JSONC_MODIFY_OPTS);
+          nextText = applyEdits(raw, edits) as string;
+        }
+      }
+    }
+  } catch (auto e) {
+    nextText = "";
+  }
+  if (nextText.length == 0) {
+    JsValue doc = object {
+      version: "2.0.0",
+      tasks: [taskDefinitionToJson(chosen, true)] as JsValue
+    };
+    nextText = jsonPretty(doc) + "\n";
+  }
+  await writeFile(filePath, nextText);
+  openFile(filePath, pinnedOptions());
+}
+
+async void cmdConfigureDefaultBuildTask() {
+  if (!hasFolder()) {
+    notifyWarning("Tasks are only available on a workspace folder.");
+    return;
+  }
+  await detectTasks();
+  TaskDefinition[] configured = getConfiguredTasks();
+  TaskDefinition[] detected = getDetectedTasks();
+  QuickPickItem[] items = buildAllTaskPickItems(configured, detected);
+  QuickPickItem tplItem = new QuickPickItem("Create tasks.json file from template", "__template__" as JsValue);
+  tplItem.icon = "add";
+  tplItem.separator = if (items.length > 0) { "create" } else { "" };
+  items.push(tplItem);
+
+  QuickPickOptions opts = new QuickPickOptions();
+  opts.placeholder = "Select the task to be used as the default build task";
+  opts.title = "Configure Default Build Task";
+  opts.matchOnDescription = true;
+  opts.matchOnDetail = true;
+  showQuickPick(items, opts, (QuickPickItem[] picked) => {
+    if (picked.length == 0) {
+      return;
+    }
+    JsValue d = picked[0].data;
+    if (d is string && d == "__template__") {
+      showTemplatePicker();
+      return;
+    }
+    TaskDefinition chosen = d as TaskDefinition;
+    writeDefaultBuildTask(chosen);
+  });
+}
+
+// ---- Registration -------------------------------------------------------------------------
+
+export void registerTasks() {
+  initTaskService();
+
+  registerCommand("workbench.action.tasks.runTask", "Run Task", "Tasks", (JsValue arg) => {
+    cmdRunTask(arg);
+  });
+  registerCommand("workbench.action.tasks.build", "Run Build Task", "Tasks", (JsValue arg) => {
+    cmdRunGroupTask(TaskGroupKind.Build, "build");
+  });
+  registerCommand("workbench.action.tasks.test", "Run Test Task", "Tasks", (JsValue arg) => {
+    cmdRunGroupTask(TaskGroupKind.Test, "test");
+  });
+  registerCommand("workbench.action.tasks.reRunTask", "Rerun Last Task", "Tasks", (JsValue arg) => {
+    cmdRerunLastTask();
+  });
+  registerCommand("workbench.action.tasks.terminate", "Terminate Task", "Tasks", (JsValue arg) => {
+    cmdTerminateTask();
+  });
+  registerCommand("workbench.action.tasks.showTasks", "Show Running Tasks", "Tasks", (JsValue arg) => {
+    cmdShowRunningTasks();
+  });
+  registerCommand("workbench.action.tasks.configureTaskRunner", "Configure Task", "Tasks", (JsValue arg) => {
+    cmdConfigureTaskRunner();
+  });
+  registerCommand("workbench.action.tasks.configureDefaultBuildTask", "Configure Default Build Task", "Tasks", (JsValue arg) => {
+    cmdConfigureDefaultBuildTask();
+  });
+
+  registerKeybinding("cmd+shift+b", "workbench.action.tasks.build", "");
+
+  setContextBool("taskCommandsRegistered", true);
+  setContextBool("taskExecutionSupported", true);
+
+  QuickAccessProvider provider = new QuickAccessProvider(
+    "task ",
+    "Type the name of a task to run.",
+    "Run Task",
+    (string filter) => {
+      return buildAllTaskPickItems(getConfiguredTasks(), getDetectedTasks());
+    },
+    (QuickPickItem picked, string filter) => {
+      TaskDefinition task = picked.data as TaskDefinition;
+      executeAndNotify(task);
+    }
+  );
+  provider.onShow = () => {
+    detectTasks();
+  };
+  registerQuickAccessProvider(provider);
+}

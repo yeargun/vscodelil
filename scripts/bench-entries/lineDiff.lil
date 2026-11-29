@@ -1,0 +1,10 @@
+// Benchmark entry shim for Case 3: Myers Lines Diff Computer
+// (src/workbench/contrib/mergeEditor/lineDiff.lil vs defaultLinesDiffComputer.ts)
+
+import {
+  computeLineDiff
+} from "../../src/workbench/contrib/mergeEditor/lineDiff";
+
+export {
+  computeLineDiff
+};

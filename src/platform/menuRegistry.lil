@@ -1,0 +1,371 @@
+// Typed menu registry (vs/platform/actions/common/actions.ts & menuService.ts).
+//
+// Stores menu contributions in a flat bucket array indexed directly by the MenuId enum tag.
+// Sorts groups matching upstream VS Code rules: "navigation" inline group first, then
+// alphabetical group names, then ungrouped ("") last; within each group items sort by
+// integer `order` then `title`.
+
+import { Emitter, Disposable } from "vscode-base/src/common/event";
+import { sortBy, compareStrings } from "vscode-base/src/common/strings";
+
+extern int parseInt(string value, int radix);
+extern float parseFloat(string value);
+extern bool isNaN(float value);
+
+export enum MenuId {
+  CommandPalette,
+  EditorTitle,
+  EditorTitleContext,
+  EditorContext,
+  ExplorerContext,
+  ViewTitle,
+  ViewItemContext,
+  ScmTitle,
+  ScmResourceGroupContext,
+  ScmResourceContext,
+  DebugCallStackContext,
+  DebugToolBar,
+  PanelTitle,
+  StatusBarContext,
+  TerminalInstanceContext,
+  MenubarFileMenu,
+  MenubarEditMenu,
+  MenubarViewMenu,
+  MenubarGoMenu,
+  MenubarRunMenu,
+  MenubarTerminalMenu,
+  MenubarHelpMenu,
+  MergeInput1Toolbar,
+  MergeInput2Toolbar,
+  MergeToolbar
+}
+
+export enum MenuItemKind {
+  Command,
+  Submenu
+}
+
+int MENU_COUNT = 25;
+
+export int menuIdIndex(MenuId id) {
+  return match (id) {
+    MenuId.CommandPalette => 0,
+    MenuId.EditorTitle => 1,
+    MenuId.EditorTitleContext => 2,
+    MenuId.EditorContext => 3,
+    MenuId.ExplorerContext => 4,
+    MenuId.ViewTitle => 5,
+    MenuId.ViewItemContext => 6,
+    MenuId.ScmTitle => 7,
+    MenuId.ScmResourceGroupContext => 8,
+    MenuId.ScmResourceContext => 9,
+    MenuId.DebugCallStackContext => 10,
+    MenuId.DebugToolBar => 11,
+    MenuId.PanelTitle => 12,
+    MenuId.StatusBarContext => 13,
+    MenuId.TerminalInstanceContext => 14,
+    MenuId.MenubarFileMenu => 15,
+    MenuId.MenubarEditMenu => 16,
+    MenuId.MenubarViewMenu => 17,
+    MenuId.MenubarGoMenu => 18,
+    MenuId.MenubarRunMenu => 19,
+    MenuId.MenubarTerminalMenu => 20,
+    MenuId.MenubarHelpMenu => 21,
+    MenuId.MergeInput1Toolbar => 22,
+    MenuId.MergeInput2Toolbar => 23,
+    MenuId.MergeToolbar => 24,
+  };
+}
+
+export string menuIdToString(MenuId id) {
+  return match (id) {
+    MenuId.CommandPalette => "CommandPalette",
+    MenuId.EditorTitle => "EditorTitle",
+    MenuId.EditorTitleContext => "EditorTitleContext",
+    MenuId.EditorContext => "EditorContext",
+    MenuId.ExplorerContext => "ExplorerContext",
+    MenuId.ViewTitle => "ViewTitle",
+    MenuId.ViewItemContext => "ViewItemContext",
+    MenuId.ScmTitle => "ScmTitle",
+    MenuId.ScmResourceGroupContext => "ScmResourceGroupContext",
+    MenuId.ScmResourceContext => "ScmResourceContext",
+    MenuId.DebugCallStackContext => "DebugCallStackContext",
+    MenuId.DebugToolBar => "DebugToolBar",
+    MenuId.PanelTitle => "PanelTitle",
+    MenuId.StatusBarContext => "StatusBarContext",
+    MenuId.TerminalInstanceContext => "TerminalInstanceContext",
+    MenuId.MenubarFileMenu => "MenubarFileMenu",
+    MenuId.MenubarEditMenu => "MenubarEditMenu",
+    MenuId.MenubarViewMenu => "MenubarViewMenu",
+    MenuId.MenubarGoMenu => "MenubarGoMenu",
+    MenuId.MenubarRunMenu => "MenubarRunMenu",
+    MenuId.MenubarTerminalMenu => "MenubarTerminalMenu",
+    MenuId.MenubarHelpMenu => "MenubarHelpMenu",
+    MenuId.MergeInput1Toolbar => "MergeInput1Toolbar",
+    MenuId.MergeInput2Toolbar => "MergeInput2Toolbar",
+    MenuId.MergeToolbar => "MergeToolbar",
+  };
+}
+
+// Maps either VS Code extension manifest slash-paths ("editor/title") or MenuId names.
+export MenuId? menuIdFromString(string name) {
+  if (name == "CommandPalette" || name == "commandPalette") { return MenuId.CommandPalette; }
+  if (name == "EditorTitle" || name == "editor/title") { return MenuId.EditorTitle; }
+  if (name == "EditorTitleContext" || name == "editor/title/context") { return MenuId.EditorTitleContext; }
+  if (name == "EditorContext" || name == "editor/context") { return MenuId.EditorContext; }
+  if (name == "ExplorerContext" || name == "explorer/context") { return MenuId.ExplorerContext; }
+  if (name == "ViewTitle" || name == "view/title") { return MenuId.ViewTitle; }
+  if (name == "ViewItemContext" || name == "view/item/context") { return MenuId.ViewItemContext; }
+  if (name == "ScmTitle" || name == "SCMTitle" || name == "scm/title") { return MenuId.ScmTitle; }
+  if (name == "ScmResourceGroupContext" || name == "SCMResourceGroupContext" || name == "scm/resourceGroup/context") { return MenuId.ScmResourceGroupContext; }
+  if (name == "ScmResourceContext" || name == "SCMResourceContext" || name == "scm/resourceState/context") { return MenuId.ScmResourceContext; }
+  if (name == "DebugCallStackContext" || name == "debug/callstack/context") { return MenuId.DebugCallStackContext; }
+  if (name == "DebugToolBar" || name == "debug/toolBar") { return MenuId.DebugToolBar; }
+  if (name == "PanelTitle" || name == "panel/title") { return MenuId.PanelTitle; }
+  if (name == "StatusBarContext" || name == "statusBar/context") { return MenuId.StatusBarContext; }
+  if (name == "TerminalInstanceContext" || name == "terminal/context") { return MenuId.TerminalInstanceContext; }
+  if (name == "MenubarFileMenu") { return MenuId.MenubarFileMenu; }
+  if (name == "MenubarEditMenu") { return MenuId.MenubarEditMenu; }
+  if (name == "MenubarViewMenu") { return MenuId.MenubarViewMenu; }
+  if (name == "MenubarGoMenu") { return MenuId.MenubarGoMenu; }
+  if (name == "MenubarRunMenu") { return MenuId.MenubarRunMenu; }
+  if (name == "MenubarTerminalMenu") { return MenuId.MenubarTerminalMenu; }
+  if (name == "MenubarHelpMenu") { return MenuId.MenubarHelpMenu; }
+  if (name == "MergeInput1Toolbar") { return MenuId.MergeInput1Toolbar; }
+  if (name == "MergeInput2Toolbar") { return MenuId.MergeInput2Toolbar; }
+  if (name == "MergeToolbar") { return MenuId.MergeToolbar; }
+  return null;
+}
+
+export class MenuItem {
+  MenuItemKind kind;
+  string command;
+  string title;
+  string icon;
+  string group;
+  int order;
+  string when;
+  string toggled;
+  string altCommand;
+  MenuId submenu;
+
+  init(string command, string title, string icon, string group, int order, string when) {
+    this.kind = MenuItemKind.Command;
+    this.command = command;
+    this.title = title;
+    this.icon = icon;
+    this.group = group;
+    this.order = order;
+    this.when = when;
+    this.toggled = "";
+    this.altCommand = "";
+    this.submenu = MenuId.CommandPalette;
+  }
+
+  bool isSubmenu() {
+    return this.kind == MenuItemKind.Submenu;
+  }
+
+  bool isInline() {
+    return this.group == "navigation";
+  }
+}
+
+export class MenuGroup {
+  string id;
+  bool isInline;
+  MenuItem[] items;
+
+  init(string id, bool isInline, MenuItem[] items) {
+    this.id = id;
+    this.isInline = isInline;
+    this.items = items;
+  }
+}
+
+export class SplitMenuGroups {
+  MenuItem[] primary;
+  MenuGroup[] secondary;
+  MenuGroup[] all;
+
+  init(MenuItem[] primary, MenuGroup[] secondary, MenuGroup[] all) {
+    this.primary = primary;
+    this.secondary = secondary;
+    this.all = all;
+  }
+}
+
+void normalizeGroupOrder(MenuItem item) {
+  int at = item.group.indexOf("@");
+  if (at >= 0) {
+    string rawOrder = item.group.slice(at + 1).trim();
+    item.group = item.group.slice(0, at);
+    if (item.order == 0 && rawOrder.length > 0) {
+      float f = parseFloat(rawOrder);
+      if (!isNaN(f)) {
+        item.order = parseInt(rawOrder, 10);
+      }
+    }
+  }
+}
+
+int compareMenuItems(MenuItem a, MenuItem b) {
+  string ga = a.group;
+  string gb = b.group;
+  if (ga != gb) {
+    // Empty/falsy group sorts last (matching upstream MenuInfo.compareMenuItems)
+    if (ga.length == 0) {
+      return 1;
+    }
+    if (gb.length == 0) {
+      return -1;
+    }
+    // "navigation" group always sorts first
+    if (ga == "navigation") {
+      return -1;
+    }
+    if (gb == "navigation") {
+      return 1;
+    }
+    int gc = compareStrings(ga, gb);
+    if (gc != 0) {
+      return gc;
+    }
+  }
+  if (a.order < b.order) {
+    return -1;
+  }
+  if (a.order > b.order) {
+    return 1;
+  }
+  int tc = compareStrings(a.title, b.title);
+  if (tc != 0) {
+    return tc;
+  }
+  return compareStrings(a.command, b.command);
+}
+
+MenuItem[][] createEmptyBuckets() {
+  MenuItem[][] out = [];
+  for (int i = 0; i < MENU_COUNT; i++) {
+    out.push([]);
+  }
+  return out;
+}
+
+export class MenuRegistryImpl {
+  MenuItem[][] buckets;
+  Emitter<MenuId> onDidChangeMenu;
+
+  init() {
+    this.buckets = createEmptyBuckets();
+    this.onDidChangeMenu = new Emitter();
+  }
+
+  Disposable appendMenuItem(MenuId menuId, MenuItem item) {
+    normalizeGroupOrder(item);
+    int idx = menuIdIndex(menuId);
+    MenuItem[] list = this.buckets[idx];
+    list.push(item);
+    this.onDidChangeMenu.fire(menuId);
+    MenuRegistryImpl self = this;
+    return new Disposable(() => {
+      MenuItem[] cur = self.buckets[idx];
+      int pos = cur.indexOf(item);
+      if (pos >= 0) {
+        cur.splice(pos, 1);
+        self.onDidChangeMenu.fire(menuId);
+      }
+    });
+  }
+
+  Disposable registerSubmenu(MenuId parent, MenuId submenuId, string title, string group, int order, string when) {
+    MenuItem item = new MenuItem("", title, "", group, order, when);
+    item.kind = MenuItemKind.Submenu;
+    item.submenu = submenuId;
+    return this.appendMenuItem(parent, item);
+  }
+
+  MenuItem[] getMenuItems(MenuId menuId) {
+    return this.buckets[menuIdIndex(menuId)].slice(0);
+  }
+
+  MenuGroup[] getMenuGroups(MenuId menuId, func(string)->bool matchesWhen) {
+    MenuItem[] raw = this.buckets[menuIdIndex(menuId)];
+    MenuItem[] visible = [];
+    for (int i = 0; i < raw.length; i++) {
+      MenuItem item = raw[i];
+      if (item.when.length == 0 || matchesWhen(item.when)) {
+        visible.push(item);
+      }
+    }
+    if (visible.length == 0) {
+      return [];
+    }
+    MenuItem[] sorted = sortBy(visible, (MenuItem a, MenuItem b) => compareMenuItems(a, b));
+    MenuGroup[] groups = [];
+    string curGroup = sorted[0].group;
+    MenuItem[] curItems = [sorted[0]];
+    for (int i = 1; i < sorted.length; i++) {
+      MenuItem item = sorted[i];
+      if (item.group == curGroup) {
+        curItems.push(item);
+      } else {
+        groups.push(new MenuGroup(curGroup, curGroup == "navigation", curItems));
+        curGroup = item.group;
+        curItems = [item];
+      }
+    }
+    groups.push(new MenuGroup(curGroup, curGroup == "navigation", curItems));
+    return groups;
+  }
+
+  // Splits inline "navigation" actions from dropdown/secondary menu groups.
+  SplitMenuGroups getSplitMenuGroups(MenuId menuId, func(string)->bool matchesWhen) {
+    MenuGroup[] all = this.getMenuGroups(menuId, matchesWhen);
+    MenuItem[] primary = [];
+    MenuGroup[] secondary = [];
+    for (int i = 0; i < all.length; i++) {
+      MenuGroup g = all[i];
+      if (g.isInline) {
+        for (int j = 0; j < g.items.length; j++) {
+          primary.push(g.items[j]);
+        }
+      } else {
+        secondary.push(g);
+      }
+    }
+    return new SplitMenuGroups(primary, secondary, all);
+  }
+
+  void clear() {
+    this.buckets = createEmptyBuckets();
+  }
+}
+
+export MenuRegistryImpl MenuRegistry = new MenuRegistryImpl();
+export Emitter<MenuId> onDidChangeMenu = MenuRegistry.onDidChangeMenu;
+
+export Disposable appendMenuItem(MenuId menuId, MenuItem item) {
+  return MenuRegistry.appendMenuItem(menuId, item);
+}
+
+export Disposable registerSubmenu(MenuId parent, MenuId submenuId, string title, string group, int order, string when) {
+  return MenuRegistry.registerSubmenu(parent, submenuId, title, group, order, when);
+}
+
+export MenuGroup[] getMenuGroups(MenuId menuId, func(string)->bool matchesWhen) {
+  return MenuRegistry.getMenuGroups(menuId, matchesWhen);
+}
+
+export SplitMenuGroups getSplitMenuGroups(MenuId menuId, func(string)->bool matchesWhen) {
+  return MenuRegistry.getSplitMenuGroups(menuId, matchesWhen);
+}
+
+export MenuItem[] getMenuItems(MenuId menuId) {
+  return MenuRegistry.getMenuItems(menuId);
+}
+
+export void clearMenuRegistry() {
+  MenuRegistry.clear();
+}

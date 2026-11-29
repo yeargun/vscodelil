@@ -1,0 +1,235 @@
+// Renderer Working Copy Dirty Backup service
+// (mirrors vs/workbench/services/workingCopy/common/workingCopyBackupService.ts).
+//
+// Debounces writes per file at 1000 ms so typing never spams disk I/O, skips files > 1 MB
+// to preserve 100K-line editing performance, and falls back gracefully to in-memory storage
+// when running in the Browser Web Workbench where backup.* IPC is absent.
+
+import { invoke } from "../../base/host";
+import { workspace } from "./workspace";
+import { setTimeout, clearTimeout, window, Event } from "vscode-base/src/browser/dom";
+import { sortBy, compareStrings } from "vscode-base/src/common/strings";
+
+int BACKUP_DEBOUNCE_MS = 1000;
+int MAX_BACKUP_BYTES = 1048576; // 1 MB
+
+bool initialized = false;
+bool useMemoryFallback = false;
+Map<string, int> pendingTimers = new Map();
+Map<string, string> pendingContent = new Map();
+Map<string, string> memoryBackups = new Map();
+
+async void writeBackupNow(string filePath, string content) {
+  if (filePath.length == 0 || content.length > MAX_BACKUP_BYTES) {
+    return;
+  }
+  if (useMemoryFallback) {
+    memoryBackups.set(filePath, content);
+    return;
+  }
+  try {
+    JsValue r = await invoke("backup.write", object {
+      path: filePath,
+      content: content,
+      workspace: workspace.folder
+    });
+    if (!(r is bool)) {
+      useMemoryFallback = true;
+      memoryBackups.set(filePath, content);
+    }
+  } catch (auto e) {
+    useMemoryFallback = true;
+    memoryBackups.set(filePath, content);
+  }
+}
+
+void cancelPendingTimer(string filePath) {
+  int? handle = pendingTimers.get(filePath);
+  if (handle != null) {
+    clearTimeout(handle);
+    pendingTimers.delete(filePath);
+  }
+}
+
+void flushAllPending() {
+  string[] keys = [];
+  for (string p, string text of pendingContent) {
+    keys.push(p);
+  }
+  for (string p of keys) {
+    cancelPendingTimer(p);
+    string? text = pendingContent.get(p);
+    pendingContent.delete(p);
+    if (text != null) {
+      writeBackupNow(p, text);
+    }
+  }
+}
+
+export void initWorkingCopyBackup() {
+  if (initialized) {
+    return;
+  }
+  initialized = true;
+  window.addEventListener("beforeunload", (Event e) => {
+    flushAllPending();
+  });
+}
+
+// Schedules a 1000 ms debounced backup write for a dirty file buffer.
+// Files larger than 1 MB are skipped to keep 100K-line editing fast.
+export void scheduleBackup(string filePath, string content) {
+  if (filePath.length == 0) {
+    return;
+  }
+  if (content.length > MAX_BACKUP_BYTES) {
+    if (pendingTimers.has(filePath)) {
+      cancelPendingTimer(filePath);
+    }
+    if (pendingContent.has(filePath)) {
+      pendingContent.delete(filePath);
+    }
+    return;
+  }
+  cancelPendingTimer(filePath);
+  pendingContent.set(filePath, content);
+  int handle = setTimeout(() => {
+    pendingTimers.delete(filePath);
+    string? latest = pendingContent.get(filePath);
+    pendingContent.delete(filePath);
+    if (latest != null) {
+      writeBackupNow(filePath, latest);
+    }
+  }, BACKUP_DEBOUNCE_MS);
+  pendingTimers.set(filePath, handle);
+}
+
+// Cancels any pending backup write and discards the persisted backup for `filePath`.
+export void clearBackup(string filePath) {
+  if (filePath.length == 0) {
+    return;
+  }
+  cancelPendingTimer(filePath);
+  pendingContent.delete(filePath);
+  memoryBackups.delete(filePath);
+  if (useMemoryFallback) {
+    return;
+  }
+  discardBackupIpc(filePath);
+}
+
+async void discardBackupIpc(string filePath) {
+  try {
+    JsValue r = await invoke("backup.discard", object {
+      path: filePath,
+      workspace: workspace.folder
+    });
+    if (!(r is bool)) {
+      useMemoryFallback = true;
+    }
+  } catch (auto e) {
+    useMemoryFallback = true;
+  }
+}
+
+export async string? getBackupContent(string filePath) {
+  if (filePath.length == 0) {
+    return null;
+  }
+  string? pending = pendingContent.get(filePath);
+  if (pending != null) {
+    return pending;
+  }
+  if (useMemoryFallback) {
+    return memoryBackups.get(filePath);
+  }
+  try {
+    JsValue r = await invoke("backup.read", object {
+      path: filePath,
+      workspace: workspace.folder
+    });
+    if (!r.truthy() || typeof r != "object") {
+      useMemoryFallback = true;
+      return memoryBackups.get(filePath);
+    }
+    if (r.found.truthy() && r.content is string) {
+      return r.content as string;
+    }
+    return null;
+  } catch (auto e) {
+    useMemoryFallback = true;
+    return memoryBackups.get(filePath);
+  }
+}
+
+export async string[] listBackups() {
+  string[] out = [];
+  for (string p, string text of pendingContent) {
+    out.push(p);
+  }
+  if (useMemoryFallback) {
+    for (string p, string text of memoryBackups) {
+      if (out.indexOf(p) < 0) {
+        out.push(p);
+      }
+    }
+    return sortBy(out, compareStrings);
+  }
+  try {
+    JsValue r = await invoke("backup.list", object { workspace: workspace.folder });
+    if (!r.truthy() || !r.isArray()) {
+      useMemoryFallback = true;
+      for (string p, string text of memoryBackups) {
+        if (out.indexOf(p) < 0) {
+          out.push(p);
+        }
+      }
+      return sortBy(out, compareStrings);
+    }
+    int n = r.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue item = r[i];
+      string p = "";
+      if (item is string) {
+        p = item;
+      } else if (item.truthy() && item.path is string) {
+        p = item.path as string;
+      }
+      if (p.length > 0 && out.indexOf(p) < 0) {
+        out.push(p);
+      }
+    }
+    return sortBy(out, compareStrings);
+  } catch (auto e) {
+    useMemoryFallback = true;
+    for (string p, string text of memoryBackups) {
+      if (out.indexOf(p) < 0) {
+        out.push(p);
+      }
+    }
+    return sortBy(out, compareStrings);
+  }
+}
+
+export async void discardAllBackups() {
+  string[] timerKeys = [];
+  for (string p, int h of pendingTimers) {
+    timerKeys.push(p);
+  }
+  for (string p of timerKeys) {
+    cancelPendingTimer(p);
+  }
+  pendingContent.clear();
+  memoryBackups.clear();
+  if (useMemoryFallback) {
+    return;
+  }
+  try {
+    JsValue r = await invoke("backup.discardAll", object { workspace: workspace.folder });
+    if (!(r is bool)) {
+      useMemoryFallback = true;
+    }
+  } catch (auto e) {
+    useMemoryFallback = true;
+  }
+}

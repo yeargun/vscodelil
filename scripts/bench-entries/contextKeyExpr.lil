@@ -1,0 +1,22 @@
+// Benchmark entry shim for Case 2: ContextKey Expression Engine
+// (src/platform/contextKeyExpr.lil vs vs/platform/contextkey/common/contextkey.ts)
+
+import {
+  compileContextKeyExpr,
+  evalContextKeyExpr,
+  evalWhenWithJsLookup,
+  negateContextKeyExpr,
+  serializeContextKeyExpr,
+  extractContextKeys,
+  clearContextKeyExprCache
+} from "../../src/platform/contextKeyExpr";
+
+export {
+  compileContextKeyExpr,
+  evalContextKeyExpr,
+  evalWhenWithJsLookup,
+  negateContextKeyExpr,
+  serializeContextKeyExpr,
+  extractContextKeys,
+  clearContextKeyExprCache
+};

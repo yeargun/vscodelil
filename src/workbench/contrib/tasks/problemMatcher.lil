@@ -1,0 +1,1243 @@
+// Problem matchers and stateful collector (vs/workbench/contrib/tasks/common/problemMatcher.ts,
+// problemCollectors.ts). Hoisted compiled Regexes + flat integer group indices for zero string
+// dictionary lookups per line. Pure module so benchmarks and Node tests run directly.
+
+import { pathJoin, pathNormalize } from "vscode-base/src/common/path";
+import { resolveVariables, VariableContext } from "../../services/variableResolver";
+
+export enum ProblemSeverity { Error, Warning, Info }
+export enum FileLocationKind { AutoDetect, Absolute, Relative }
+export enum ProblemLocationKind { Location, File }
+export enum ApplyToKind { AllDocuments, OpenDocuments, ClosedDocuments }
+
+const int MAX_END_COL = 2147483647;
+const int CHAR_ESC = 27;
+const int CHAR_CR = 13;
+const int CHAR_SLASH = 47;
+const int CHAR_BACKSLASH = 92;
+const int CHAR_COLON = 58;
+const int CHAR_ZERO = 48;
+const int CHAR_NINE = 57;
+
+Regex RE_ANSI = new Regex("\\x1b\\[[0-9;]*[A-Za-z]", "g");
+Regex RE_BACKSLASH = new Regex("\\\\", "g");
+
+export int severityToMarkerSeverity(ProblemSeverity s) {
+  return match (s) {
+    ProblemSeverity.Error => 8,
+    ProblemSeverity.Warning => 4,
+    ProblemSeverity.Info => 2
+  };
+}
+
+export ProblemSeverity parseSeverityValue(string raw, ProblemSeverity fallback) {
+  string lower = raw.trim().toLowerCase();
+  if (lower.length == 0) {
+    return fallback;
+  }
+  if (lower == "error" || lower == "fatal error" || lower == "e" || lower == "err") {
+    return ProblemSeverity.Error;
+  }
+  if (lower == "warning" || lower == "warn" || lower == "w") {
+    return ProblemSeverity.Warning;
+  }
+  if (lower == "info" || lower == "information" || lower == "note" || lower == "hint" || lower == "help" || lower == "i") {
+    return ProblemSeverity.Info;
+  }
+  if (lower.endsWith("error")) {
+    return ProblemSeverity.Error;
+  }
+  return fallback;
+}
+
+FileLocationKind parseFileLocationKind(string raw) {
+  string lower = raw.trim().toLowerCase();
+  if (lower == "absolute") {
+    return FileLocationKind.Absolute;
+  }
+  if (lower == "autodetect") {
+    return FileLocationKind.AutoDetect;
+  }
+  return FileLocationKind.Relative;
+}
+
+ApplyToKind parseApplyToKind(string raw) {
+  string lower = raw.trim().toLowerCase();
+  if (lower == "opendocuments") {
+    return ApplyToKind.OpenDocuments;
+  }
+  if (lower == "closeddocuments") {
+    return ApplyToKind.ClosedDocuments;
+  }
+  return ApplyToKind.AllDocuments;
+}
+
+ProblemLocationKind parseProblemLocationKind(string raw) {
+  if (raw.trim().toLowerCase() == "file") {
+    return ProblemLocationKind.File;
+  }
+  return ProblemLocationKind.Location;
+}
+
+// Fast ASCII positive integer parser (returns 0 if empty or non-numeric).
+int parsePositiveInt(string s) {
+  int len = s.length;
+  if (len == 0) {
+    return 0;
+  }
+  int n = 0;
+  bool any = false;
+  for (int i = 0; i < len; i++) {
+    int c = s.charCodeAt(i);
+    if (c >= CHAR_ZERO && c <= CHAR_NINE) {
+      n = n * 10 + (c - CHAR_ZERO);
+      any = true;
+    } else if (any) {
+      break;
+    }
+  }
+  return if (any) { n } else { 0 };
+}
+
+bool isAbsoluteFilePath(string p) {
+  int len = p.length;
+  if (len == 0) {
+    return false;
+  }
+  int c0 = p.charCodeAt(0);
+  if (c0 == CHAR_SLASH || c0 == CHAR_BACKSLASH) {
+    return true;
+  }
+  if (len >= 2 && p.charCodeAt(1) == CHAR_COLON) {
+    return true;
+  }
+  return false;
+}
+
+string resolveFilePath(string rawFile, FileLocationKind kind, string filePrefix, string cwd) {
+  string f = rawFile;
+  if (f.indexOf("\\") >= 0) {
+    f = f.replace(RE_BACKSLASH, "/");
+  }
+  if (kind == FileLocationKind.Absolute) {
+    return pathNormalize(f);
+  }
+  if (kind == FileLocationKind.AutoDetect && isAbsoluteFilePath(f)) {
+    return pathNormalize(f);
+  }
+  if (isAbsoluteFilePath(f)) {
+    return pathNormalize(f);
+  }
+  string base = if (filePrefix.length > 0 && filePrefix != "${workspaceFolder}" && filePrefix != "${cwd}") { filePrefix } else { cwd };
+  if (base.length == 0) {
+    return pathNormalize(f);
+  }
+  if (base.indexOf("\\") >= 0) {
+    base = base.replace(RE_BACKSLASH, "/");
+  }
+  return pathNormalize(pathJoin(base, f));
+}
+
+string cleanLine(string raw) {
+  string line = raw;
+  int len = line.length;
+  if (len > 0 && line.charCodeAt(len - 1) == CHAR_CR) {
+    line = line.slice(0, len - 1);
+  }
+  if (line.indexOf("\x1b") >= 0) {
+    line = line.replace(RE_ANSI, "");
+  }
+  return line;
+}
+
+// ---- ProblemPattern, BackgroundMonitor, ProblemMatcher, MatchedProblem --------------------
+
+export class ProblemPattern {
+  Regex regexp;
+  ProblemLocationKind kind = ProblemLocationKind.Location;
+  int file = -1;
+  int location = -1;
+  int line = -1;
+  int column = -1;
+  int endLine = -1;
+  int endColumn = -1;
+  int severity = -1;
+  int code = -1;
+  int message = -1;
+  bool loop = false;
+
+  init(Regex regexp, int file = -1, int line = -1, int column = -1, int endLine = -1, int endColumn = -1, int location = -1, int severity = -1, int code = -1, int message = -1, bool loop = false, ProblemLocationKind kind = ProblemLocationKind.Location) {
+    this.regexp = regexp;
+    this.file = file;
+    this.line = line;
+    this.column = column;
+    this.endLine = endLine;
+    this.endColumn = endColumn;
+    this.location = location;
+    this.severity = severity;
+    this.code = code;
+    this.message = message;
+    this.loop = loop;
+    this.kind = kind;
+  }
+}
+
+export constructor ProblemPattern;
+
+export class BackgroundMonitor {
+  bool activeOnStart = false;
+  Regex? beginsPattern = null;
+  int beginsFileGroup = -1;
+  Regex? endsPattern = null;
+  int endsFileGroup = -1;
+
+  init(bool activeOnStart, Regex? beginsPattern, Regex? endsPattern, int beginsFileGroup = -1, int endsFileGroup = -1) {
+    this.activeOnStart = activeOnStart;
+    this.beginsPattern = beginsPattern;
+    this.endsPattern = endsPattern;
+    this.beginsFileGroup = beginsFileGroup;
+    this.endsFileGroup = endsFileGroup;
+  }
+}
+
+export constructor BackgroundMonitor;
+
+export class ProblemMatcher {
+  string name;
+  string owner;
+  string source;
+  ProblemSeverity defaultSeverity;
+  FileLocationKind fileLocation;
+  string filePrefix;
+  ApplyToKind applyTo;
+  ProblemPattern[] patterns;
+  BackgroundMonitor? background = null;
+
+  init(string name, string owner, string source, ProblemSeverity defaultSeverity, FileLocationKind fileLocation, string filePrefix, ProblemPattern[] patterns, ApplyToKind applyTo = ApplyToKind.AllDocuments, BackgroundMonitor? background = null) {
+    this.name = name;
+    this.owner = owner;
+    this.source = source;
+    this.defaultSeverity = defaultSeverity;
+    this.fileLocation = fileLocation;
+    this.filePrefix = filePrefix;
+    this.patterns = patterns;
+    this.applyTo = applyTo;
+    this.background = background;
+  }
+
+  ProblemMatcher cloneWithPrefix(string resolvedPrefix) {
+    return new ProblemMatcher(
+      this.name,
+      this.owner,
+      this.source,
+      this.defaultSeverity,
+      this.fileLocation,
+      resolvedPrefix,
+      this.patterns,
+      this.applyTo,
+      this.background
+    );
+  }
+}
+
+export constructor ProblemMatcher;
+
+export class MatchedProblem {
+  string file;
+  int line;
+  int column;
+  int endLine;
+  int endColumn;
+  ProblemSeverity severity;
+  string code;
+  string message;
+  string owner;
+  string source;
+
+  init(string file, int line, int column, int endLine, int endColumn, ProblemSeverity severity, string code, string message, string owner, string source = "") {
+    this.file = file;
+    this.line = line;
+    this.column = column;
+    this.endLine = endLine;
+    this.endColumn = endColumn;
+    this.severity = severity;
+    this.code = code;
+    this.message = message;
+    this.owner = owner;
+    this.source = source;
+  }
+}
+
+export constructor MatchedProblem;
+
+// ---- Built-in problem pattern & matcher registries ----------------------------------------
+
+// Hoisted compiled regexes for all built-in matchers.
+Regex RE_TSC = new Regex("^([^\\s].*)[\\(:](\\d+)[,:](\\d+)(?:\\):\\s+|\\s+-\\s+)(error|warning|info)\\s+(TS\\d+)\\s*:\\s*(.*)$", "");
+Regex RE_TSC_WATCH_BEGIN = new Regex("^\\s*(?:message TS6032:|\\[?\\D*.{1,2}[:.].{1,2}[:.].{1,2}\\D*(?:\\]| -))\\s+(?:Starting compilation in watch mode|File change detected\\. Starting incremental compilation)\\.\\.\\.", "");
+Regex RE_TSC_WATCH_END = new Regex("^\\s*(?:message TS6042:|\\[?\\D*.{1,2}[:.].{1,2}[:.].{1,2}\\D*(?:\\]| -))\\s+(?:Compilation complete\\.|Found \\d+ errors?\\.) Watching for file changes\\.", "");
+Regex RE_GCC = new Regex("^([^\\s].*?):(\\d+):(?:(\\d+):)?\\s+(?:fatal\\s+)?(error|warning|note):\\s*(.*)$", "");
+Regex RE_ESLINT_COMPACT = new Regex("^(.+):\\s+line\\s+(\\d+),\\s+col\\s+(\\d+),\\s+(Error|Warning|Info)\\s+-\\s+(.+?)(?:\\s+\\(([^)]+)\\))?$", "");
+Regex RE_ESLINT_STYLISH_FILE = new Regex("^([^\\s].*)$", "");
+Regex RE_ESLINT_STYLISH_PROBLEM = new Regex("^\\s+(\\d+):(\\d+)\\s+(error|warning|info)\\s+(.+?)(?:\\s\\s+(.*))?$", "");
+Regex RE_RUSTC_HEAD = new Regex("^(error|warning|note|help)(?:\\[([^\\]]+)\\])?:\\s+(.*)$", "");
+Regex RE_RUSTC_LOC = new Regex("^\\s*-->\\s+(.+):(\\d+):(\\d+)\\s*$", "");
+Regex RE_GO = new Regex("^([^:]*: )?((.:)?[^:]*):(\\d+)(:(\\d+))?: (.*)$", "");
+Regex RE_LILSCRIPT = new Regex("^([^\\s].*?):(\\d+)(?::(\\d+))?:\\s+(error|warning|info|note)(?:\\s+\\[([A-Za-z0-9_-]+)\\])?:\\s*(.*)$", "");
+Regex RE_MSCOMPILE = new Regex("^\\s*(?:\\s*\\d+>)?(\\S.*?)(?:\\((\\d+|\\d+,\\d+|\\d+,\\d+,\\d+,\\d+)\\))?\\s*:\\s+(?:(\\S+)\\s+)?((?:fatal +)?error|warning|info)\\s+(\\w+\\d+)?\\s*:\\s*(.*)$", "");
+Regex RE_JSHINT = new Regex("^(.*):\\s+line\\s+(\\d+),\\s+col\\s+(\\d+),\\s(.+?)(?:\\s+\\((\\w)(\\d+)\\))?$", "");
+
+Map<string, ProblemPattern[]> patternRegistry = new Map();
+Map<string, ProblemMatcher> matcherRegistry = new Map();
+bool builtinsInitialized = false;
+
+string normalizeMatcherName(string raw) {
+  string t = raw.trim();
+  if (t.startsWith("$")) {
+    return t.slice(1);
+  }
+  return t;
+}
+
+void ensureBuiltins() {
+  if (builtinsInitialized) {
+    return;
+  }
+  builtinsInitialized = true;
+
+  // $tsc
+  ProblemPattern[] tscPatterns = [new ProblemPattern(RE_TSC, 1, 2, 3, -1, -1, -1, 4, 5, 6, false)];
+  patternRegistry.set("tsc", tscPatterns);
+  matcherRegistry.set("tsc", new ProblemMatcher("tsc", "typescript", "ts", ProblemSeverity.Error, FileLocationKind.Relative, "${cwd}", tscPatterns, ApplyToKind.AllDocuments));
+
+  // $tsc-watch
+  BackgroundMonitor tscWatchBg = new BackgroundMonitor(true, RE_TSC_WATCH_BEGIN, RE_TSC_WATCH_END);
+  matcherRegistry.set("tsc-watch", new ProblemMatcher("tsc-watch", "typescript", "ts", ProblemSeverity.Error, FileLocationKind.Relative, "${cwd}", tscPatterns, ApplyToKind.AllDocuments, tscWatchBg));
+
+  // $gcc
+  ProblemPattern[] gccPatterns = [new ProblemPattern(RE_GCC, 1, 2, 3, -1, -1, -1, 4, -1, 5, false)];
+  patternRegistry.set("gcc", gccPatterns);
+  matcherRegistry.set("gcc", new ProblemMatcher("gcc", "gcc", "gcc", ProblemSeverity.Error, FileLocationKind.AutoDetect, "${workspaceFolder}", gccPatterns));
+
+  // $eslint-compact
+  ProblemPattern[] eslintCompactPatterns = [new ProblemPattern(RE_ESLINT_COMPACT, 1, 2, 3, -1, -1, -1, 4, 6, 5, false)];
+  patternRegistry.set("eslint-compact", eslintCompactPatterns);
+  matcherRegistry.set("eslint-compact", new ProblemMatcher("eslint-compact", "eslint", "eslint", ProblemSeverity.Error, FileLocationKind.AutoDetect, "${workspaceFolder}", eslintCompactPatterns));
+
+  // $eslint-stylish (multi-line, looping on problem lines)
+  ProblemPattern[] eslintStylishPatterns = [
+    new ProblemPattern(RE_ESLINT_STYLISH_FILE, 1),
+    new ProblemPattern(RE_ESLINT_STYLISH_PROBLEM, -1, 1, 2, -1, -1, -1, 3, 5, 4, true)
+  ];
+  patternRegistry.set("eslint-stylish", eslintStylishPatterns);
+  matcherRegistry.set("eslint-stylish", new ProblemMatcher("eslint-stylish", "eslint", "eslint", ProblemSeverity.Error, FileLocationKind.AutoDetect, "${workspaceFolder}", eslintStylishPatterns));
+
+  // $rustc (multi-line: diagnostic header + `  --> file:line:col`)
+  ProblemPattern[] rustcPatterns = [
+    new ProblemPattern(RE_RUSTC_HEAD, -1, -1, -1, -1, -1, -1, 1, 2, 3, false),
+    new ProblemPattern(RE_RUSTC_LOC, 1, 2, 3, -1, -1, -1, -1, -1, -1, false)
+  ];
+  patternRegistry.set("rustc", rustcPatterns);
+  matcherRegistry.set("rustc", new ProblemMatcher("rustc", "rustc", "rustc", ProblemSeverity.Error, FileLocationKind.Relative, "${workspaceFolder}", rustcPatterns));
+
+  // $go
+  ProblemPattern[] goPatterns = [new ProblemPattern(RE_GO, 2, 4, 6, -1, -1, -1, -1, -1, 7, false)];
+  patternRegistry.set("go", goPatterns);
+  matcherRegistry.set("go", new ProblemMatcher("go", "go", "go", ProblemSeverity.Error, FileLocationKind.Relative, "${workspaceFolder}", goPatterns));
+
+  // $lilscript
+  ProblemPattern[] lilPatterns = [new ProblemPattern(RE_LILSCRIPT, 1, 2, 3, -1, -1, -1, 4, 5, 6, false)];
+  patternRegistry.set("lilscript", lilPatterns);
+  matcherRegistry.set("lilscript", new ProblemMatcher("lilscript", "lilscript", "lilscript", ProblemSeverity.Error, FileLocationKind.Relative, "${workspaceFolder}", lilPatterns));
+
+  // $msCompile
+  ProblemPattern[] msPatterns = [new ProblemPattern(RE_MSCOMPILE, 1, -1, -1, -1, -1, 2, 4, 5, 6, false)];
+  patternRegistry.set("msCompile", msPatterns);
+  matcherRegistry.set("msCompile", new ProblemMatcher("msCompile", "msCompile", "cpp", ProblemSeverity.Error, FileLocationKind.Absolute, "", msPatterns));
+
+  // $jshint
+  ProblemPattern[] jshintPatterns = [new ProblemPattern(RE_JSHINT, 1, 2, 3, -1, -1, -1, 5, 6, 4, false)];
+  patternRegistry.set("jshint", jshintPatterns);
+  matcherRegistry.set("jshint", new ProblemMatcher("jshint", "jshint", "jshint", ProblemSeverity.Error, FileLocationKind.Absolute, "", jshintPatterns));
+}
+
+export ProblemMatcher? getProblemMatcher(string name) {
+  ensureBuiltins();
+  return matcherRegistry.get(normalizeMatcherName(name));
+}
+
+export void registerProblemMatcher(ProblemMatcher matcher) {
+  ensureBuiltins();
+  matcherRegistry.set(normalizeMatcherName(matcher.name), matcher);
+}
+
+export string[] registeredProblemMatcherNames() {
+  ensureBuiltins();
+  string[] names = [];
+  for (string k, ProblemMatcher m of matcherRegistry) {
+    names.push("$" + k);
+  }
+  return names;
+}
+
+// ---- JSON problem matcher parser (for .vscode/tasks.json custom definitions) --------------
+
+int readOptionalInt(JsValue obj, string key, int fallback) {
+  JsValue v = obj[key];
+  if (v is float) {
+    return v as JsValue as int;
+  }
+  return fallback;
+}
+
+Regex? compileRegexSafe(string source) {
+  if (source.length == 0) {
+    return null;
+  }
+  try {
+    return new Regex(source, "");
+  } catch (auto e) {
+    return null;
+  }
+}
+
+ProblemPattern? parseSinglePatternJson(JsValue obj, bool applyDefaults) {
+  if (!obj.truthy() || typeof obj != "object") {
+    return null;
+  }
+  JsValue reVal = obj.regexp;
+  if (!(reVal is string)) {
+    return null;
+  }
+  Regex? re = compileRegexSafe(reVal);
+  if (re == null) {
+    return null;
+  }
+  Regex compiled = re;
+
+  ProblemLocationKind kind = ProblemLocationKind.Location;
+  JsValue kindVal = obj.kind;
+  if (kindVal is string) {
+    kind = parseProblemLocationKind(kindVal);
+  }
+
+  int file = readOptionalInt(obj, "file", -1);
+  int location = readOptionalInt(obj, "location", -1);
+  int line = readOptionalInt(obj, "line", -1);
+  int column = readOptionalInt(obj, "column", -1);
+  int endLine = readOptionalInt(obj, "endLine", -1);
+  int endColumn = readOptionalInt(obj, "endColumn", -1);
+  int severity = readOptionalInt(obj, "severity", -1);
+  int code = readOptionalInt(obj, "code", -1);
+  int message = readOptionalInt(obj, "message", -1);
+  bool loop = obj.loop.truthy();
+
+  if (applyDefaults) {
+    if (location >= 0 || kind == ProblemLocationKind.File) {
+      if (file < 0) { file = 1; }
+      if (message < 0) { message = 0; }
+    } else {
+      if (file < 0) { file = 1; }
+      if (line < 0) { line = 2; }
+      if (column < 0) { column = 3; }
+      if (message < 0) { message = 0; }
+    }
+  }
+
+  return new ProblemPattern(compiled, file, line, column, endLine, endColumn, location, severity, code, message, loop, kind);
+}
+
+ProblemPattern[]? parsePatternFieldJson(JsValue raw) {
+  if (!raw.truthy()) {
+    return null;
+  }
+  if (raw is string) {
+    ensureBuiltins();
+    ProblemPattern[]? named = patternRegistry.get(normalizeMatcherName(raw));
+    return named;
+  }
+  if (raw.isArray()) {
+    int n = raw.length as JsValue as int;
+    ProblemPattern[] list = [];
+    for (int i = 0; i < n; i++) {
+      ProblemPattern? p = parseSinglePatternJson(raw[i], false);
+      if (p == null) {
+        return null;
+      }
+      ProblemPattern pat = p;
+      if (i < n - 1) {
+        pat.loop = false;
+      }
+      list.push(pat);
+    }
+    return if (list.length > 0) { list } else { null };
+  }
+  ProblemPattern? single = parseSinglePatternJson(raw, true);
+  if (single == null) {
+    return null;
+  }
+  ProblemPattern sp = single;
+  return [sp];
+}
+
+BackgroundMonitor? parseBackgroundJson(JsValue raw) {
+  if (!raw.truthy() || typeof raw != "object") {
+    return null;
+  }
+  bool activeOnStart = raw.activeOnStart.truthy();
+  Regex? beginsRe = null;
+  int beginsFile = -1;
+  JsValue bp = raw.beginsPattern;
+  if (bp is string) {
+    beginsRe = compileRegexSafe(bp);
+  } else if (bp.truthy() && typeof bp == "object" && bp.regexp is string) {
+    beginsRe = compileRegexSafe(bp.regexp as string);
+    beginsFile = readOptionalInt(bp, "file", -1);
+  }
+  Regex? endsRe = null;
+  int endsFile = -1;
+  JsValue ep = raw.endsPattern;
+  if (ep is string) {
+    endsRe = compileRegexSafe(ep);
+  } else if (ep.truthy() && typeof ep == "object" && ep.regexp is string) {
+    endsRe = compileRegexSafe(ep.regexp as string);
+    endsFile = readOptionalInt(ep, "file", -1);
+  }
+  if (beginsRe == null && endsRe == null) {
+    return null;
+  }
+  return new BackgroundMonitor(activeOnStart, beginsRe, endsRe, beginsFile, endsFile);
+}
+
+export ProblemMatcher? parseProblemMatcherFromJson(JsValue raw, string cwd, VariableContext? varCtx = null) {
+  ensureBuiltins();
+  if (!raw.truthy()) {
+    return null;
+  }
+  if (raw is string) {
+    ProblemMatcher? found = getProblemMatcher(raw);
+    if (found == null) {
+      return null;
+    }
+    ProblemMatcher m = found;
+    string prefix = if (m.filePrefix.length > 0) { resolveVariables(m.filePrefix, varCtx) } else { cwd };
+    return m.cloneWithPrefix(prefix);
+  }
+  if (typeof raw != "object") {
+    return null;
+  }
+
+  // Optional base matcher inheritance
+  string name = if (raw.name is string) { raw.name as string } else { "" };
+  string owner = "external";
+  string source = "";
+  ProblemSeverity severity = ProblemSeverity.Error;
+  FileLocationKind fileLocation = FileLocationKind.Relative;
+  string filePrefix = cwd;
+  ApplyToKind applyTo = ApplyToKind.AllDocuments;
+  ProblemPattern[]? patterns = null;
+  BackgroundMonitor? background = null;
+
+  JsValue baseVal = raw.base;
+  if (baseVal is string) {
+    ProblemMatcher? baseMatcher = getProblemMatcher(baseVal);
+    if (baseMatcher != null) {
+      ProblemMatcher bm = baseMatcher;
+      owner = bm.owner;
+      source = bm.source;
+      severity = bm.defaultSeverity;
+      fileLocation = bm.fileLocation;
+      filePrefix = if (bm.filePrefix.length > 0) { resolveVariables(bm.filePrefix, varCtx) } else { cwd };
+      applyTo = bm.applyTo;
+      patterns = bm.patterns;
+      background = bm.background;
+    }
+  }
+
+  if (raw.owner is string) {
+    owner = raw.owner as string;
+  }
+  if (raw.source is string) {
+    source = raw.source as string;
+  }
+  if (raw.severity is string) {
+    severity = parseSeverityValue(raw.severity as string, severity);
+  }
+  if (raw.applyTo is string) {
+    applyTo = parseApplyToKind(raw.applyTo as string);
+  }
+
+  JsValue fl = raw.fileLocation;
+  if (fl is string) {
+    fileLocation = parseFileLocationKind(fl);
+    filePrefix = cwd;
+  } else if (fl.truthy() && fl.isArray()) {
+    int flLen = fl.length as JsValue as int;
+    if (flLen >= 1 && fl[0] is string) {
+      fileLocation = parseFileLocationKind(fl[0] as string);
+      if (flLen >= 2 && fl[1] is string) {
+        filePrefix = resolveVariables(fl[1] as string, varCtx);
+      } else {
+        filePrefix = cwd;
+      }
+    }
+  }
+
+  if (raw.pattern.truthy()) {
+    ProblemPattern[]? parsedPat = parsePatternFieldJson(raw.pattern);
+    if (parsedPat != null) {
+      patterns = parsedPat;
+    }
+  }
+
+  if (raw.background.truthy()) {
+    background = parseBackgroundJson(raw.background);
+  } else if (raw.watching.truthy()) {
+    background = parseBackgroundJson(raw.watching);
+  }
+
+  if (patterns == null) {
+    return null;
+  }
+  ProblemPattern[] finalPatterns = patterns;
+  if (finalPatterns.length == 0) {
+    return null;
+  }
+  return new ProblemMatcher(name, owner, source, severity, fileLocation, filePrefix, finalPatterns, applyTo, background);
+}
+
+export ProblemMatcher[] parseProblemMatchersFromJson(JsValue raw, string cwd, VariableContext? varCtx = null) {
+  ProblemMatcher[] out = [];
+  if (!raw.truthy()) {
+    return out;
+  }
+  if (raw.isArray()) {
+    int n = raw.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      ProblemMatcher? pm = parseProblemMatcherFromJson(raw[i], cwd, varCtx);
+      if (pm != null) {
+        out.push(pm);
+      }
+    }
+    return out;
+  }
+  ProblemMatcher? single = parseProblemMatcherFromJson(raw, cwd, varCtx);
+  if (single != null) {
+    out.push(single);
+  }
+  return out;
+}
+
+// ---- Flat extraction & LineMatcher runners ------------------------------------------------
+
+string groupString(JsValue hit, int hitLen, int groupIdx, bool trimVal) {
+  if (groupIdx < 0 || groupIdx >= hitLen) {
+    return "";
+  }
+  JsValue v = hit[groupIdx];
+  if (!(v is string)) {
+    return "";
+  }
+  string s = v;
+  return if (trimVal) { s.trim() } else { s };
+}
+
+class ProblemDataBuf {
+  ProblemLocationKind kind = ProblemLocationKind.Location;
+  string file = "";
+  string location = "";
+  string line = "";
+  string column = "";
+  string endLine = "";
+  string endColumn = "";
+  string severity = "";
+  string code = "";
+  string message = "";
+
+  void reset(ProblemLocationKind kind) {
+    this.kind = kind;
+    this.file = "";
+    this.location = "";
+    this.line = "";
+    this.column = "";
+    this.endLine = "";
+    this.endColumn = "";
+    this.severity = "";
+    this.code = "";
+    this.message = "";
+  }
+
+  void copyFrom(ProblemDataBuf other) {
+    this.kind = other.kind;
+    this.file = other.file;
+    this.location = other.location;
+    this.line = other.line;
+    this.column = other.column;
+    this.endLine = other.endLine;
+    this.endColumn = other.endColumn;
+    this.severity = other.severity;
+    this.code = other.code;
+    this.message = other.message;
+  }
+
+  void fill(ProblemPattern pat, JsValue hit) {
+    int hitLen = hit.length as JsValue as int;
+    if (this.file.length == 0 && pat.file >= 0) {
+      this.file = groupString(hit, hitLen, pat.file, true);
+    }
+    if (pat.message >= 0) {
+      string msg = groupString(hit, hitLen, pat.message, true);
+      if (msg.length > 0) {
+        if (this.message.length == 0) {
+          this.message = msg;
+        } else {
+          this.message = this.message + "\n" + msg;
+        }
+      }
+    }
+    if (this.code.length == 0 && pat.code >= 0) {
+      this.code = groupString(hit, hitLen, pat.code, true);
+    }
+    if (this.severity.length == 0 && pat.severity >= 0) {
+      this.severity = groupString(hit, hitLen, pat.severity, true);
+    }
+    if (this.location.length == 0 && pat.location >= 0) {
+      this.location = groupString(hit, hitLen, pat.location, true);
+    }
+    if (this.line.length == 0 && pat.line >= 0) {
+      this.line = groupString(hit, hitLen, pat.line, false);
+    }
+    if (this.column.length == 0 && pat.column >= 0) {
+      this.column = groupString(hit, hitLen, pat.column, false);
+    }
+    if (this.endLine.length == 0 && pat.endLine >= 0) {
+      this.endLine = groupString(hit, hitLen, pat.endLine, false);
+    }
+    if (this.endColumn.length == 0 && pat.endColumn >= 0) {
+      this.endColumn = groupString(hit, hitLen, pat.endColumn, false);
+    }
+  }
+}
+
+MatchedProblem? buildMatchedProblem(ProblemDataBuf d, ProblemMatcher matcher, string cwd) {
+  if (d.file.length == 0 || d.message.length == 0) {
+    return null;
+  }
+  int startLine = 0;
+  int startCol = 1;
+  int endLine = 0;
+  int endCol = MAX_END_COL;
+
+  if (d.kind == ProblemLocationKind.File) {
+    startLine = 0;
+    startCol = 0;
+    endLine = 0;
+    endCol = 0;
+  } else if (d.location.length > 0) {
+    // Parse `line`, `line,col`, or `startLine,startCol,endLine,endCol` without regexes.
+    string loc = d.location;
+    int c1 = loc.indexOf(",");
+    if (c1 < 0) {
+      startLine = parsePositiveInt(loc);
+      if (startLine <= 0) {
+        return null;
+      }
+      startCol = 1;
+      endLine = startLine;
+      endCol = MAX_END_COL;
+    } else {
+      startLine = parsePositiveInt(loc.slice(0, c1));
+      if (startLine <= 0) {
+        return null;
+      }
+      int c2 = loc.indexOf(",", c1 + 1);
+      if (c2 < 0) {
+        startCol = parsePositiveInt(loc.slice(c1 + 1));
+        if (startCol <= 0) { startCol = 1; }
+        endLine = startLine;
+        endCol = startCol;
+      } else {
+        startCol = parsePositiveInt(loc.slice(c1 + 1, c2));
+        if (startCol <= 0) { startCol = 1; }
+        int c3 = loc.indexOf(",", c2 + 1);
+        if (c3 >= 0) {
+          endLine = parsePositiveInt(loc.slice(c2 + 1, c3));
+          endCol = parsePositiveInt(loc.slice(c3 + 1));
+          if (endLine <= 0) { endLine = startLine; }
+          if (endCol <= 0) { endCol = startCol; }
+        } else {
+          endLine = startLine;
+          endCol = startCol;
+        }
+      }
+    }
+  } else if (d.line.length > 0) {
+    startLine = parsePositiveInt(d.line);
+    if (startLine <= 0) {
+      return null;
+    }
+    if (d.column.length > 0) {
+      startCol = parsePositiveInt(d.column);
+      if (startCol <= 0) { startCol = 1; }
+      if (d.endColumn.length > 0) {
+        endLine = if (d.endLine.length > 0) { parsePositiveInt(d.endLine) } else { startLine };
+        if (endLine <= 0) { endLine = startLine; }
+        endCol = parsePositiveInt(d.endColumn);
+        if (endCol <= 0) { endCol = startCol; }
+      } else {
+        endLine = startLine;
+        endCol = startCol;
+      }
+    } else {
+      startCol = 1;
+      endLine = startLine;
+      endCol = MAX_END_COL;
+    }
+  } else {
+    // Location kind with file+message but no line -> fall back to whole-file diagnostic like upstream SingleLineMatcher
+    startLine = 1;
+    startCol = 1;
+    endLine = 1;
+    endCol = MAX_END_COL;
+  }
+
+  ProblemSeverity sev = if (d.severity.length > 0) {
+    parseSeverityValue(d.severity, matcher.defaultSeverity)
+  } else {
+    matcher.defaultSeverity
+  };
+
+  string resolvedFile = resolveFilePath(d.file, matcher.fileLocation, matcher.filePrefix, cwd);
+  return new MatchedProblem(
+    resolvedFile,
+    startLine,
+    startCol,
+    endLine,
+    endCol,
+    sev,
+    d.code,
+    d.message,
+    matcher.owner,
+    matcher.source
+  );
+}
+
+// Fast direct single-line execution (zero ProblemDataBuf or array overhead).
+MatchedProblem? execSingleLineFast(ProblemMatcher matcher, ProblemPattern pat, string line, string cwd) {
+  JsValue hit = pat.regexp.exec(line) as JsValue;
+  if (!hit.truthy()) {
+    return null;
+  }
+  int hitLen = hit.length as JsValue as int;
+  string file = groupString(hit, hitLen, pat.file, true);
+  string message = groupString(hit, hitLen, pat.message, true);
+  if (file.length == 0 || message.length == 0) {
+    return null;
+  }
+
+  int startLine = 0;
+  int startCol = 1;
+  int endLine = 0;
+  int endCol = MAX_END_COL;
+
+  if (pat.kind == ProblemLocationKind.File) {
+    startLine = 0;
+    startCol = 0;
+    endLine = 0;
+    endCol = 0;
+  } else if (pat.location >= 0) {
+    string loc = groupString(hit, hitLen, pat.location, true);
+    if (loc.length == 0) {
+      return null;
+    }
+    int c1 = loc.indexOf(",");
+    if (c1 < 0) {
+      startLine = parsePositiveInt(loc);
+      if (startLine <= 0) { return null; }
+      startCol = 1;
+      endLine = startLine;
+      endCol = MAX_END_COL;
+    } else {
+      startLine = parsePositiveInt(loc.slice(0, c1));
+      if (startLine <= 0) { return null; }
+      int c2 = loc.indexOf(",", c1 + 1);
+      if (c2 < 0) {
+        startCol = parsePositiveInt(loc.slice(c1 + 1));
+        if (startCol <= 0) { startCol = 1; }
+        endLine = startLine;
+        endCol = startCol;
+      } else {
+        startCol = parsePositiveInt(loc.slice(c1 + 1, c2));
+        if (startCol <= 0) { startCol = 1; }
+        int c3 = loc.indexOf(",", c2 + 1);
+        if (c3 >= 0) {
+          endLine = parsePositiveInt(loc.slice(c2 + 1, c3));
+          endCol = parsePositiveInt(loc.slice(c3 + 1));
+          if (endLine <= 0) { endLine = startLine; }
+          if (endCol <= 0) { endCol = startCol; }
+        } else {
+          endLine = startLine;
+          endCol = startCol;
+        }
+      }
+    }
+  } else if (pat.line >= 0) {
+    string lineStr = groupString(hit, hitLen, pat.line, false);
+    if (lineStr.length == 0) {
+      return null;
+    }
+    startLine = parsePositiveInt(lineStr);
+    if (startLine <= 0) {
+      return null;
+    }
+    if (pat.column >= 0) {
+      string colStr = groupString(hit, hitLen, pat.column, false);
+      if (colStr.length > 0) {
+        startCol = parsePositiveInt(colStr);
+        if (startCol <= 0) { startCol = 1; }
+        if (pat.endColumn >= 0) {
+          string endColStr = groupString(hit, hitLen, pat.endColumn, false);
+          if (endColStr.length > 0) {
+            string endLineStr = if (pat.endLine >= 0) { groupString(hit, hitLen, pat.endLine, false) } else { "" };
+            endLine = if (endLineStr.length > 0) { parsePositiveInt(endLineStr) } else { startLine };
+            if (endLine <= 0) { endLine = startLine; }
+            endCol = parsePositiveInt(endColStr);
+            if (endCol <= 0) { endCol = startCol; }
+          } else {
+            endLine = startLine;
+            endCol = startCol;
+          }
+        } else {
+          endLine = startLine;
+          endCol = startCol;
+        }
+      } else {
+        startCol = 1;
+        endLine = startLine;
+        endCol = MAX_END_COL;
+      }
+    } else {
+      startCol = 1;
+      endLine = startLine;
+      endCol = MAX_END_COL;
+    }
+  } else {
+    startLine = 1;
+    startCol = 1;
+    endLine = 1;
+    endCol = MAX_END_COL;
+  }
+
+  ProblemSeverity sev = matcher.defaultSeverity;
+  if (pat.severity >= 0) {
+    string sevStr = groupString(hit, hitLen, pat.severity, true);
+    if (sevStr.length > 0) {
+      sev = parseSeverityValue(sevStr, sev);
+    }
+  }
+  string code = if (pat.code >= 0) { groupString(hit, hitLen, pat.code, true) } else { "" };
+  string resolvedFile = resolveFilePath(file, matcher.fileLocation, matcher.filePrefix, cwd);
+
+  return new MatchedProblem(
+    resolvedFile,
+    startLine,
+    startCol,
+    endLine,
+    endCol,
+    sev,
+    code,
+    message,
+    matcher.owner,
+    matcher.source
+  );
+}
+
+class LineMatcherRunner {
+  ProblemMatcher matcher;
+  int matchLength;
+  bool loops;
+  bool backgroundActive = false;
+  ProblemDataBuf baseData = new ProblemDataBuf();
+  ProblemDataBuf workData = new ProblemDataBuf();
+
+  init(ProblemMatcher matcher) {
+    this.matcher = matcher;
+    this.matchLength = matcher.patterns.length;
+    this.loops = this.matchLength > 0 && matcher.patterns[this.matchLength - 1].loop;
+    BackgroundMonitor? bg = matcher.background;
+    if (bg != null) {
+      BackgroundMonitor mon = bg;
+      this.backgroundActive = mon.activeOnStart;
+    }
+  }
+
+  MatchedProblem? handleWindow(string[] buffer, int startIndex, string cwd) {
+    ProblemPattern[] pats = this.matcher.patterns;
+    int patCount = pats.length;
+    if (patCount == 1) {
+      return execSingleLineFast(this.matcher, pats[0], buffer[startIndex], cwd);
+    }
+    this.baseData.reset(pats[0].kind);
+    for (int i = 0; i < patCount; i++) {
+      ProblemPattern pat = pats[i];
+      JsValue hit = pat.regexp.exec(buffer[startIndex + i]) as JsValue;
+      if (!hit.truthy()) {
+        return null;
+      }
+      if (pat.loop && i == patCount - 1) {
+        this.workData.copyFrom(this.baseData);
+        this.workData.fill(pat, hit);
+        return buildMatchedProblem(this.workData, this.matcher, cwd);
+      }
+      this.baseData.fill(pat, hit);
+    }
+    return buildMatchedProblem(this.baseData, this.matcher, cwd);
+  }
+
+  MatchedProblem? nextLoopLine(string line, string cwd) {
+    if (!this.loops) {
+      return null;
+    }
+    ProblemPattern lastPat = this.matcher.patterns[this.matchLength - 1];
+    JsValue hit = lastPat.regexp.exec(line) as JsValue;
+    if (!hit.truthy()) {
+      return null;
+    }
+    this.workData.copyFrom(this.baseData);
+    this.workData.fill(lastPat, hit);
+    return buildMatchedProblem(this.workData, this.matcher, cwd);
+  }
+}
+
+// ---- ProblemCollector: stateful line & chunk processor ------------------------------------
+
+export class ProblemCollector {
+  ProblemMatcher[] matchers;
+  string cwd;
+  LineMatcherRunner[] runners = [];
+  int maxBufferLen = 1;
+  string[] buffer = [];
+  LineMatcherRunner? activeLoop = null;
+  string pendingChunk = "";
+  MatchedProblem[] problems = [];
+  bool hasBackground = false;
+  bool fastSingleMode = false;
+  ProblemMatcher? fastMatcher = null;
+  ProblemPattern? fastPattern = null;
+  (func(string)->void)? onBackgroundBegin = null;
+  (func(string)->void)? onBackgroundEnd = null;
+
+  init(ProblemMatcher[] matchers, string cwd) {
+    this.matchers = matchers;
+    this.cwd = cwd;
+    for (int i = 0; i < matchers.length; i++) {
+      ProblemMatcher m = matchers[i];
+      if (m.patterns.length == 0) {
+        continue;
+      }
+      LineMatcherRunner r = new LineMatcherRunner(m);
+      this.runners.push(r);
+      if (r.matchLength > this.maxBufferLen) {
+        this.maxBufferLen = r.matchLength;
+      }
+      if (m.background != null) {
+        this.hasBackground = true;
+      }
+    }
+    if (this.runners.length == 1 && !this.hasBackground && this.runners[0].matchLength == 1) {
+      this.fastSingleMode = true;
+      this.fastMatcher = this.runners[0].matcher;
+      this.fastPattern = this.runners[0].matcher.patterns[0];
+    }
+  }
+
+  void clear() {
+    this.problems = [];
+    this.buffer = [];
+    this.activeLoop = null;
+    this.pendingChunk = "";
+  }
+
+  void clearOwnerProblems(string owner) {
+    MatchedProblem[] kept = [];
+    for (int i = 0; i < this.problems.length; i++) {
+      if (this.problems[i].owner != owner) {
+        kept.push(this.problems[i]);
+      }
+    }
+    this.problems = kept;
+  }
+
+  bool checkBackgroundTransition(string line) {
+    bool consumed = false;
+    for (int i = 0; i < this.runners.length; i++) {
+      LineMatcherRunner r = this.runners[i];
+      BackgroundMonitor? bgOpt = r.matcher.background;
+      if (bgOpt != null) {
+        BackgroundMonitor bg = bgOpt;
+        Regex? beginRe = bg.beginsPattern;
+        if (beginRe != null) {
+          Regex bre = beginRe;
+          JsValue bHit = bre.exec(line) as JsValue;
+          if (bHit.truthy()) {
+            r.backgroundActive = true;
+            this.activeLoop = null;
+            this.buffer = [];
+            this.clearOwnerProblems(r.matcher.owner);
+            (func(string)->void)? cb = this.onBackgroundBegin;
+            if (cb != null) {
+              func(string)->void fn = cb as JsValue as func(string)->void;
+              fn(r.matcher.owner);
+            }
+            consumed = true;
+            continue;
+          }
+        }
+        Regex? endRe = bg.endsPattern;
+        if (endRe != null) {
+          Regex ere = endRe;
+          JsValue eHit = ere.exec(line) as JsValue;
+          if (eHit.truthy()) {
+            if (r.backgroundActive) {
+              r.backgroundActive = false;
+              (func(string)->void)? cb = this.onBackgroundEnd;
+              if (cb != null) {
+                func(string)->void fn = cb as JsValue as func(string)->void;
+                fn(r.matcher.owner);
+              }
+            }
+            consumed = true;
+          }
+        }
+      }
+    }
+    return consumed;
+  }
+
+  MatchedProblem? processLine(string rawLine) {
+    if (this.runners.length == 0) {
+      return null;
+    }
+    string line = cleanLine(rawLine);
+
+    // Ultra-fast path for single-line non-background matcher (e.g. $tsc, $gcc, $go, $eslint-compact)
+    if (this.fastSingleMode) {
+      ProblemMatcher? fm = this.fastMatcher;
+      ProblemPattern? fp = this.fastPattern;
+      if (fm != null && fp != null) {
+        MatchedProblem? hit = execSingleLineFast(fm, fp, line, this.cwd);
+        if (hit != null) {
+          this.problems.push(hit);
+          return hit;
+        }
+      }
+      return null;
+    }
+
+    if (this.hasBackground && this.checkBackgroundTransition(line)) {
+      return null;
+    }
+
+    // Continue active multi-line looping matcher if one is active
+    LineMatcherRunner? looping = this.activeLoop;
+    if (looping != null) {
+      LineMatcherRunner active = looping;
+      MatchedProblem? nextHit = active.nextLoopLine(line, this.cwd);
+      if (nextHit != null) {
+        this.problems.push(nextHit);
+        return nextHit;
+      }
+      this.activeLoop = null;
+      this.buffer = [];
+    }
+
+    // Push line into sliding window buffer of capacity maxBufferLen
+    if (this.buffer.length < this.maxBufferLen) {
+      this.buffer.push(line);
+    } else {
+      int end = this.buffer.length - 1;
+      for (int i = 0; i < end; i++) {
+        this.buffer[i] = this.buffer[i + 1];
+      }
+      this.buffer[end] = line;
+    }
+
+    // Try matchers from longest window to shortest window (matching upstream AbstractProblemCollector)
+    int bufLen = this.buffer.length;
+    for (int startIndex = 0; startIndex < bufLen; startIndex++) {
+      int wantLen = bufLen - startIndex;
+      for (int rIdx = 0; rIdx < this.runners.length; rIdx++) {
+        LineMatcherRunner runner = this.runners[rIdx];
+        if (runner.matchLength != wantLen) {
+          continue;
+        }
+        MatchedProblem? hit = runner.handleWindow(this.buffer, startIndex, this.cwd);
+        if (hit != null) {
+          this.problems.push(hit);
+          this.buffer = [];
+          if (runner.loops) {
+            this.activeLoop = runner;
+          }
+          return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  // Processes arbitrary streamed stdout/stderr text chunks with line buffering.
+  MatchedProblem[] processChunk(string chunk) {
+    MatchedProblem[] newlyMatched = [];
+    if (chunk.length == 0) {
+      return newlyMatched;
+    }
+    string combined = if (this.pendingChunk.length > 0) { this.pendingChunk + chunk } else { chunk };
+    int start = 0;
+    int nl = combined.indexOf("\n", start);
+    while (nl >= 0) {
+      string line = combined.slice(start, nl);
+      MatchedProblem? p = this.processLine(line);
+      if (p != null) {
+        newlyMatched.push(p);
+      }
+      start = nl + 1;
+      nl = combined.indexOf("\n", start);
+    }
+    this.pendingChunk = combined.slice(start);
+    return newlyMatched;
+  }
+
+  MatchedProblem[] flush() {
+    MatchedProblem[] newlyMatched = [];
+    if (this.pendingChunk.length > 0) {
+      string tail = this.pendingChunk;
+      this.pendingChunk = "";
+      MatchedProblem? p = this.processLine(tail);
+      if (p != null) {
+        newlyMatched.push(p);
+      }
+    }
+    return newlyMatched;
+  }
+
+  MatchedProblem[] getProblems() {
+    return this.problems.slice(0);
+  }
+}
+
+export constructor ProblemCollector;
+
+// Pure batch helper for direct TS-vs-LilScript benchmarking.
+export MatchedProblem[] matchProblemsBatch(string matcherName, string[] lines, string cwd) {
+  ProblemMatcher? opt = getProblemMatcher(matcherName);
+  if (opt == null) {
+    return [];
+  }
+  ProblemMatcher base = opt;
+  ProblemMatcher configured = base.cloneWithPrefix(cwd);
+  ProblemCollector collector = new ProblemCollector([configured], cwd);
+  for (int i = 0; i < lines.length; i++) {
+    collector.processLine(lines[i]);
+  }
+  return collector.problems;
+}

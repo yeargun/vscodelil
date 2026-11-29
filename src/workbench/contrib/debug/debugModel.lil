@@ -1,0 +1,650 @@
+// Debug state model (vs/workbench/contrib/debug/common/debugModel.ts):
+// Pure LilScript state store with typed enums, structs/classes, JSONC launch.json
+// parsing (via jsonc-parser), variable substitution, breakpoints, watches,
+// threads/callstack, scopes/variables, REPL entries and typed emitters.
+
+import { parse } from "jsonc-parser";
+import { Emitter, Signal } from "vscode-base/src/common/event";
+import { basename, dirname, extname } from "vscode-base/src/common/strings";
+import { toStr, newObject } from "vscode-base/src/common/js";
+import { invoke } from "../../../base/host";
+import { workspace } from "../../services/workspace";
+
+// ---- Enums ---------------------------------------------------------------------------
+
+export enum DebugState {
+  Inactive,
+  Initializing,
+  Running,
+  Stopped
+}
+
+export enum BreakpointKind {
+  Line,
+  Conditional,
+  Logpoint
+}
+
+export enum OutputCategory {
+  Console,
+  Stdout,
+  Stderr,
+  Important,
+  Eval
+}
+
+export enum WatchStatus {
+  Pending,
+  Evaluated,
+  Error
+}
+
+// ---- Data models ---------------------------------------------------------------------
+
+export class SourceBreakpoint {
+  int id;
+  string path;
+  int line;
+  bool enabled = true;
+  bool verified = true;
+  string condition = "";
+  string logMessage = "";
+  BreakpointKind kind = BreakpointKind.Line;
+  init(int id, string path, int line) {
+    this.id = id;
+    this.path = path;
+    this.line = line;
+  }
+}
+
+export class StackFrame {
+  int id;
+  string name;
+  string sourcePath;
+  string sourceName;
+  int line;
+  int column;
+  int threadId;
+  init(int id, string name, string sourcePath, string sourceName, int line, int column, int threadId) {
+    this.id = id;
+    this.name = name;
+    this.sourcePath = sourcePath;
+    this.sourceName = sourceName;
+    this.line = line;
+    this.column = column;
+    this.threadId = threadId;
+  }
+}
+
+export class DebugThread {
+  int id;
+  string name;
+  bool stopped = false;
+  string stopReason = "";
+  bool expanded = true;
+  StackFrame[] frames = [];
+  init(int id, string name) {
+    this.id = id;
+    this.name = name;
+  }
+}
+
+export class DebugVariable {
+  string name;
+  string value;
+  string typeName;
+  int variablesReference;
+  bool expanded = false;
+  bool loaded = false;
+  DebugVariable[] children = [];
+  init(string name, string value, string typeName, int variablesReference) {
+    this.name = name;
+    this.value = value;
+    this.typeName = typeName;
+    this.variablesReference = variablesReference;
+  }
+}
+
+export class DebugScope {
+  string name;
+  int variablesReference;
+  bool expensive;
+  bool expanded = false;
+  bool loaded = false;
+  DebugVariable[] children = [];
+  init(string name, int variablesReference, bool expensive) {
+    this.name = name;
+    this.variablesReference = variablesReference;
+    this.expensive = expensive;
+  }
+}
+
+export class WatchExpression {
+  int id;
+  string expression;
+  string value = "not available";
+  string typeName = "";
+  int variablesReference = 0;
+  WatchStatus status = WatchStatus.Pending;
+  bool expanded = false;
+  bool loaded = false;
+  DebugVariable[] children = [];
+  init(int id, string expression) {
+    this.id = id;
+    this.expression = expression;
+  }
+}
+
+export class LaunchConfig {
+  string name;
+  string typeName;
+  string request;
+  string program;
+  string[] args;
+  string cwd;
+  bool stopOnEntry;
+  bool noDebug;
+  string runtimeExecutable;
+  string adapterCommand;
+  string[] adapterArgs;
+  JsValue env;
+  init(string name, string typeName, string request, string program) {
+    this.name = name;
+    this.typeName = typeName;
+    this.request = request;
+    this.program = program;
+    this.args = [];
+    this.cwd = "";
+    this.stopOnEntry = false;
+    this.noDebug = false;
+    this.runtimeExecutable = "";
+    this.adapterCommand = "";
+    this.adapterArgs = [];
+    this.env = newObject();
+  }
+}
+
+export class ReplEntry {
+  int id;
+  OutputCategory category;
+  string text;
+  string inputExpr;
+  string typeName;
+  int variablesReference;
+  string sourcePath;
+  int sourceLine;
+  bool isError;
+  bool isInput;
+  bool expanded = false;
+  bool loaded = false;
+  DebugVariable[] children = [];
+  init(int id, OutputCategory category, string text, string inputExpr, string typeName, int variablesReference, string sourcePath, int sourceLine, bool isError, bool isInput) {
+    this.id = id;
+    this.category = category;
+    this.text = text;
+    this.inputExpr = inputExpr;
+    this.typeName = typeName;
+    this.variablesReference = variablesReference;
+    this.sourcePath = sourcePath;
+    this.sourceLine = sourceLine;
+    this.isError = isError;
+    this.isInput = isInput;
+  }
+}
+
+// ---- launch.json JSONC parsing & variable resolution ---------------------------------
+
+JsValue JSONC_OPTS = object { allowTrailingComma: true };
+
+string strField(JsValue obj, string key, string fallback) {
+  JsValue v = obj[key];
+  if (v is string) {
+    return v;
+  }
+  return fallback;
+}
+
+string[] strArrayField(JsValue obj, string key) {
+  string[] out = [];
+  JsValue v = obj[key];
+  if (v.truthy() && v.isArray()) {
+    int n = v.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      out.push(toStr(v[i]));
+    }
+  }
+  return out;
+}
+
+export LaunchConfig[] parseLaunchJson(string raw) {
+  LaunchConfig[] out = [];
+  if (raw.trim().length == 0) {
+    return out;
+  }
+  try {
+    JsValue root = parse(raw, undefined, JSONC_OPTS);
+    if (!root.truthy() || typeof root != "object") {
+      return out;
+    }
+    JsValue list = root.configurations;
+    if (!list.truthy() || !list.isArray()) {
+      return out;
+    }
+    int n = list.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue item = list[i];
+      if (!item.truthy() || typeof item != "object") {
+        continue;
+      }
+      string name = strField(item, "name", "Configuration " + (i + 1));
+      string cfgType = strField(item, "type", "node");
+      string req = strField(item, "request", "launch");
+      string prog = strField(item, "program", "");
+      LaunchConfig cfg = new LaunchConfig(name, cfgType, req, prog);
+      cfg.args = strArrayField(item, "args");
+      cfg.cwd = strField(item, "cwd", "");
+      cfg.stopOnEntry = item.stopOnEntry.truthy();
+      cfg.noDebug = item.noDebug.truthy();
+      cfg.runtimeExecutable = strField(item, "runtimeExecutable", "");
+      cfg.adapterCommand = strField(item, "adapterCommand", "");
+      cfg.adapterArgs = strArrayField(item, "adapterArgs");
+      if (item.env.truthy() && typeof item.env == "object") {
+        cfg.env = item.env;
+      }
+      out.push(cfg);
+    }
+  } catch (auto e) {
+  }
+  return out;
+}
+
+export string substituteLaunchVars(string input, string workspaceFolder, string activeFilePath) {
+  if (input.length == 0 || input.indexOf("${") < 0) {
+    return input;
+  }
+  string s = input;
+  if (workspaceFolder.length > 0) {
+    s = s.split("${workspaceFolder}").join(workspaceFolder);
+    s = s.split("${workspaceRoot}").join(workspaceFolder);
+    s = s.split("${workspaceFolderBasename}").join(basename(workspaceFolder));
+  }
+  if (activeFilePath.length > 0) {
+    string fBase = basename(activeFilePath);
+    string fDir = dirname(activeFilePath);
+    string fExt = extname(activeFilePath);
+    string fNoExt = if (fExt.length > 0 && fBase.endsWith(fExt)) {
+      fBase.slice(0, fBase.length - fExt.length)
+    } else {
+      fBase
+    };
+    s = s.split("${file}").join(activeFilePath);
+    s = s.split("${fileBasename}").join(fBase);
+    s = s.split("${fileDirname}").join(fDir);
+    s = s.split("${fileExtname}").join(fExt);
+    s = s.split("${fileBasenameNoExtension}").join(fNoExt);
+  }
+  return s;
+}
+
+export LaunchConfig resolveLaunchConfig(LaunchConfig cfg, string workspaceFolder, string activeFilePath) {
+  string prog = substituteLaunchVars(cfg.program, workspaceFolder, activeFilePath);
+  LaunchConfig out = new LaunchConfig(cfg.name, cfg.typeName, cfg.request, prog);
+  string[] resolvedArgs = [];
+  for (string a of cfg.args) {
+    resolvedArgs.push(substituteLaunchVars(a, workspaceFolder, activeFilePath));
+  }
+  out.args = resolvedArgs;
+  string resolvedCwd = substituteLaunchVars(cfg.cwd, workspaceFolder, activeFilePath);
+  if (resolvedCwd.length == 0) {
+    if (workspaceFolder.length > 0) {
+      resolvedCwd = workspaceFolder;
+    } else if (prog.length > 0) {
+      resolvedCwd = dirname(prog);
+    } else {
+      resolvedCwd = "";
+    }
+  }
+  out.cwd = resolvedCwd;
+  out.stopOnEntry = cfg.stopOnEntry;
+  out.noDebug = cfg.noDebug;
+  out.runtimeExecutable = substituteLaunchVars(cfg.runtimeExecutable, workspaceFolder, activeFilePath);
+  out.adapterCommand = substituteLaunchVars(cfg.adapterCommand, workspaceFolder, activeFilePath);
+  string[] resolvedAdapterArgs = [];
+  for (string a of cfg.adapterArgs) {
+    resolvedAdapterArgs.push(substituteLaunchVars(a, workspaceFolder, activeFilePath));
+  }
+  out.adapterArgs = resolvedAdapterArgs;
+  out.env = cfg.env;
+  return out;
+}
+
+// ---- Emitters ------------------------------------------------------------------------
+
+export Emitter<DebugState> onDidChangeState = new Emitter();
+export Signal onDidChangeBreakpoints = new Signal();
+export Signal onDidChangeCallStack = new Signal();
+export Signal onDidChangeVariables = new Signal();
+export Signal onDidChangeWatch = new Signal();
+export Emitter<ReplEntry> onDidAddReplEntry = new Emitter();
+export Signal onDidClearRepl = new Signal();
+export Signal onDidChangeConfigs = new Signal();
+
+// ---- DebugModel singleton ------------------------------------------------------------
+
+export class DebugModel {
+  DebugState state = DebugState.Inactive;
+  string activeSessionId = "";
+  string activeSessionName = "";
+  int activeThreadId = 1;
+  string stopReason = "";
+  StackFrame? focusedFrame = null;
+  bool breakpointsActivated = true;
+  SourceBreakpoint[] breakpoints = [];
+  WatchExpression[] watches = [];
+  DebugThread[] threads = [];
+  DebugScope[] scopes = [];
+  LaunchConfig[] configs = [];
+  int selectedConfigIndex = 0;
+  ReplEntry[] replEntries = [];
+  int nextBpId = 1;
+  int nextWatchId = 1;
+  int nextReplId = 1;
+
+  void setState(DebugState next) {
+    if (this.state == next) {
+      return;
+    }
+    this.state = next;
+    onDidChangeState.fire(next);
+  }
+
+  bool isActive() {
+    return this.state != DebugState.Inactive;
+  }
+
+  // ---- Breakpoints -------------------------------------------------------------------
+
+  SourceBreakpoint? toggleBreakpoint(string path, int line) {
+    if (path.length == 0 || line <= 0) {
+      return null;
+    }
+    for (int i = 0; i < this.breakpoints.length; i++) {
+      SourceBreakpoint bp = this.breakpoints[i];
+      if (bp.path == path && bp.line == line) {
+        this.breakpoints.splice(i, 1);
+        onDidChangeBreakpoints.fire();
+        return null;
+      }
+    }
+    int id = this.nextBpId;
+    this.nextBpId = id + 1;
+    SourceBreakpoint created = new SourceBreakpoint(id, path, line);
+    this.breakpoints.push(created);
+    onDidChangeBreakpoints.fire();
+    return created;
+  }
+
+  void setBreakpointEnabled(int id, bool enabled) {
+    for (SourceBreakpoint bp of this.breakpoints) {
+      if (bp.id == id) {
+        bp.enabled = enabled;
+        onDidChangeBreakpoints.fire();
+        return;
+      }
+    }
+  }
+
+  void setBreakpointCondition(int id, string condition) {
+    for (SourceBreakpoint bp of this.breakpoints) {
+      if (bp.id == id) {
+        bp.condition = condition.trim();
+        bp.kind = if (bp.condition.length > 0) { BreakpointKind.Conditional } else { BreakpointKind.Line };
+        onDidChangeBreakpoints.fire();
+        return;
+      }
+    }
+  }
+
+  void removeBreakpoint(int id) {
+    for (int i = 0; i < this.breakpoints.length; i++) {
+      if (this.breakpoints[i].id == id) {
+        this.breakpoints.splice(i, 1);
+        onDidChangeBreakpoints.fire();
+        return;
+      }
+    }
+  }
+
+  void removeAllBreakpoints() {
+    if (this.breakpoints.length == 0) {
+      return;
+    }
+    this.breakpoints = [];
+    onDidChangeBreakpoints.fire();
+  }
+
+  void setBreakpointsActivated(bool active) {
+    if (this.breakpointsActivated == active) {
+      return;
+    }
+    this.breakpointsActivated = active;
+    onDidChangeBreakpoints.fire();
+  }
+
+  SourceBreakpoint[] breakpointsForPath(string path) {
+    SourceBreakpoint[] out = [];
+    for (SourceBreakpoint bp of this.breakpoints) {
+      if (bp.path == path) {
+        out.push(bp);
+      }
+    }
+    return out;
+  }
+
+  string[] breakpointPaths() {
+    string[] out = [];
+    for (SourceBreakpoint bp of this.breakpoints) {
+      if (!out.includes(bp.path)) {
+        out.push(bp.path);
+      }
+    }
+    return out;
+  }
+
+  void updateBreakpointsVerification(string path, bool[] verified, int[] actualLines) {
+    SourceBreakpoint[] list = [];
+    for (SourceBreakpoint bp of this.breakpoints) {
+      if (bp.path == path && bp.enabled && this.breakpointsActivated) {
+        list.push(bp);
+      }
+    }
+    bool changed = false;
+    for (int i = 0; i < list.length; i++) {
+      if (i < verified.length) {
+        if (list[i].verified != verified[i]) {
+          list[i].verified = verified[i];
+          changed = true;
+        }
+      }
+      if (i < actualLines.length && actualLines[i] > 0 && list[i].line != actualLines[i]) {
+        list[i].line = actualLines[i];
+        changed = true;
+      }
+    }
+    if (changed) {
+      onDidChangeBreakpoints.fire();
+    }
+  }
+
+  // ---- Watch expressions -------------------------------------------------------------
+
+  WatchExpression addWatch(string expression) {
+    int id = this.nextWatchId;
+    this.nextWatchId = id + 1;
+    WatchExpression w = new WatchExpression(id, expression.trim());
+    this.watches.push(w);
+    onDidChangeWatch.fire();
+    return w;
+  }
+
+  void removeWatch(int id) {
+    for (int i = 0; i < this.watches.length; i++) {
+      if (this.watches[i].id == id) {
+        this.watches.splice(i, 1);
+        onDidChangeWatch.fire();
+        return;
+      }
+    }
+  }
+
+  void removeAllWatches() {
+    if (this.watches.length == 0) {
+      return;
+    }
+    this.watches = [];
+    onDidChangeWatch.fire();
+  }
+
+  void resetWatchValues() {
+    for (WatchExpression w of this.watches) {
+      w.value = "not available";
+      w.typeName = "";
+      w.variablesReference = 0;
+      w.status = WatchStatus.Pending;
+      w.expanded = false;
+      w.loaded = false;
+      w.children = [];
+    }
+    onDidChangeWatch.fire();
+  }
+
+  // ---- Call Stack & Variables --------------------------------------------------------
+
+  void setThreads(DebugThread[] next) {
+    this.threads = next;
+    onDidChangeCallStack.fire();
+  }
+
+  void setThreadFrames(int threadId, StackFrame[] frames, bool stopped, string reason) {
+    bool found = false;
+    for (DebugThread t of this.threads) {
+      if (t.id == threadId) {
+        t.frames = frames;
+        t.stopped = stopped;
+        t.stopReason = reason;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      DebugThread t = new DebugThread(threadId, "Thread " + threadId);
+      t.frames = frames;
+      t.stopped = stopped;
+      t.stopReason = reason;
+      this.threads.push(t);
+    }
+    onDidChangeCallStack.fire();
+  }
+
+  void setFocusedFrame(StackFrame? frame) {
+    this.focusedFrame = frame;
+    onDidChangeCallStack.fire();
+  }
+
+  void setScopes(DebugScope[] next) {
+    this.scopes = next;
+    onDidChangeVariables.fire();
+  }
+
+  void clearExecutionState() {
+    this.focusedFrame = null;
+    this.scopes = [];
+    for (DebugThread t of this.threads) {
+      t.stopped = false;
+      t.stopReason = "";
+      t.frames = [];
+    }
+    onDidChangeCallStack.fire();
+    onDidChangeVariables.fire();
+  }
+
+  void resetSessionState() {
+    this.activeSessionId = "";
+    this.activeSessionName = "";
+    this.activeThreadId = 1;
+    this.stopReason = "";
+    this.focusedFrame = null;
+    this.threads = [];
+    this.scopes = [];
+    this.resetWatchValues();
+    onDidChangeCallStack.fire();
+    onDidChangeVariables.fire();
+    this.setState(DebugState.Inactive);
+  }
+
+  // ---- REPL / Debug Console ----------------------------------------------------------
+
+  ReplEntry addReplEntry(OutputCategory category, string text, string inputExpr, string typeName, int varRef, string sourcePath, int sourceLine, bool isError, bool isInput) {
+    int id = this.nextReplId;
+    this.nextReplId = id + 1;
+    ReplEntry entry = new ReplEntry(id, category, text, inputExpr, typeName, varRef, sourcePath, sourceLine, isError, isInput);
+    this.replEntries.push(entry);
+    if (this.replEntries.length > 2000) {
+      this.replEntries.splice(0, this.replEntries.length - 2000);
+    }
+    onDidAddReplEntry.fire(entry);
+    return entry;
+  }
+
+  void clearRepl() {
+    this.replEntries = [];
+    onDidClearRepl.fire();
+  }
+
+  // ---- Launch configurations ---------------------------------------------------------
+
+  void setConfigs(LaunchConfig[] next) {
+    this.configs = next;
+    if (this.selectedConfigIndex >= next.length) {
+      this.selectedConfigIndex = 0;
+    }
+    onDidChangeConfigs.fire();
+  }
+
+  LaunchConfig? selectedConfig() {
+    if (this.configs.length == 0) {
+      return null;
+    }
+    int idx = this.selectedConfigIndex;
+    if (idx < 0 || idx >= this.configs.length) {
+      idx = 0;
+    }
+    return this.configs[idx];
+  }
+
+  void selectConfig(int index) {
+    if (index >= 0 && index < this.configs.length) {
+      this.selectedConfigIndex = index;
+      onDidChangeConfigs.fire();
+    }
+  }
+
+  async bool loadLaunchConfigs() {
+    LaunchConfig[] parsed = [];
+    if (workspace.folder.length > 0) {
+      string launchPath = workspace.folder + "/.vscode/launch.json";
+      try {
+        JsValue st = await invoke("fs.stat", launchPath as JsValue);
+        if (st.truthy()) {
+          string text = (await invoke("fs.readFile", launchPath as JsValue)) as string;
+          parsed = parseLaunchJson(text);
+        }
+      } catch (auto e) {
+      }
+    }
+    this.setConfigs(parsed);
+    return parsed.length > 0;
+  }
+}
+
+export DebugModel debugModel = new DebugModel();

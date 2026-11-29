@@ -1,0 +1,711 @@
+// Live Timeline View controller (mirrors vs/workbench/contrib/timeline/browser/timelinePane.ts
+// + vs/workbench/contrib/localHistory/browser/localHistoryTimeline.ts).
+//
+// Combines Local History snapshots and Git file commit history into a unified newest-first
+// timeline with filter toggles, Pin active file, Refresh, Diff preview on click, and Local
+// History context menu actions (Compare with Current, Restore Contents, Rename, Delete).
+
+import { HTMLElement, Event, MouseEvent, KeyboardEvent, el, div, span, append, clearNode, toggleClass, asMouse, asKey, eventTarget, navigator, parseFloat, parseInt } from "vscode-base/src/browser/dom";
+import { Action } from "vscode-base/src/browser/ui/actionbar";
+import { MenuEntry, menuItem, menuSeparator, showContextMenu } from "vscode-base/src/browser/ui/contextmenu";
+import { basename, sortBy, compareStrings } from "vscode-base/src/common/strings";
+import { toStr } from "vscode-base/src/common/js";
+import { invoke } from "../../../base/host";
+import { executeCommand } from "../../../platform/commands";
+import { ViewPane } from "../../views";
+import { openDiff, DiffInput, defaultOpenOptions, activeFile, onDidActiveEditorChange } from "../../services/editorService";
+import { workspace } from "../../services/workspace";
+import { repository, Repository, onDidChangeStatus } from "../../services/scm";
+import { showInputBox, InputBoxOptions } from "../../services/quickInput";
+import { notifyWarning, notifyInfo } from "../../services/notification";
+import { LocalHistoryEntry, onDidChangeLocalHistory, listLocalHistoryEntries, compareLocalHistoryEntry, restoreLocalHistoryEntry, renameLocalHistoryEntry, deleteLocalHistoryEntry, formatLocalHistoryDate } from "../../services/localHistory";
+
+extern JsValue globalThis;
+
+export enum TimelineSource {
+  LocalHistory,
+  Git
+}
+
+class TimelineItem {
+  TimelineSource source;
+  string id;            // local history entry id or full git commit hash
+  string label;         // save source or git commit subject
+  string description;   // git author or ""
+  float timestamp;      // epoch milliseconds
+  string path;
+  string gitCwd;
+  string gitRelPath;
+  LocalHistoryEntry? historyEntry;
+  init(TimelineSource source, string id, string label, string description, float timestamp, string path) {
+    this.source = source;
+    this.id = id;
+    this.label = label;
+    this.description = description;
+    this.timestamp = timestamp;
+    this.path = path;
+    this.gitCwd = "";
+    this.gitRelPath = "";
+    this.historyEntry = null;
+  }
+}
+
+string EMPTY_TIMELINE_MSG = "The active editor cannot provide timeline information.";
+int ROW_HEIGHT = 22;
+int timelineListSeq = 2000;
+
+string timelineListStyle(string listId) {
+  string l = ".monaco-list." + listId;
+  return l + " .monaco-list-rows { background: var(--vscode-sideBar-background); }\n"
+    + l + ":focus .monaco-list-row.focused { background-color: var(--vscode-list-focusBackground); color: var(--vscode-list-focusForeground); }\n"
+    + l + ":focus .monaco-list-row.selected { background-color: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }\n"
+    + l + ":focus .monaco-list-row.selected .codicon { color: var(--vscode-list-activeSelectionIconForeground); }\n"
+    + l + " .monaco-list-row.focused { background-color: var(--vscode-list-inactiveFocusBackground); }\n"
+    + l + " .monaco-list-row.selected { background-color: var(--vscode-list-inactiveSelectionBackground); color: var(--vscode-list-inactiveSelectionForeground); }\n"
+    + l + ":not(.drop-target):not(.dragging) .monaco-list-row:hover:not(.selected):not(.focused) { background-color: var(--vscode-list-hoverBackground); color: var(--vscode-list-hoverForeground); }\n"
+    + l + ":focus .monaco-list-row.focused.selected { outline: 1px solid var(--vscode-list-focusAndSelectionOutline, var(--vscode-contrastActiveBorder, var(--vscode-list-focusOutline))); outline-offset: -1px; }\n"
+    + l + ":focus .monaco-list-row.focused { outline: 1px solid var(--vscode-list-focusOutline); outline-offset: -1px; }\n";
+}
+
+// Relative time string matching VS Code's timeline timestamps (e.g. "just now", "2 mins ago", "yesterday").
+export string formatRelativeTime(float timestampMs) {
+  float nowMs = globalThis.Date.now() as JsValue as float;
+  float diffSec = (nowMs - timestampMs) / 1000.0;
+  if (diffSec < 30.0) {
+    return "just now";
+  }
+  if (diffSec < 60.0) {
+    int s = diffSec.floor().toInt();
+    return if (s == 1) { "1 sec ago" } else { `${s} secs ago` };
+  }
+  if (diffSec < 3600.0) {
+    int m = ((diffSec + 30.0) / 60.0).floor().toInt();
+    return if (m <= 1) { "1 min ago" } else { `${m} mins ago` };
+  }
+  if (diffSec < 86400.0) {
+    int h = ((diffSec + 1800.0) / 3600.0).floor().toInt();
+    if (h >= 24) {
+      return "yesterday";
+    }
+    return if (h <= 1) { "1 hr ago" } else { `${h} hrs ago` };
+  }
+  if (diffSec < 172800.0) {
+    return "yesterday";
+  }
+  if (diffSec < 604800.0) {
+    int d = ((diffSec + 43200.0) / 86400.0).floor().toInt();
+    return `${d} days ago`;
+  }
+  if (diffSec < 2592000.0) {
+    int w = ((diffSec + 302400.0) / 604800.0).floor().toInt();
+    return if (w <= 1) { "1 wk ago" } else { `${w} wks ago` };
+  }
+  if (diffSec < 31536000.0) {
+    int mo = ((diffSec + 1296000.0) / 2592000.0).floor().toInt();
+    return if (mo <= 1) { "1 mo ago" } else { `${mo} mos ago` };
+  }
+  int yr = ((diffSec + 15768000.0) / 31536000.0).floor().toInt();
+  return if (yr <= 1) { "1 yr ago" } else { `${yr} yrs ago` };
+}
+
+int compareItemsNewestFirst(TimelineItem a, TimelineItem b) {
+  if (a.timestamp > b.timestamp) {
+    return -1;
+  }
+  if (a.timestamp < b.timestamp) {
+    return 1;
+  }
+  if (a.source != b.source) {
+    return if (a.source == TimelineSource.LocalHistory) { -1 } else { 1 };
+  }
+  return compareStrings(a.id, b.id);
+}
+
+string sourceIcon(TimelineSource src) {
+  return match (src) {
+    TimelineSource.Git => "git-commit",
+    TimelineSource.LocalHistory => "history"
+  };
+}
+
+class TimelineController {
+  HTMLElement root;
+  ViewPane pane;
+  HTMLElement messageEl;
+  HTMLElement treeEl;
+  HTMLElement listEl;
+  HTMLElement scrollEl;
+  HTMLElement rowsEl;
+  string listId;
+  bool showGit = true;
+  bool showLocalHistory = true;
+  string pinnedPath = "";
+  string currentPath = "";
+  TimelineItem[] items = [];
+  int selectedIndex = -1;
+  int loadToken = 0;
+
+  init(HTMLElement root, ViewPane pane) {
+    this.root = root;
+    this.pane = pane;
+
+    HTMLElement? existingMsg = root.querySelector(".message.timeline-subtle");
+    if (existingMsg != null) {
+      this.messageEl = existingMsg;
+    } else {
+      this.messageEl = div(root, "message timeline-subtle");
+      this.messageEl.textContent = EMPTY_TIMELINE_MSG;
+    }
+
+    HTMLElement? existingTree = root.querySelector(".customview-tree");
+    if (existingTree != null) {
+      this.treeEl = existingTree;
+    } else {
+      this.treeEl = div(root, "customview-tree file-icon-themable-tree show-file-icons hide-arrows");
+    }
+
+    timelineListSeq = timelineListSeq + 1;
+    this.listId = "list_id_" + timelineListSeq;
+    clearNode(this.treeEl);
+    this.treeEl.style.height = "100%";
+
+    this.listEl = div(this.treeEl, "monaco-list " + this.listId + " mouse-support");
+    this.listEl.tabIndex = 0;
+    this.listEl.setAttribute("role", "tree");
+    this.listEl.setAttribute("aria-label", "Timeline");
+    this.listEl.style.height = "100%";
+
+    this.scrollEl = div(this.listEl, "monaco-scrollable-element  mac");
+    this.scrollEl.setAttribute("role", "presentation");
+    this.scrollEl.setAttribute("style", "position: relative; overflow-x: hidden; overflow-y: auto; height: 100%;");
+
+    this.rowsEl = div(this.scrollEl, "monaco-list-rows");
+    this.rowsEl.setAttribute("style", "overflow: hidden; left: 0px; top: 0px; position: relative;");
+
+    HTMLElement styleEl = append(this.listEl, el("style", ""));
+    styleEl.setAttribute("type", "text/css");
+    styleEl.setAttribute("media", "screen");
+    styleEl.textContent = timelineListStyle(this.listId);
+
+    this.installListEvents();
+    this.installPaneActions();
+    this.installSubscriptions();
+    this.refresh();
+  }
+
+  string targetPath() {
+    if (this.pinnedPath.length > 0) {
+      return this.pinnedPath;
+    }
+    return activeFile();
+  }
+
+  void updateHeaderDescription() {
+    string target = this.targetPath();
+    if (target.length == 0) {
+      this.pane.setDescription("");
+      return;
+    }
+    string name = basename(target);
+    if (this.pinnedPath.length > 0) {
+      this.pane.setDescription(name + " (pinned)");
+    } else {
+      this.pane.setDescription(name);
+    }
+  }
+
+  MenuEntry[] filterEntries() {
+    TimelineController self = this;
+    MenuEntry gitToggle = menuItem("Git History", () => {
+      self.showGit = !self.showGit;
+      self.installPaneActions();
+      self.refresh();
+    });
+    gitToggle.checkbox = true;
+    gitToggle.checked = this.showGit;
+
+    MenuEntry lhToggle = menuItem("Local History", () => {
+      self.showLocalHistory = !self.showLocalHistory;
+      self.installPaneActions();
+      self.refresh();
+    });
+    lhToggle.checkbox = true;
+    lhToggle.checked = this.showLocalHistory;
+
+    return [gitToggle, lhToggle];
+  }
+
+  void installPaneActions() {
+    TimelineController self = this;
+    bool isPinned = this.pinnedPath.length > 0;
+    string pinIcon = if (isPinned) { "timeline-unpin" } else { "timeline-pin" };
+    string pinTip = if (isPinned) { "Unpin the Current Timeline" } else { "Pin the Current Timeline" };
+    Action pinAction = new Action("timeline.pin", pinTip, pinIcon, () => {
+      if (self.pinnedPath.length > 0) {
+        self.pinnedPath = "";
+      } else {
+        string cur = activeFile();
+        if (cur.length > 0) {
+          self.pinnedPath = cur;
+        }
+      }
+      self.installPaneActions();
+      self.refresh();
+    });
+    pinAction.checked = isPinned;
+
+    Action refreshAction = new Action("timeline.refresh", "Refresh", "timeline-refresh", () => {
+      self.refresh();
+    });
+
+    Action filterAction = new Action("timeline.filter", "Filter Timeline", "timeline-filter", () => {
+      int x = 0;
+      int y = 0;
+      HTMLElement? lab = filterAction.labelEl;
+      if (lab != null) {
+        JsValue rect = (lab as JsValue as HTMLElement).getBoundingClientRect() as JsValue;
+        x = rect.left as JsValue as int;
+        y = rect.bottom as JsValue as int;
+      }
+      showContextMenu(self.filterEntries(), x, y);
+    });
+
+    MenuEntry[] overflow = self.filterEntries();
+    overflow.push(menuSeparator());
+    overflow.push(menuItem("Local History: Find Entry to Restore...", () => {
+      executeCommand("workbench.action.localHistory.restoreViaPicker", null as JsValue);
+    }));
+    overflow.push(menuItem("Local History: Create Entry", () => {
+      executeCommand("workbench.action.localHistory.create", null as JsValue);
+    }));
+
+    this.pane.setActions([pinAction, refreshAction, filterAction], overflow);
+  }
+
+  void installSubscriptions() {
+    TimelineController self = this;
+    onDidActiveEditorChange.on(() => {
+      if (self.pinnedPath.length == 0 && self.pane.expanded) {
+        self.refresh();
+      }
+    });
+    onDidChangeLocalHistory.event((string changedPath) => {
+      if (!self.pane.expanded) {
+        return;
+      }
+      string target = self.targetPath();
+      if (target.length > 0 && (changedPath.length == 0 || changedPath == target)) {
+        self.refresh();
+      }
+    });
+    onDidChangeStatus.on(() => {
+      if (self.pane.expanded && self.showGit && self.targetPath().length > 0) {
+        self.refresh();
+      }
+    });
+    this.pane.onDidChangeExpansion.on(() => {
+      if (self.pane.expanded) {
+        self.refresh();
+      }
+    });
+    this.pane.onLayout((int w, int h) => {
+      self.root.style.height = `${h}px`;
+      self.treeEl.style.height = `${h}px`;
+    });
+    if (this.pane.height > 0) {
+      this.root.style.height = `${this.pane.height}px`;
+      this.treeEl.style.height = `${this.pane.height}px`;
+    }
+  }
+
+  int rowIndexFromEvent(Event e) {
+    HTMLElement? t = eventTarget(e);
+    if (t == null) {
+      return -1;
+    }
+    HTMLElement? row = (t as JsValue as HTMLElement).closest(".monaco-list-row");
+    if (row == null) {
+      return -1;
+    }
+    string? idxStr = (row as JsValue as HTMLElement).getAttribute("data-index");
+    if (idxStr == null) {
+      return -1;
+    }
+    return parseInt(idxStr, 10);
+  }
+
+  void installListEvents() {
+    TimelineController self = this;
+    this.listEl.addEventListener("focus", (Event e) => {
+      self.listEl.classList.add("last-focused");
+    });
+    this.rowsEl.addEventListener("mousedown", (Event e) => {
+      int idx = self.rowIndexFromEvent(e);
+      if (idx >= 0 && idx < self.items.length) {
+        self.selectRow(idx);
+      }
+    });
+    this.rowsEl.addEventListener("click", (Event e) => {
+      int idx = self.rowIndexFromEvent(e);
+      if (idx >= 0 && idx < self.items.length) {
+        self.selectRow(idx);
+        self.openTimelineItem(self.items[idx]);
+      }
+    });
+    this.rowsEl.addEventListener("contextmenu", (Event e) => {
+      int idx = self.rowIndexFromEvent(e);
+      if (idx < 0 || idx >= self.items.length) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      self.selectRow(idx);
+      MouseEvent m = asMouse(e);
+      self.showItemContextMenu(self.items[idx], m.clientX as JsValue as int, m.clientY as JsValue as int);
+    });
+    this.listEl.addEventListener("keydown", (Event e) => {
+      KeyboardEvent k = asKey(e);
+      if (self.items.length == 0) {
+        return;
+      }
+      if (k.key == "ArrowDown") {
+        k.preventDefault();
+        int next = if (self.selectedIndex + 1 < self.items.length) { self.selectedIndex + 1 } else { self.items.length - 1 };
+        self.selectRow(next);
+      } else if (k.key == "ArrowUp") {
+        k.preventDefault();
+        int prev = if (self.selectedIndex > 0) { self.selectedIndex - 1 } else { 0 };
+        self.selectRow(prev);
+      } else if (k.key == "Enter" && self.selectedIndex >= 0 && self.selectedIndex < self.items.length) {
+        k.preventDefault();
+        self.openTimelineItem(self.items[self.selectedIndex]);
+      }
+    });
+  }
+
+  void selectRow(int index) {
+    this.selectedIndex = index;
+    JsValue nodes = this.rowsEl.querySelectorAll(".monaco-list-row");
+    int n = nodes.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      HTMLElement row = nodes[i] as JsValue as HTMLElement;
+      bool on = i == index;
+      toggleClass(row, "selected", on);
+      toggleClass(row, "focused", on);
+      row.setAttribute("aria-selected", if (on) { "true" } else { "false" });
+      if (on) {
+        this.listEl.setAttribute("aria-activedescendant", row.id);
+      }
+    }
+  }
+
+  async void openTimelineItem(TimelineItem item) {
+    if (item.source == TimelineSource.LocalHistory) {
+      LocalHistoryEntry? entry = item.historyEntry;
+      if (entry != null) {
+        await compareLocalHistoryEntry(entry);
+      }
+      return;
+    }
+    if (item.gitCwd.length == 0 || item.gitRelPath.length == 0) {
+      return;
+    }
+    try {
+      string spec = item.id + ":./" + item.gitRelPath;
+      JsValue res = await invoke("git.run", object {
+        cwd: item.gitCwd,
+        args: ["show", spec] as JsValue
+      });
+      int code = if (res.truthy() && res.code is float) { res.code as JsValue as int } else { 1 };
+      if (code != 0) {
+        notifyWarning("Unable to load file at commit " + item.id.slice(0, 7) + ".");
+        return;
+      }
+      string commitText = toStr(res.stdout);
+      string fileName = basename(item.path);
+      string shortHash = item.id.slice(0, 7);
+      string title = fileName + " (" + shortHash + ") ↔ " + fileName;
+      openDiff(new DiffInput("git-timeline:" + item.id + ":" + item.path, title, commitText, item.path), defaultOpenOptions());
+    } catch (auto e) {
+      notifyWarning("Unable to load git commit diff.");
+    }
+  }
+
+  void showItemContextMenu(TimelineItem item, int x, int y) {
+    TimelineController self = this;
+    if (item.source == TimelineSource.LocalHistory) {
+      LocalHistoryEntry? maybeEntry = item.historyEntry;
+      if (maybeEntry == null) {
+        return;
+      }
+      LocalHistoryEntry entry = maybeEntry;
+      MenuEntry[] entries = [
+        menuItem("Compare with Current", () => { compareLocalHistoryEntry(entry); }),
+        menuItem("Restore Contents", () => { self.restoreEntry(entry); }),
+        menuSeparator(),
+        menuItem("Rename", () => { self.renameEntryPrompt(entry); }),
+        menuItem("Delete", () => { self.deleteEntry(entry); })
+      ];
+      showContextMenu(entries, x, y);
+      return;
+    }
+    MenuEntry[] gitEntries = [
+      menuItem("Compare with Current", () => { self.openTimelineItem(item); }),
+      menuSeparator(),
+      menuItem("Copy Commit ID", () => {
+        navigator.clipboard.writeText(item.id);
+        notifyInfo("Copied commit ID " + item.id.slice(0, 7) + ".");
+      }),
+      menuItem("Copy Commit Message", () => {
+        navigator.clipboard.writeText(item.label);
+      })
+    ];
+    showContextMenu(gitEntries, x, y);
+  }
+
+  async void restoreEntry(LocalHistoryEntry entry) {
+    await restoreLocalHistoryEntry(entry);
+    this.refresh();
+  }
+
+  void renameEntryPrompt(LocalHistoryEntry entry) {
+    TimelineController self = this;
+    InputBoxOptions opts = new InputBoxOptions();
+    opts.title = "Rename Local History Entry";
+    opts.placeholder = "Enter the new name of the local history entry";
+    opts.value = entry.source;
+    showInputBox(opts, (string nextName) => {
+      string trimmed = nextName.trim();
+      if (trimmed.length > 0) {
+        self.applyRename(entry, trimmed);
+      }
+    });
+  }
+
+  async void applyRename(LocalHistoryEntry entry, string nextName) {
+    await renameLocalHistoryEntry(entry.path, entry.id, nextName);
+    this.refresh();
+  }
+
+  async void deleteEntry(LocalHistoryEntry entry) {
+    await deleteLocalHistoryEntry(entry.path, entry.id);
+    this.refresh();
+  }
+
+  void showMessage(string text) {
+    this.items = [];
+    this.selectedIndex = -1;
+    clearNode(this.rowsEl);
+    this.rowsEl.style.height = "0px";
+    this.messageEl.textContent = text;
+    this.messageEl.classList.remove("hide");
+    this.messageEl.style.display = "";
+    this.treeEl.style.display = "none";
+  }
+
+  void hideMessage() {
+    this.messageEl.textContent = "";
+    this.messageEl.classList.add("hide");
+    this.messageEl.style.display = "none";
+    this.treeEl.style.display = "";
+  }
+
+  async TimelineItem[] loadGitCommits(string filePath) {
+    TimelineItem[] out = [];
+    string cwd = "";
+    string rel = "";
+    Repository? repo = repository;
+    if (repo != null) {
+      Repository r = repo;
+      if (r.root.length > 0 && filePath.startsWith(r.root + "/")) {
+        cwd = r.root;
+        rel = filePath.slice(r.root.length + 1);
+      }
+    }
+    if (cwd.length == 0 && workspace.folder.length > 0 && filePath.startsWith(workspace.folder + "/")) {
+      cwd = workspace.folder;
+      rel = filePath.slice(workspace.folder.length + 1);
+    }
+    if (cwd.length == 0 || rel.length == 0) {
+      return out;
+    }
+    try {
+      JsValue res = await invoke("git.run", object {
+        cwd: cwd,
+        args: ["log", "-n", "30", "--pretty=format:%H%x1f%at%x1f%an%x1f%s", "--", rel] as JsValue
+      });
+      if (!res.truthy()) {
+        return out;
+      }
+      int code = if (res.code is float) { res.code as JsValue as int } else { 1 };
+      if (code != 0) {
+        return out;
+      }
+      string stdout = toStr(res.stdout);
+      if (stdout.trim().length == 0) {
+        return out;
+      }
+      string[] lines = stdout.split("\n");
+      for (string line of lines) {
+        if (line.length == 0) {
+          continue;
+        }
+        string[] parts = line.split("\u001f");
+        if (parts.length < 4) {
+          continue;
+        }
+        string hash = parts[0].trim();
+        float sec = parseFloat(parts[1].trim());
+        string author = parts[2].trim();
+        string subject = parts.slice(3).join(" ").trim();
+        if (hash.length == 0) {
+          continue;
+        }
+        TimelineItem item = new TimelineItem(
+          TimelineSource.Git,
+          hash,
+          if (subject.length > 0) { subject } else { hash.slice(0, 7) },
+          author,
+          sec * 1000.0,
+          filePath
+        );
+        item.gitCwd = cwd;
+        item.gitRelPath = rel;
+        out.push(item);
+      }
+    } catch (auto e) {
+    }
+    return out;
+  }
+
+  async void refresh() {
+    this.loadToken = this.loadToken + 1;
+    int tok = this.loadToken;
+    string target = this.targetPath();
+    this.currentPath = target;
+    this.updateHeaderDescription();
+
+    if (target.length == 0) {
+      this.showMessage(EMPTY_TIMELINE_MSG);
+      return;
+    }
+
+    if (!this.showGit && !this.showLocalHistory) {
+      this.showMessage("All timeline sources have been filtered out.");
+      return;
+    }
+
+    TimelineItem[] combined = [];
+
+    if (this.showLocalHistory) {
+      LocalHistoryEntry[] lhEntries = await listLocalHistoryEntries(target);
+      if (tok != this.loadToken) {
+        return;
+      }
+      for (LocalHistoryEntry e of lhEntries) {
+        TimelineItem item = new TimelineItem(TimelineSource.LocalHistory, e.id, e.source, "", e.timestamp, e.path);
+        item.historyEntry = e;
+        combined.push(item);
+      }
+    }
+
+    if (this.showGit) {
+      TimelineItem[] gitEntries = await this.loadGitCommits(target);
+      if (tok != this.loadToken) {
+        return;
+      }
+      for (TimelineItem g of gitEntries) {
+        combined.push(g);
+      }
+    }
+
+    if (combined.length == 0) {
+      this.showMessage("Local History will track recent changes as you save them unless the file has been excluded or is too large.");
+      return;
+    }
+
+    this.items = sortBy(combined, compareItemsNewestFirst);
+    this.renderRows();
+  }
+
+  void renderRows() {
+    this.hideMessage();
+    clearNode(this.rowsEl);
+    string lastRelTime = "";
+    int count = this.items.length;
+    for (int i = 0; i < count; i++) {
+      TimelineItem item = this.items[i];
+      string relTime = formatRelativeTime(item.timestamp);
+      bool dupTime = relTime == lastRelTime && lastRelTime.length > 0;
+      lastRelTime = relTime;
+
+      HTMLElement row = div(this.rowsEl, "monaco-list-row");
+      row.setAttribute("role", "treeitem");
+      row.setAttribute("data-index", `${i}`);
+      row.setAttribute("data-parity", if (i % 2 == 0) { "even" } else { "odd" });
+      row.setAttribute("aria-level", "1");
+      row.setAttribute("aria-setsize", `${count}`);
+      row.setAttribute("aria-posinset", `${i + 1}`);
+      row.setAttribute("aria-selected", "false");
+      row.setAttribute("aria-label", relTime + ": " + item.label);
+      row.id = this.listId + "_" + i;
+      row.style.top = `${i * ROW_HEIGHT}px`;
+      row.style.height = `${ROW_HEIGHT}px`;
+      row.style.lineHeight = `${ROW_HEIGHT}px`;
+
+      HTMLElement tl = div(row, "monaco-tl-row");
+      HTMLElement indent = div(tl, "monaco-tl-indent");
+      indent.style.width = "0px";
+      HTMLElement twistie = div(tl, "monaco-tl-twistie force-no-twistie");
+      twistie.style.paddingLeft = "8px";
+      HTMLElement contents = div(tl, "monaco-tl-contents custom-view-tree-node-item");
+
+      div(contents, "custom-view-tree-node-item-icon codicon codicon-" + sourceIcon(item.source));
+
+      HTMLElement iconLabel = div(contents, "monaco-icon-label");
+      string dateText = formatLocalHistoryDate(item.timestamp);
+      string tip = if (item.source == TimelineSource.Git) {
+        item.id.slice(0, 7) + " • " + item.description + " • " + dateText + "\n" + item.label
+      } else {
+        item.label + " • " + dateText
+      };
+      iconLabel.title = tip;
+      iconLabel.setAttribute("aria-label", tip);
+
+      HTMLElement labelContainer = div(iconLabel, "monaco-icon-label-container");
+      HTMLElement nameContainer = append(labelContainer, el("span", "monaco-icon-name-container"));
+      HTMLElement labelName = append(nameContainer, el("a", "label-name"));
+      span(labelName, "monaco-highlighted-label", item.label);
+
+      if (item.description.length > 0) {
+        HTMLElement descContainer = append(labelContainer, el("span", "monaco-icon-description-container"));
+        HTMLElement labelDesc = append(descContainer, el("span", "label-description"));
+        span(labelDesc, "monaco-highlighted-label", item.description);
+      }
+
+      HTMLElement tsWrap = div(iconLabel, "timeline-timestamp-container" + if (dupTime) { " timeline-timestamp--duplicate" } else { "" });
+      HTMLElement tsSpan = span(tsWrap, "timeline-timestamp", relTime);
+      tsSpan.setAttribute("aria-label", relTime);
+    }
+    this.rowsEl.style.height = `${count * ROW_HEIGHT}px`;
+    if (this.selectedIndex >= count) {
+      this.selectedIndex = -1;
+    }
+    if (this.selectedIndex >= 0) {
+      this.selectRow(this.selectedIndex);
+    }
+  }
+}
+
+TimelineController? activeController = null;
+
+export void attachTimeline(HTMLElement root, ViewPane pane) {
+  activeController = new TimelineController(root, pane);
+}
+
+export void refreshTimeline() {
+  TimelineController? c = activeController;
+  if (c != null) {
+    c.refresh();
+  }
+}

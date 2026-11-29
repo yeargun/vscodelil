@@ -14,6 +14,10 @@ import { registerTerminal } from "./pty";
 import { registerExtensionsHost } from "./extensions";
 import { registerExtensionHostProcess, startExtensionHost, stopExtensionHost } from "./extHost";
 import { registerQuickOpen } from "./quickOpen";
+import { registerStorage } from "./storage";
+import { registerDap } from "./dap";
+import { registerTasksMain } from "./tasks";
+import { registerLocalHistoryMain } from "./localHistory";
 
 export extern string __dirname;
 extern string decodeURIComponent(string s);
@@ -483,6 +487,7 @@ JsValue onAppReady(JsValue r) {
   protocol.handle("vscode-file", handleVscodeFile);
   registerFileService();
   registerSettings();
+  registerStorage();
   registerWindowService();
   registerContextMenu();
   registerSearch();
@@ -491,6 +496,9 @@ JsValue onAppReady(JsValue r) {
   registerExtensionsHost();
   registerExtensionHostProcess();
   registerQuickOpen();
+  registerDap();
+  registerTasksMain();
+  registerLocalHistoryMain();
   buildMenu(dispatchMenuCommand);
   createWindow(initialFolder());
   return null as JsValue;

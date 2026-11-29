@@ -1,0 +1,574 @@
+// Main-process Tasks Runner & Auto-Detector (vs/workbench/contrib/tasks):
+// Handles spawning shell/process tasks, streaming stdout/stderr/exit events over IPC,
+// terminating process trees, and detecting tasks from .vscode/tasks.json (JSONC),
+// package.json (npm scripts), Cargo.toml (Cargo), and Makefile (targets).
+
+import { ipcMain, spawn, existsSync, readFileSync, join, process, setTimeout, clearTimeout, ChildProcess } from "./node";
+import { parse } from "jsonc-parser";
+import { newObject, setProp, objectKeys, toStr, toStringArray } from "vscode-base/src/common/js";
+
+extern JsValue globalThis;
+
+JsValue JSONC_PARSE_OPTS = object { allowTrailingComma: true };
+int SIGKILL_GRACE_MS = 1500;
+Regex RE_MAKE_TARGET = new Regex("^([A-Za-z0-9_][A-Za-z0-9_.-]*)\\s*:(?!=)", "");
+
+class RunningProcess {
+  string taskId;
+  ChildProcess child;
+  JsValue sender;
+  bool exited = false;
+  int killTimer = -1;
+
+  init(string taskId, ChildProcess child, JsValue sender) {
+    this.taskId = taskId;
+    this.child = child;
+    this.sender = sender;
+  }
+
+  void clearKillTimer() {
+    if (this.killTimer >= 0) {
+      clearTimeout(this.killTimer);
+      this.killTimer = -1;
+    }
+  }
+
+  void sendOutput(string stream, string text) {
+    if (!(this.sender.isDestroyed() as bool)) {
+      this.sender.send("tasks.output", object {
+        taskId: this.taskId,
+        stream: stream,
+        text: text
+      });
+    }
+  }
+}
+
+Map<string, RunningProcess> runningProcesses = new Map();
+
+void finishProcess(RunningProcess rp, int code, string signal) {
+  if (rp.exited) {
+    return;
+  }
+  rp.exited = true;
+  rp.clearKillTimer();
+  runningProcesses.delete(rp.taskId);
+  if (!(rp.sender.isDestroyed() as bool)) {
+    rp.sender.send("tasks.exit", object {
+      taskId: rp.taskId,
+      code: code,
+      signal: signal
+    });
+  }
+}
+
+// POSIX shell quoting for shell args joined onto a command string.
+string shellQuote(string arg) {
+  if (arg.length == 0) {
+    return "''";
+  }
+  bool safe = true;
+  for (int i = 0; i < arg.length; i++) {
+    int c = arg.charCodeAt(i);
+    bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 47 || c == 58 || c == 61 || c == 43 || c == 44 || c == 64;
+    if (!ok) {
+      safe = false;
+      break;
+    }
+  }
+  if (safe) {
+    return arg;
+  }
+  return "'" + arg.split("'").join("'\\''") + "'";
+}
+
+string buildShellCommandLine(string command, string[] args) {
+  if (args.length == 0) {
+    return command;
+  }
+  string[] parts = [command];
+  for (int i = 0; i < args.length; i++) {
+    parts.push(shellQuote(args[i]));
+  }
+  return parts.join(" ");
+}
+
+void sendSignalToTree(ChildProcess child, string sig) {
+  int pid = child.pid;
+  if (pid > 0 && process.platform != "win32") {
+    try {
+      // Negative PID signals the entire detached process group on POSIX.
+      globalThis.process.kill(0 - pid, sig);
+      return;
+    } catch (auto e) {
+    }
+  }
+  try {
+    child.kill(sig);
+  } catch (auto e) {
+  }
+}
+
+bool terminateTask(string taskId) {
+  RunningProcess? found = runningProcesses.get(taskId);
+  if (found == null) {
+    return false;
+  }
+  RunningProcess rp = found;
+  if (rp.exited) {
+    runningProcesses.delete(taskId);
+    return false;
+  }
+  sendSignalToTree(rp.child, "SIGTERM");
+  rp.clearKillTimer();
+  rp.killTimer = setTimeout(() => {
+    if (!rp.exited) {
+      sendSignalToTree(rp.child, "SIGKILL");
+    }
+  }, SIGKILL_GRACE_MS);
+  return true;
+}
+
+JsValue buildMergedEnv(JsValue customEnv) {
+  JsValue merged = newObject();
+  globalThis.Object.assign(merged, process.env);
+  if (customEnv.truthy() && typeof customEnv == "object") {
+    string[] keys = objectKeys(customEnv);
+    for (int i = 0; i < keys.length; i++) {
+      string k = keys[i];
+      JsValue v = customEnv[k];
+      if (v is string) {
+        setProp(merged, k, v);
+      } else if (!JS.strictEqual(v, null as JsValue) && !JS.strictEqual(v, globalThis.undefined)) {
+        setProp(merged, k, toStr(v) as JsValue);
+      }
+    }
+  }
+  return merged;
+}
+
+JsValue runTaskProcess(JsValue sender, JsValue arg) {
+  if (!arg.truthy() || typeof arg != "object") {
+    return object { ok: false, error: "Invalid task run payload" };
+  }
+  string taskId = if (arg.taskId is string) { arg.taskId as string } else { "" };
+  string taskType = if (arg.type is string) { arg.type as string } else { "shell" };
+  string command = if (arg.command is string) { arg.command as string } else { "" };
+  string[] args = if (arg.args.truthy() && arg.args.isArray()) { toStringArray(arg.args) } else { [] };
+  string cwd = if (arg.cwd is string) { arg.cwd as string } else { "" };
+  bool isShell = if (arg.isShell is bool) { arg.isShell as bool } else { taskType != "process" };
+
+  if (taskId.length == 0 || command.length == 0) {
+    return object { ok: false, error: "Task requires taskId and command" };
+  }
+
+  // If a previous run with the same taskId exists, terminate it cleanly first.
+  if (runningProcesses.has(taskId)) {
+    terminateTask(taskId);
+  }
+
+  string effectiveCwd = if (cwd.length > 0 && existsSync(cwd)) { cwd } else { process.cwd() };
+  JsValue env = buildMergedEnv(arg.env);
+  bool detached = process.platform != "win32";
+  JsValue spawnOpts = object {
+    cwd: effectiveCwd,
+    env: env,
+    detached: detached,
+    stdio: globalThis.Array.of("ignore", "pipe", "pipe")
+  };
+
+  string spawnBin = command;
+  JsValue spawnArgs = globalThis.Array.of();
+  if (isShell) {
+    string fullCmd = buildShellCommandLine(command, args);
+    if (process.platform == "win32") {
+      spawnBin = "cmd.exe";
+      spawnArgs = globalThis.Array.of("/d", "/s", "/c", fullCmd);
+    } else {
+      spawnBin = "/bin/sh";
+      spawnArgs = globalThis.Array.of("-c", fullCmd);
+    }
+  } else {
+    for (int i = 0; i < args.length; i++) {
+      spawnArgs.push(args[i]);
+    }
+  }
+
+  try {
+    ChildProcess child = spawn(spawnBin, spawnArgs, spawnOpts);
+    RunningProcess rp = new RunningProcess(taskId, child, sender);
+    runningProcesses.set(taskId, rp);
+
+    if (child.stdout.truthy()) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (string chunk) => {
+        rp.sendOutput("stdout", chunk);
+      });
+    }
+    if (child.stderr.truthy()) {
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (string chunk) => {
+        rp.sendOutput("stderr", chunk);
+      });
+    }
+
+    JsValue childJs = child as JsValue;
+    childJs.on("error", (JsValue err) => {
+      JsValue msgVal = if (err.truthy()) { err.message } else { null as JsValue };
+      string msg = if (msgVal is string) { msgVal } else { "Failed to start task process" };
+      rp.sendOutput("stderr", msg + "\n");
+      finishProcess(rp, 127, "");
+    });
+    childJs.on("close", (JsValue code, JsValue sig) => {
+      int exitCode = if (code is float) { code as JsValue as int } else { if (sig is string) { 1 } else { 0 } };
+      string exitSig = if (sig is string) { sig } else { "" };
+      finishProcess(rp, exitCode, exitSig);
+    });
+
+    return object { ok: true, taskId: taskId, pid: child.pid };
+  } catch (auto e) {
+    JsValue errObj = e as JsValue;
+    JsValue errVal = if (errObj.truthy()) { errObj.message } else { null as JsValue };
+    string errMsg = if (errVal is string) { errVal } else { "Failed to spawn task" };
+    return object { ok: false, taskId: taskId, error: errMsg };
+  }
+}
+
+// ---- Task detection (.vscode/tasks.json, package.json, Cargo.toml, Makefile) --------------
+
+string platformOverrideKey() {
+  if (process.platform == "darwin") {
+    return "osx";
+  }
+  if (process.platform == "win32") {
+    return "windows";
+  }
+  return "linux";
+}
+
+JsValue applyPlatformOverrides(JsValue obj) {
+  if (!obj.truthy() || typeof obj != "object") {
+    return obj;
+  }
+  string key = platformOverrideKey();
+  JsValue plat = obj[key];
+  if (!plat.truthy() || typeof plat != "object") {
+    return obj;
+  }
+  JsValue merged = newObject();
+  globalThis.Object.assign(merged, obj, plat);
+  return merged;
+}
+
+JsValue[] detectTasksJson(string folder) {
+  JsValue[] out = [];
+  string p = join(join(folder, ".vscode"), "tasks.json");
+  if (!existsSync(p)) {
+    return out;
+  }
+  try {
+    string raw = readFileSync(p, "utf8");
+    JsValue root = parse(raw, undefined, JSONC_PARSE_OPTS);
+    if (!root.truthy() || typeof root != "object") {
+      return out;
+    }
+    JsValue effRoot = applyPlatformOverrides(root);
+    string rootType = if (effRoot.type is string) { effRoot.type as string } else { "shell" };
+    string rootCmd = if (effRoot.command is string) { effRoot.command as string } else { "" };
+    JsValue rootOptions = effRoot.options;
+    JsValue rootPresentation = effRoot.presentation;
+    JsValue rootMatcher = effRoot.problemMatcher;
+
+    JsValue list = effRoot.tasks;
+    if (!list.truthy() || !list.isArray()) {
+      return out;
+    }
+    int n = list.length as JsValue as int;
+    for (int i = 0; i < n; i++) {
+      JsValue rawTask = list[i];
+      if (!rawTask.truthy() || typeof rawTask != "object") {
+        continue;
+      }
+      JsValue t = applyPlatformOverrides(rawTask);
+      string label = "";
+      if (t.label is string) {
+        label = t.label as string;
+      } else if (t.taskName is string) {
+        label = t.taskName as string;
+      } else if (t.script is string) {
+        label = "npm: " + (t.script as string);
+      } else if (t.command is string) {
+        label = t.command as string;
+      } else {
+        label = "Task " + (i + 1);
+      }
+
+      string tType = if (t.type is string) { t.type as string } else { rootType };
+      string cmd = if (t.command is string) { t.command as string } else { rootCmd };
+      JsValue tArgs = if (t.args.truthy() && t.args.isArray()) { t.args } else { globalThis.Array.of() };
+
+      // Support tasks.json npm shorthand: { "type": "npm", "script": "build" }
+      if (tType == "npm" && cmd.length == 0 && t.script is string) {
+        cmd = detectNodePackageManager(folder);
+        tArgs = globalThis.Array.of("run", t.script as string);
+      }
+
+      bool isShell = tType != "process";
+      JsValue effOptions = if (t.options.truthy()) { t.options } else { rootOptions };
+      JsValue effPres = if (t.presentation.truthy()) { t.presentation } else { rootPresentation };
+      JsValue effMatcher = if (t.problemMatcher.truthy() || t.problemMatcher.isArray()) { t.problemMatcher } else { rootMatcher };
+
+      out.push(object {
+        label: label,
+        type: tType,
+        command: cmd,
+        args: tArgs,
+        isShell: isShell,
+        group: t.group,
+        problemMatcher: effMatcher,
+        dependsOn: t.dependsOn,
+        dependsOrder: if (t.dependsOrder is string) { t.dependsOrder as string } else { "parallel" },
+        options: effOptions,
+        presentation: effPres,
+        isBackground: t.isBackground.truthy(),
+        detail: if (t.detail is string) { t.detail as string } else { "" },
+        source: "Workspace",
+        configured: true
+      });
+    }
+  } catch (auto e) {
+  }
+  return out;
+}
+
+string detectNodePackageManager(string folder) {
+  if (existsSync(join(folder, "pnpm-lock.yaml"))) {
+    return "pnpm";
+  }
+  if (existsSync(join(folder, "yarn.lock"))) {
+    return "yarn";
+  }
+  if (existsSync(join(folder, "bun.lockb")) || existsSync(join(folder, "bun.lock"))) {
+    return "bun";
+  }
+  return "npm";
+}
+
+JsValue[] detectPackageJsonTasks(string folder) {
+  JsValue[] out = [];
+  string p = join(folder, "package.json");
+  if (!existsSync(p)) {
+    return out;
+  }
+  try {
+    string raw = readFileSync(p, "utf8");
+    JsValue pkg = parse(raw, undefined, JSONC_PARSE_OPTS);
+    if (!pkg.truthy() || !pkg.scripts.truthy() || typeof pkg.scripts != "object") {
+      return out;
+    }
+    string pm = detectNodePackageManager(folder);
+    JsValue scripts = pkg.scripts;
+    string[] names = objectKeys(scripts);
+    for (int i = 0; i < names.length; i++) {
+      string name = names[i];
+      JsValue bodyVal = scripts[name];
+      if (bodyVal is string) {
+        string body = bodyVal;
+        string group = "";
+        if (name == "build" || name.startsWith("build:") || name == "compile") {
+          group = "build";
+        } else if (name == "test" || name.startsWith("test:")) {
+          group = "test";
+        }
+        JsValue matchers = globalThis.Array.of();
+        if (body.includes("tsc")) {
+          matchers.push("$tsc");
+        }
+        if (body.includes("eslint")) {
+          matchers.push("$eslint-stylish");
+        }
+        out.push(object {
+          label: pm + ": " + name,
+          type: "npm",
+          command: pm,
+          args: globalThis.Array.of("run", name),
+          isShell: true,
+          group: group,
+          problemMatcher: matchers,
+          dependsOn: globalThis.Array.of(),
+          dependsOrder: "parallel",
+          options: object { cwd: folder },
+          isBackground: name == "watch" || name == "dev" || name == "start",
+          detail: body,
+          source: pm,
+          configured: false
+        });
+      }
+    }
+  } catch (auto e) {
+  }
+  return out;
+}
+
+JsValue[] detectCargoTasks(string folder) {
+  JsValue[] out = [];
+  string p = join(folder, "Cargo.toml");
+  if (!existsSync(p)) {
+    return out;
+  }
+  string[][] specs = [
+    ["build", "build", "Compile the current Cargo package"],
+    ["check", "build", "Analyze the current Cargo package without building"],
+    ["test", "test", "Run Cargo unit and integration tests"],
+    ["clippy", "build", "Run Clippy lints on the Cargo package"]
+  ];
+  for (int i = 0; i < specs.length; i++) {
+    string sub = specs[i][0];
+    string grp = specs[i][1];
+    string detail = specs[i][2];
+    out.push(object {
+      label: "cargo: " + sub,
+      type: "cargo",
+      command: "cargo",
+      args: globalThis.Array.of(sub),
+      isShell: true,
+      group: grp,
+      problemMatcher: globalThis.Array.of("$rustc"),
+      dependsOn: globalThis.Array.of(),
+      dependsOrder: "parallel",
+      options: object { cwd: folder },
+      isBackground: false,
+      detail: detail,
+      source: "cargo",
+      configured: false
+    });
+  }
+  return out;
+}
+
+JsValue[] detectMakefileTasks(string folder) {
+  JsValue[] out = [];
+  string[] candidates = ["Makefile", "makefile", "GNUmakefile"];
+  string makePath = "";
+  for (int i = 0; i < candidates.length; i++) {
+    string cand = join(folder, candidates[i]);
+    if (existsSync(cand)) {
+      makePath = cand;
+      break;
+    }
+  }
+  if (makePath.length == 0) {
+    return out;
+  }
+  try {
+    string raw = readFileSync(makePath, "utf8");
+    string[] lines = raw.split("\n");
+    Map<string, bool> seen = new Map();
+    for (int i = 0; i < lines.length; i++) {
+      string line = lines[i];
+      if (line.length == 0) {
+        continue;
+      }
+      int first = line.charCodeAt(0);
+      // Skip indented recipe lines, comments, and special dot-targets (.PHONY, etc.)
+      if (first == 9 || first == 32 || first == 35 || first == 46) {
+        continue;
+      }
+      JsValue hit = RE_MAKE_TARGET.exec(line) as JsValue;
+      if (!hit.truthy()) {
+        continue;
+      }
+      string target = hit[1] as string;
+      if (target.length == 0 || seen.has(target)) {
+        continue;
+      }
+      seen.set(target, true);
+      string grp = "";
+      if (target == "all" || target == "build") {
+        grp = "build";
+      } else if (target == "test" || target == "check") {
+        grp = "test";
+      }
+      out.push(object {
+        label: "make: " + target,
+        type: "make",
+        command: "make",
+        args: globalThis.Array.of(target),
+        isShell: true,
+        group: grp,
+        problemMatcher: globalThis.Array.of("$gcc"),
+        dependsOn: globalThis.Array.of(),
+        dependsOrder: "parallel",
+        options: object { cwd: folder },
+        isBackground: false,
+        detail: "make " + target,
+        source: "make",
+        configured: false
+      });
+    }
+  } catch (auto e) {
+  }
+  return out;
+}
+
+JsValue detectAllTasks(string folder) {
+  string tasksJsonPath = if (folder.length > 0) { join(join(folder, ".vscode"), "tasks.json") } else { "" };
+  bool hasTasksJson = tasksJsonPath.length > 0 && existsSync(tasksJsonPath);
+  if (folder.length == 0 || !existsSync(folder)) {
+    JsValue[] empty = [];
+    return object {
+      configured: empty as JsValue,
+      detected: empty as JsValue,
+      hasTasksJson: false,
+      tasksJsonPath: tasksJsonPath
+    };
+  }
+  JsValue[] configured = detectTasksJson(folder);
+  JsValue[] detected = [];
+  for (JsValue t of detectPackageJsonTasks(folder)) {
+    detected.push(t);
+  }
+  for (JsValue t of detectCargoTasks(folder)) {
+    detected.push(t);
+  }
+  for (JsValue t of detectMakefileTasks(folder)) {
+    detected.push(t);
+  }
+  return object {
+    configured: configured as JsValue,
+    detected: detected as JsValue,
+    hasTasksJson: hasTasksJson,
+    tasksJsonPath: tasksJsonPath
+  };
+}
+
+export void registerTasksMain() {
+  ipcMain.handle("tasks.run", (JsValue event, JsValue arg) => {
+    return runTaskProcess(event.sender, arg);
+  });
+
+  ipcMain.handle("tasks.terminate", (JsValue event, JsValue arg) => {
+    string taskId = if (arg is string) {
+      arg
+    } else {
+      if (arg.truthy() && arg.taskId is string) { arg.taskId as string } else { "" }
+    };
+    bool ok = if (taskId.length > 0) { terminateTask(taskId) } else { false };
+    return object { ok: ok, taskId: taskId };
+  });
+
+  ipcMain.handle("tasks.detect", (JsValue event, JsValue arg) => {
+    string folder = if (arg is string) {
+      arg
+    } else {
+      if (arg.truthy() && arg.folder is string) { arg.folder as string } else { "" }
+    };
+    return detectAllTasks(folder);
+  });
+
+  ipcMain.handle("tasks.env", (JsValue event, JsValue arg) => {
+    JsValue copy = newObject();
+    globalThis.Object.assign(copy, process.env);
+    return copy;
+  });
+}

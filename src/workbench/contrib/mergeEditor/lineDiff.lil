@@ -1,0 +1,1948 @@
+// High-performance diff, intra-line word diff, 3-way merge, Git conflict marker parser,
+// and unified diff formatter. Uses flat Int32Array tables, FNV-1a 32-bit integer hashing
+// inside the Myers O(ND) loop, zero per-cell allocations, bounded fallback for huge
+// pathological diffs, and VS Code-style indentation-aware line-shift hunk alignment.
+
+// ---- constants ------------------------------------------------------------------------
+
+int MAX_MYERS_LINE_D = 2048;
+int MAX_MYERS_WORD_D = 512;
+int MAX_SHIFT_LIMIT = 100;
+
+// ---- result types ---------------------------------------------------------------------
+
+// 1-based inclusive start, exclusive end line ranges matching VS Code's LineRange.
+export class LineDiffResult {
+  int[] origStart = [];
+  int[] origEnd = [];
+  int[] modStart = [];
+  int[] modEnd = [];
+  int count = 0;
+  bool truncated = false;
+
+  void addHunk(int os, int oe, int ms, int me) {
+    this.origStart.push(os);
+    this.origEnd.push(oe);
+    this.modStart.push(ms);
+    this.modEnd.push(me);
+    this.count = this.count + 1;
+  }
+
+  bool isEmpty() {
+    return this.count == 0;
+  }
+
+  int addedLines() {
+    int total = 0;
+    for (int i = 0; i < this.count; i++) {
+      total = total + (this.modEnd[i] - this.modStart[i]);
+    }
+    return total;
+  }
+
+  int removedLines() {
+    int total = 0;
+    for (int i = 0; i < this.count; i++) {
+      total = total + (this.origEnd[i] - this.origStart[i]);
+    }
+    return total;
+  }
+}
+
+// 0-based inclusive start, exclusive end character offsets on a single line pair.
+export class WordDiffResult {
+  int[] origStart = [];
+  int[] origEnd = [];
+  int[] modStart = [];
+  int[] modEnd = [];
+  int count = 0;
+  bool truncated = false;
+
+  void addSpan(int os, int oe, int ms, int me) {
+    this.origStart.push(os);
+    this.origEnd.push(oe);
+    this.modStart.push(ms);
+    this.modEnd.push(me);
+    this.count = this.count + 1;
+  }
+
+  bool isEmpty() {
+    return this.count == 0;
+  }
+}
+
+export enum MergeRegionKind {
+  Unchanged,
+  OursOnly,
+  TheirsOnly,
+  BothSame,
+  Conflict
+}
+
+export class MergeRegion {
+  MergeRegionKind kind;
+  int baseStart;     // 1-based inclusive
+  int baseEnd;       // 1-based exclusive
+  int oursStart;     // 1-based inclusive
+  int oursEnd;       // 1-based exclusive
+  int theirsStart;   // 1-based inclusive
+  int theirsEnd;     // 1-based exclusive
+  string[] baseLines;
+  string[] oursLines;
+  string[] theirsLines;
+  string[] resolvedLines;
+
+  init(
+    MergeRegionKind kind,
+    int baseStart,
+    int baseEnd,
+    int oursStart,
+    int oursEnd,
+    int theirsStart,
+    int theirsEnd,
+    string[] baseLines,
+    string[] oursLines,
+    string[] theirsLines,
+    string[] resolvedLines
+  ) {
+    this.kind = kind;
+    this.baseStart = baseStart;
+    this.baseEnd = baseEnd;
+    this.oursStart = oursStart;
+    this.oursEnd = oursEnd;
+    this.theirsStart = theirsStart;
+    this.theirsEnd = theirsEnd;
+    this.baseLines = baseLines;
+    this.oursLines = oursLines;
+    this.theirsLines = theirsLines;
+    this.resolvedLines = resolvedLines;
+  }
+}
+
+export class MergeResult {
+  MergeRegion[] regions = [];
+  string[] mergedLines = [];
+  int conflictCount = 0;
+  bool hasConflicts = false;
+}
+
+export class ConflictHunk {
+  int index;
+  int origStartLine;   // 1-based inclusive in original conflicted file
+  int origEndLine;     // 1-based exclusive in original conflicted file
+  int baseStart;       // 1-based inclusive in ConflictDocument.baseLines
+  int baseEnd;         // 1-based exclusive in ConflictDocument.baseLines
+  int incomingStart;   // 1-based inclusive in ConflictDocument.incomingLines
+  int incomingEnd;     // 1-based exclusive in ConflictDocument.incomingLines
+  int currentStart;    // 1-based inclusive in ConflictDocument.currentLines
+  int currentEnd;      // 1-based exclusive in ConflictDocument.currentLines
+  string currentLabel;
+  string baseLabel;
+  string incomingLabel;
+  bool hasBase;
+  string[] baseChunk;
+  string[] incomingChunk;
+  string[] currentChunk;
+
+  init(
+    int index,
+    int origStartLine,
+    int origEndLine,
+    int baseStart,
+    int baseEnd,
+    int incomingStart,
+    int incomingEnd,
+    int currentStart,
+    int currentEnd,
+    string currentLabel,
+    string baseLabel,
+    string incomingLabel,
+    bool hasBase,
+    string[] baseChunk,
+    string[] incomingChunk,
+    string[] currentChunk
+  ) {
+    this.index = index;
+    this.origStartLine = origStartLine;
+    this.origEndLine = origEndLine;
+    this.baseStart = baseStart;
+    this.baseEnd = baseEnd;
+    this.incomingStart = incomingStart;
+    this.incomingEnd = incomingEnd;
+    this.currentStart = currentStart;
+    this.currentEnd = currentEnd;
+    this.currentLabel = currentLabel;
+    this.baseLabel = baseLabel;
+    this.incomingLabel = incomingLabel;
+    this.hasBase = hasBase;
+    this.baseChunk = baseChunk;
+    this.incomingChunk = incomingChunk;
+    this.currentChunk = currentChunk;
+  }
+}
+
+export class ConflictDocument {
+  string[] baseLines = [];
+  string[] incomingLines = [];
+  string[] currentLines = [];
+  ConflictHunk[] hunks = [];
+  string currentLabel = "Current";
+  string baseLabel = "Base";
+  string incomingLabel = "Incoming";
+  string eol = "\n";
+  bool hasBase = false;
+  bool hasConflicts = false;
+}
+
+// Internal mutable 0-based diff hunk list stored as flat parallel arrays.
+class RawDiffList {
+  int[] aStart = [];
+  int[] aEnd = [];
+  int[] bStart = [];
+  int[] bEnd = [];
+  int count = 0;
+  bool truncated = false;
+
+  void push(int as0, int ae0, int bs0, int be0) {
+    this.aStart.push(as0);
+    this.aEnd.push(ae0);
+    this.bStart.push(bs0);
+    this.bEnd.push(be0);
+    this.count = this.count + 1;
+  }
+}
+
+// ---- string & line helpers ------------------------------------------------------------
+
+export string detectEol(string text) {
+  int idx = text.indexOf("\n");
+  if (idx > 0 && text.charCodeAt(idx - 1) == 13) {
+    return "\r\n";
+  }
+  return "\n";
+}
+
+export string[] splitLinesFast(string text) {
+  if (text.length == 0) {
+    return [];
+  }
+  string[] raw = text.split("\n");
+  int n = raw.length;
+  for (int i = 0; i < n; i++) {
+    string line = raw[i];
+    int len = line.length;
+    if (len > 0 && line.charCodeAt(len - 1) == 13) {
+      raw[i] = line.slice(0, len - 1);
+    }
+  }
+  return raw;
+}
+
+bool isWsCode(int c) {
+  return c == 32 || c == 9 || c == 13 || c == 11 || c == 12 || c == 160;
+}
+
+int trimmedStart(string s) {
+  int i = 0;
+  int n = s.length;
+  while (i < n && isWsCode(s.charCodeAt(i))) {
+    i = i + 1;
+  }
+  return i;
+}
+
+int trimmedEnd(string s, int start) {
+  int e = s.length;
+  while (e > start && isWsCode(s.charCodeAt(e - 1))) {
+    e = e - 1;
+  }
+  return e;
+}
+
+// Exact 32-bit FNV-1a hash of a substring [start, end) without allocating a slice.
+// 16777619 = 2^24 + 2^8 + 2^7 + 2^4 + 2^1 + 1, so sum of 6 signed int32 terms fits in
+// 35 bits (< 53-bit float mantissa) and `| 0` yields exact two's-complement imul32.
+int fnv1aRange(string s, int start, int end) {
+  int h = -2128831035;
+  for (int i = start; i < end; i++) {
+    h = h ^ s.charCodeAt(i);
+    h = (h + (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24)) | 0;
+  }
+  return h;
+}
+
+int hashLine(string line, bool ignoreTrimWhitespace) {
+  if (!ignoreTrimWhitespace) {
+    return fnv1aRange(line, 0, line.length);
+  }
+  int s = trimmedStart(line);
+  int e = trimmedEnd(line, s);
+  return fnv1aRange(line, s, e);
+}
+
+bool linesEqual(string a, string b, bool ignoreTrimWhitespace) {
+  if (!ignoreTrimWhitespace) {
+    return a == b;
+  }
+  if (a == b) {
+    return true;
+  }
+  int as0 = trimmedStart(a);
+  int ae0 = trimmedEnd(a, as0);
+  int bs0 = trimmedStart(b);
+  int be0 = trimmedEnd(b, bs0);
+  int len = ae0 - as0;
+  if (len != be0 - bs0) {
+    return false;
+  }
+  for (int i = 0; i < len; i++) {
+    if (a.charCodeAt(as0 + i) != b.charCodeAt(bs0 + i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int lineIndentation(string line) {
+  int i = 0;
+  int n = line.length;
+  while (i < n) {
+    int c = line.charCodeAt(i);
+    if (c == 32 || c == 9) {
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+int lineBoundaryScore(string[] lines, int pos) {
+  int n = lines.length;
+  int indBefore = 0;
+  int blankBonus = 0;
+  if (pos > 0) {
+    string prev = lines[pos - 1];
+    indBefore = lineIndentation(prev);
+    if (indBefore == prev.length) {
+      blankBonus = blankBonus + 4;
+    }
+  } else {
+    blankBonus = blankBonus + 8;
+  }
+  int indAfter = 0;
+  if (pos < n) {
+    string cur = lines[pos];
+    indAfter = lineIndentation(cur);
+    if (indAfter == cur.length) {
+      blankBonus = blankBonus + 4;
+    }
+  } else {
+    blankBonus = blankBonus + 8;
+  }
+  return 1000 - (indBefore + indAfter) + blankBonus;
+}
+
+Int32Array growInt32Array(Int32Array src, int minLength) {
+  int cap = src.length;
+  if (cap < 64) {
+    cap = 64;
+  }
+  while (cap < minLength) {
+    cap = cap * 2;
+  }
+  Int32Array dst = new Int32Array(cap);
+  int n = src.length;
+  for (int i = 0; i < n; i++) {
+    dst[i] = src[i];
+  }
+  return dst;
+}
+
+// ---- flat-Int32Array Myers O(ND) core on integer hash slices --------------------------
+
+// Computes 0-based diff hunks for aHashes[aOff .. aOff+aLen) vs bHashes[bOff .. bOff+bLen).
+// Uses ONE flat triangular Int32Array `trace` storing only (d + 1) entries per edit step d:
+//   base(d) = (d * (d + 1)) >> 1, slot(k) = base(d) + ((k + d) >> 1).
+// Zero per-cell object allocations; falls back cleanly if edit distance exceeds maxD.
+RawDiffList myersCore(Int32Array aHashes, int aOff, int aLen, Int32Array bHashes, int bOff, int bLen, int maxD) {
+  RawDiffList out = new RawDiffList();
+  if (aLen == 0 && bLen == 0) {
+    return out;
+  }
+  if (aLen == 0 || bLen == 0) {
+    out.push(aOff, aOff + aLen, bOff, bOff + bLen);
+    return out;
+  }
+
+  int limitD = aLen + bLen;
+  if (limitD > maxD) {
+    limitD = maxD;
+  }
+
+  int initCap = 4096;
+  int maxNeed = ((limitD + 1) * (limitD + 2)) >> 1;
+  if (maxNeed < initCap) {
+    initCap = maxNeed;
+  }
+  if (initCap < 64) {
+    initCap = 64;
+  }
+  Int32Array trace = new Int32Array(initCap);
+
+  // d = 0 initial snake
+  int x0 = 0;
+  while (x0 < aLen && x0 < bLen && aHashes[aOff + x0] == bHashes[bOff + x0]) {
+    x0 = x0 + 1;
+  }
+  trace[0] = x0;
+  if (x0 == aLen && x0 == bLen) {
+    return out;
+  }
+
+  int foundD = -1;
+  int foundK = 0;
+
+  for (int d = 1; d <= limitD; d++) {
+    int dPrev = d - 1;
+    int prevBase = (dPrev * d) >> 1;
+    int curBase = (d * (d + 1)) >> 1;
+    int needed = curBase + d + 1;
+    if (needed > trace.length) {
+      trace = growInt32Array(trace, needed);
+    }
+
+    int k = -d;
+    while (k <= d) {
+      int topX = -1;
+      if (k != d) {
+        int tx = trace[prevBase + ((k + 1 + dPrev) >> 1)];
+        if (tx >= 0 && tx - k <= bLen) {
+          topX = tx;
+        }
+      }
+
+      int leftX = -1;
+      if (k != -d) {
+        int lx = trace[prevBase + ((k - 1 + dPrev) >> 1)];
+        if (lx >= 0 && lx + 1 <= aLen) {
+          leftX = lx + 1;
+        }
+      }
+
+      int x = -1;
+      if (topX >= 0 && leftX >= 0) {
+        x = if (topX >= leftX) { topX } else { leftX };
+      } else if (topX >= 0) {
+        x = topX;
+      } else if (leftX >= 0) {
+        x = leftX;
+      }
+
+      if (x >= 0) {
+        int y = x - k;
+        while (x < aLen && y < bLen && aHashes[aOff + x] == bHashes[bOff + y]) {
+          x = x + 1;
+          y = y + 1;
+        }
+      }
+
+      trace[curBase + ((k + d) >> 1)] = x;
+
+      if (x == aLen && x - k == bLen) {
+        foundD = d;
+        foundK = k;
+        break;
+      }
+      k = k + 2;
+    }
+
+    if (foundD >= 0) {
+      break;
+    }
+  }
+
+  if (foundD < 0) {
+    // Bounded fallback for huge pathological diffs: anchor on unique matching hashes (Patience-like)
+    // so large changes still align cleanly without ever exceeding memory or stalling.
+    return anchoredFallback(aHashes, aOff, aLen, bHashes, bOff, bLen);
+  }
+
+  // Backtrack from (aLen, bLen) at (foundD, foundK) to (0, 0), collecting reversed edit hunks.
+  int[] revAS = [];
+  int[] revAE = [];
+  int[] revBS = [];
+  int[] revBE = [];
+
+  int curX = aLen;
+  int curY = bLen;
+  int curK = foundK;
+  int d = foundD;
+
+  int pendingAS = -1;
+  int pendingAE = -1;
+  int pendingBS = -1;
+  int pendingBE = -1;
+
+  while (d > 0) {
+    int dPrev = d - 1;
+    int prevBase = (dPrev * d) >> 1;
+
+    int topX = -1;
+    if (curK != d) {
+      int tx = trace[prevBase + ((curK + 1 + dPrev) >> 1)];
+      if (tx >= 0 && tx - curK <= bLen) {
+        topX = tx;
+      }
+    }
+
+    int leftX = -1;
+    if (curK != -d) {
+      int lx = trace[prevBase + ((curK - 1 + dPrev) >> 1)];
+      if (lx >= 0 && lx + 1 <= aLen) {
+        leftX = lx + 1;
+      }
+    }
+
+    bool fromTop = topX >= 0 && (leftX < 0 || topX >= leftX);
+    int prevK = if (fromTop) { curK + 1 } else { curK - 1 };
+    int prevX = if (fromTop) { topX } else { leftX - 1 };
+    int prevY = prevX - prevK;
+    int snakeStartX = if (fromTop) { topX } else { leftX };
+    int snakeStartY = snakeStartX - curK;
+
+    // If there was a non-empty diagonal snake between (snakeStartX, snakeStartY) and (curX, curY),
+    // flush any pending edit hunk above this snake.
+    if (snakeStartX < curX && pendingAS >= 0) {
+      revAS.push(aOff + pendingAS);
+      revAE.push(aOff + pendingAE);
+      revBS.push(bOff + pendingBS);
+      revBE.push(bOff + pendingBE);
+      pendingAS = -1;
+    }
+
+    // The single edit step is [prevX, snakeStartX) -> [prevY, snakeStartY).
+    if (pendingAS < 0) {
+      pendingAS = prevX;
+      pendingAE = snakeStartX;
+      pendingBS = prevY;
+      pendingBE = snakeStartY;
+    } else {
+      // Extend pending edit backwards (touching at snakeStartX == pendingAS && snakeStartY == pendingBS).
+      pendingAS = prevX;
+      pendingBS = prevY;
+    }
+
+    curX = prevX;
+    curY = prevY;
+    curK = prevK;
+    d = dPrev;
+  }
+
+  if (pendingAS >= 0) {
+    revAS.push(aOff + pendingAS);
+    revAE.push(aOff + pendingAE);
+    revBS.push(bOff + pendingBS);
+    revBE.push(bOff + pendingBE);
+  }
+
+  for (int i = revAS.length - 1; i >= 0; i--) {
+    out.push(revAS[i], revAE[i], revBS[i], revBE[i]);
+  }
+  return out;
+}
+
+// O(N log N) Patience-style unique-hash anchor fallback when Myers hits MAX_D.
+// Guarantees linear memory and fast termination even on 100K-line scrambled files.
+RawDiffList anchoredFallback(Int32Array aHashes, int aOff, int aLen, Int32Array bHashes, int bOff, int bLen) {
+  RawDiffList out = new RawDiffList();
+  out.truncated = true;
+
+  // Map hash -> index in a (or -2 if duplicate)
+  Map<int, int> aUnique = new Map();
+  for (int i = 0; i < aLen; i++) {
+    int h = aHashes[aOff + i];
+    int? prev = aUnique.get(h);
+    if (prev == null) {
+      aUnique.set(h, i);
+    } else if (prev >= 0) {
+      aUnique.set(h, -2);
+    }
+  }
+
+  // Map hash -> index in b (or -2 if duplicate), only for hashes unique in a
+  Map<int, int> bUnique = new Map();
+  for (int j = 0; j < bLen; j++) {
+    int h = bHashes[bOff + j];
+    int? ai = aUnique.get(h);
+    if (ai == null || ai < 0) {
+      continue;
+    }
+    int? prev = bUnique.get(h);
+    if (prev == null) {
+      bUnique.set(h, j);
+    } else if (prev >= 0) {
+      bUnique.set(h, -2);
+    }
+  }
+
+  // Collect candidate pairs (aIdx, bIdx) in ascending aIdx order
+  int[] candA = [];
+  int[] candB = [];
+  for (int i = 0; i < aLen; i++) {
+    int h = aHashes[aOff + i];
+    int? ai = aUnique.get(h);
+    if (ai == null || ai != i) {
+      continue;
+    }
+    int? bj = bUnique.get(h);
+    if (bj != null && bj >= 0) {
+      candA.push(i);
+      candB.push(bj);
+    }
+  }
+
+  int cLen = candA.length;
+  if (cLen == 0) {
+    out.push(aOff, aOff + aLen, bOff, bOff + bLen);
+    return out;
+  }
+
+  // Longest Increasing Subsequence over candB using O(K log K) patience piles
+  Int32Array tailsIdx = new Int32Array(cLen);
+  Int32Array prevIdx = new Int32Array(cLen);
+  int pileCount = 0;
+
+  for (int i = 0; i < cLen; i++) {
+    int val = candB[i];
+    int lo = 0;
+    int hi = pileCount;
+    while (lo < hi) {
+      int mid = (lo + hi) >> 1;
+      if (candB[tailsIdx[mid]] < val) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    prevIdx[i] = if (lo > 0) { tailsIdx[lo - 1] } else { -1 };
+    tailsIdx[lo] = i;
+    if (lo == pileCount) {
+      pileCount = pileCount + 1;
+    }
+  }
+
+  Int32Array anchorA = new Int32Array(pileCount);
+  Int32Array anchorB = new Int32Array(pileCount);
+  int cur = tailsIdx[pileCount - 1];
+  for (int p = pileCount - 1; p >= 0; p--) {
+    anchorA[p] = candA[cur];
+    anchorB[p] = candB[cur];
+    cur = prevIdx[cur];
+  }
+
+  // Emit hunks between anchors, extending equal prefix/suffix around each anchor
+  int prevA = 0;
+  int prevB = 0;
+  for (int p = 0; p < pileCount; p++) {
+    int aa = anchorA[p];
+    int bb = anchorB[p];
+    if (aa < prevA || bb < prevB) {
+      continue;
+    }
+    // Trim common prefix & suffix within gap [prevA, aa) vs [prevB, bb)
+    int gA0 = prevA;
+    int gB0 = prevB;
+    int gA1 = aa;
+    int gB1 = bb;
+    while (gA0 < gA1 && gB0 < gB1 && aHashes[aOff + gA0] == bHashes[bOff + gB0]) {
+      gA0 = gA0 + 1;
+      gB0 = gB0 + 1;
+    }
+    while (gA1 > gA0 && gB1 > gB0 && aHashes[aOff + gA1 - 1] == bHashes[bOff + gB1 - 1]) {
+      gA1 = gA1 - 1;
+      gB1 = gB1 - 1;
+    }
+    if (gA0 < gA1 || gB0 < gB1) {
+      out.push(aOff + gA0, aOff + gA1, bOff + gB0, bOff + gB1);
+    }
+    prevA = aa + 1;
+    prevB = bb + 1;
+  }
+
+  // Final trailing gap [prevA, aLen) vs [prevB, bLen)
+  int tA0 = prevA;
+  int tB0 = prevB;
+  int tA1 = aLen;
+  int tB1 = bLen;
+  while (tA0 < tA1 && tB0 < tB1 && aHashes[aOff + tA0] == bHashes[bOff + tB0]) {
+    tA0 = tA0 + 1;
+    tB0 = tB0 + 1;
+  }
+  while (tA1 > tA0 && tB1 > tB0 && aHashes[aOff + tA1 - 1] == bHashes[bOff + tB1 - 1]) {
+    tA1 = tA1 - 1;
+    tB1 = tB1 - 1;
+  }
+  if (tA0 < tA1 || tB0 < tB1) {
+    out.push(aOff + tA0, aOff + tA1, bOff + tB0, bOff + tB1);
+  }
+  return out;
+}
+
+// ---- post-processing: collision check, coalescing, and VS Code shift alignment --------
+
+// Verify equal runs between hunks against actual strings (eliminates any rare 32-bit hash collision).
+RawDiffList verifyNoHashCollisions(
+  string[] origLines,
+  string[] modLines,
+  RawDiffList raw,
+  bool ignoreTrimWhitespace
+) {
+  RawDiffList verified = new RawDiffList();
+  verified.truncated = raw.truncated;
+  int n = origLines.length;
+  int m = modLines.length;
+  int curA = 0;
+  int curB = 0;
+
+  for (int i = 0; i <= raw.count; i++) {
+    int nextA = if (i < raw.count) { raw.aStart[i] } else { n };
+    int nextB = if (i < raw.count) { raw.bStart[i] } else { m };
+    int eqLen = nextA - curA;
+
+    int k = 0;
+    while (k < eqLen) {
+      if (!linesEqual(origLines[curA + k], modLines[curB + k], ignoreTrimWhitespace)) {
+        int badStart = k;
+        k = k + 1;
+        while (k < eqLen && !linesEqual(origLines[curA + k], modLines[curB + k], ignoreTrimWhitespace)) {
+          k = k + 1;
+        }
+        verified.push(curA + badStart, curA + k, curB + badStart, curB + k);
+      } else {
+        k = k + 1;
+      }
+    }
+
+    if (i < raw.count) {
+      verified.push(raw.aStart[i], raw.aEnd[i], raw.bStart[i], raw.bEnd[i]);
+      curA = raw.aEnd[i];
+      curB = raw.bEnd[i];
+    }
+  }
+  return verified;
+}
+
+RawDiffList coalesceAdjacent(RawDiffList raw) {
+  if (raw.count <= 1) {
+    return raw;
+  }
+  RawDiffList out = new RawDiffList();
+  out.truncated = raw.truncated;
+  int curAS = raw.aStart[0];
+  int curAE = raw.aEnd[0];
+  int curBS = raw.bStart[0];
+  int curBE = raw.bEnd[0];
+
+  for (int i = 1; i < raw.count; i++) {
+    int as0 = raw.aStart[i];
+    int ae0 = raw.aEnd[i];
+    int bs0 = raw.bStart[i];
+    int be0 = raw.bEnd[i];
+    if (as0 <= curAE && bs0 <= curBE) {
+      if (ae0 > curAE) { curAE = ae0; }
+      if (be0 > curBE) { curBE = be0; }
+    } else {
+      out.push(curAS, curAE, curBS, curBE);
+      curAS = as0;
+      curAE = ae0;
+      curBS = bs0;
+      curBE = be0;
+    }
+  }
+  out.push(curAS, curAE, curBS, curBE);
+  return out;
+}
+
+// Mirrors VS Code's `joinSequenceDiffsByShifting`: shifts pure insertions/deletions left and
+// right to join split hunks separated by matching tokens/lines.
+RawDiffList joinHunksByShifting(
+  string[] origLines,
+  string[] modLines,
+  RawDiffList diffs,
+  bool ignoreTrimWhitespace
+) {
+  if (diffs.count <= 1) {
+    return diffs;
+  }
+
+  // Pass 1: shift left & merge with predecessor
+  RawDiffList leftPass = new RawDiffList();
+  leftPass.truncated = diffs.truncated;
+  leftPass.push(diffs.aStart[0], diffs.aEnd[0], diffs.bStart[0], diffs.bEnd[0]);
+
+  for (int i = 1; i < diffs.count; i++) {
+    int lastIdx = leftPass.count - 1;
+    int prevAE = leftPass.aEnd[lastIdx];
+    int as0 = diffs.aStart[i];
+    int ae0 = diffs.aEnd[i];
+    int bs0 = diffs.bStart[i];
+    int be0 = diffs.bEnd[i];
+
+    if (as0 == ae0 || bs0 == be0) {
+      int gap = as0 - prevAE;
+      int d = 1;
+      while (d <= gap) {
+        if (!linesEqual(origLines[as0 - d], origLines[ae0 - d], ignoreTrimWhitespace) ||
+            !linesEqual(modLines[bs0 - d], modLines[be0 - d], ignoreTrimWhitespace)) {
+          break;
+        }
+        d = d + 1;
+      }
+      d = d - 1;
+      if (d == gap) {
+        leftPass.aEnd[lastIdx] = ae0 - gap;
+        leftPass.bEnd[lastIdx] = be0 - gap;
+        continue;
+      }
+      if (d > 0) {
+        as0 = as0 - d;
+        ae0 = ae0 - d;
+        bs0 = bs0 - d;
+        be0 = be0 - d;
+      }
+    }
+    leftPass.push(as0, ae0, bs0, be0);
+  }
+
+  // Pass 2: shift right & merge with successor
+  RawDiffList rightPass = new RawDiffList();
+  rightPass.truncated = leftPass.truncated;
+  for (int i = 0; i < leftPass.count - 1; i++) {
+    int as0 = leftPass.aStart[i];
+    int ae0 = leftPass.aEnd[i];
+    int bs0 = leftPass.bStart[i];
+    int be0 = leftPass.bEnd[i];
+    int nextAS = leftPass.aStart[i + 1];
+
+    if (as0 == ae0 || bs0 == be0) {
+      int gap = nextAS - ae0;
+      int d = 0;
+      while (d < gap) {
+        if (!linesEqual(origLines[as0 + d], origLines[ae0 + d], ignoreTrimWhitespace) ||
+            !linesEqual(modLines[bs0 + d], modLines[be0 + d], ignoreTrimWhitespace)) {
+          break;
+        }
+        d = d + 1;
+      }
+      if (d == gap) {
+        leftPass.aStart[i + 1] = as0 + gap;
+        leftPass.bStart[i + 1] = bs0 + gap;
+        continue;
+      }
+      if (d > 0) {
+        as0 = as0 + d;
+        ae0 = ae0 + d;
+        bs0 = bs0 + d;
+        be0 = be0 + d;
+      }
+    }
+    rightPass.push(as0, ae0, bs0, be0);
+  }
+  if (leftPass.count > 0) {
+    int last = leftPass.count - 1;
+    rightPass.push(leftPass.aStart[last], leftPass.aEnd[last], leftPass.bStart[last], leftPass.bEnd[last]);
+  }
+  return rightPass;
+}
+
+// Mirrors VS Code's `shiftSequenceDiffs` + `LineSequence.getBoundaryScore`: shifts pure
+// insertion/deletion hunks within valid neighbor bounds to the highest-scoring indentation boundary.
+void shiftHunksToBestBoundary(
+  string[] origLines,
+  string[] modLines,
+  RawDiffList diffs,
+  bool ignoreTrimWhitespace
+) {
+  int n = origLines.length;
+  int m = modLines.length;
+
+  for (int i = 0; i < diffs.count; i++) {
+    int as0 = diffs.aStart[i];
+    int ae0 = diffs.aEnd[i];
+    int bs0 = diffs.bStart[i];
+    int be0 = diffs.bEnd[i];
+
+    int aMin = if (i > 0) { diffs.aEnd[i - 1] + 1 } else { 0 };
+    int aMax = if (i + 1 < diffs.count) { diffs.aStart[i + 1] - 1 } else { n };
+    int bMin = if (i > 0) { diffs.bEnd[i - 1] + 1 } else { 0 };
+    int bMax = if (i + 1 < diffs.count) { diffs.bStart[i + 1] - 1 } else { m };
+
+    if (as0 == ae0 && bs0 < be0) {
+      // Pure insertion in modLines
+      int dBefore = 1;
+      while (as0 - dBefore >= aMin && bs0 - dBefore >= bMin && dBefore < MAX_SHIFT_LIMIT &&
+             linesEqual(modLines[bs0 - dBefore], modLines[be0 - dBefore], ignoreTrimWhitespace)) {
+        dBefore = dBefore + 1;
+      }
+      dBefore = dBefore - 1;
+
+      int dAfter = 0;
+      while (as0 + dAfter < aMax && be0 + dAfter < bMax && dAfter < MAX_SHIFT_LIMIT &&
+             linesEqual(modLines[bs0 + dAfter], modLines[be0 + dAfter], ignoreTrimWhitespace)) {
+        dAfter = dAfter + 1;
+      }
+
+      if (dBefore > 0 || dAfter > 0) {
+        int bestDelta = 0;
+        int bestScore = -1000000;
+        for (int delta = -dBefore; delta <= dAfter; delta++) {
+          int score = lineBoundaryScore(origLines, as0 + delta) +
+                      lineBoundaryScore(modLines, bs0 + delta) +
+                      lineBoundaryScore(modLines, be0 + delta);
+          if (score > bestScore) {
+            bestScore = score;
+            bestDelta = delta;
+          }
+        }
+        if (bestDelta != 0) {
+          diffs.aStart[i] = as0 + bestDelta;
+          diffs.aEnd[i] = ae0 + bestDelta;
+          diffs.bStart[i] = bs0 + bestDelta;
+          diffs.bEnd[i] = be0 + bestDelta;
+        }
+      }
+    } else if (bs0 == be0 && as0 < ae0) {
+      // Pure deletion in origLines
+      int dBefore = 1;
+      while (bs0 - dBefore >= bMin && as0 - dBefore >= aMin && dBefore < MAX_SHIFT_LIMIT &&
+             linesEqual(origLines[as0 - dBefore], origLines[ae0 - dBefore], ignoreTrimWhitespace)) {
+        dBefore = dBefore + 1;
+      }
+      dBefore = dBefore - 1;
+
+      int dAfter = 0;
+      while (bs0 + dAfter < bMax && ae0 + dAfter < aMax && dAfter < MAX_SHIFT_LIMIT &&
+             linesEqual(origLines[as0 + dAfter], origLines[ae0 + dAfter], ignoreTrimWhitespace)) {
+        dAfter = dAfter + 1;
+      }
+
+      if (dBefore > 0 || dAfter > 0) {
+        int bestDelta = 0;
+        int bestScore = -1000000;
+        for (int delta = -dBefore; delta <= dAfter; delta++) {
+          int score = lineBoundaryScore(modLines, bs0 + delta) +
+                      lineBoundaryScore(origLines, as0 + delta) +
+                      lineBoundaryScore(origLines, ae0 + delta);
+          if (score > bestScore) {
+            bestScore = score;
+            bestDelta = delta;
+          }
+        }
+        if (bestDelta != 0) {
+          diffs.aStart[i] = as0 + bestDelta;
+          diffs.aEnd[i] = ae0 + bestDelta;
+          diffs.bStart[i] = bs0 + bestDelta;
+          diffs.bEnd[i] = be0 + bestDelta;
+        }
+      }
+    }
+  }
+}
+
+// ---- public API: computeLineDiff ------------------------------------------------------
+
+export LineDiffResult computeLineDiff(string[] originalLines, string[] modifiedLines, bool ignoreTrimWhitespace) {
+  LineDiffResult res = new LineDiffResult();
+  int n = originalLines.length;
+  int m = modifiedLines.length;
+  if (n == 0 && m == 0) {
+    return res;
+  }
+
+  // Fast path: prefix/suffix trimming before hashing!
+  int prefix = 0;
+  int minLen = if (n < m) { n } else { m };
+  while (prefix < minLen && linesEqual(originalLines[prefix], modifiedLines[prefix], ignoreTrimWhitespace)) {
+    prefix = prefix + 1;
+  }
+  if (prefix == n && prefix == m) {
+    return res;
+  }
+
+  int suffix = 0;
+  int maxSuffix = minLen - prefix;
+  while (suffix < maxSuffix &&
+         linesEqual(originalLines[n - 1 - suffix], modifiedLines[m - 1 - suffix], ignoreTrimWhitespace)) {
+    suffix = suffix + 1;
+  }
+
+  int nMid = n - prefix - suffix;
+  int mMid = m - prefix - suffix;
+
+  RawDiffList raw = new RawDiffList();
+  if (nMid == 0 || mMid == 0) {
+    raw.push(prefix, prefix + nMid, prefix, prefix + mMid);
+  } else {
+    // Hash ONLY the changed middle slices into flat Int32Arrays!
+    Int32Array aHashes = new Int32Array(nMid);
+    for (int i = 0; i < nMid; i++) {
+      aHashes[i] = hashLine(originalLines[prefix + i], ignoreTrimWhitespace);
+    }
+    Int32Array bHashes = new Int32Array(mMid);
+    for (int j = 0; j < mMid; j++) {
+      bHashes[j] = hashLine(modifiedLines[prefix + j], ignoreTrimWhitespace);
+    }
+
+    RawDiffList midDiffs = myersCore(aHashes, 0, nMid, bHashes, 0, mMid, MAX_MYERS_LINE_D);
+    raw.truncated = midDiffs.truncated;
+    for (int i = 0; i < midDiffs.count; i++) {
+      raw.push(
+        prefix + midDiffs.aStart[i],
+        prefix + midDiffs.aEnd[i],
+        prefix + midDiffs.bStart[i],
+        prefix + midDiffs.bEnd[i]
+      );
+    }
+    raw = verifyNoHashCollisions(originalLines, modifiedLines, raw, ignoreTrimWhitespace);
+  }
+
+  // Adjacent-hunk coalescing + VS Code line-shift alignment
+  raw = coalesceAdjacent(raw);
+  raw = joinHunksByShifting(originalLines, modifiedLines, raw, ignoreTrimWhitespace);
+  raw = joinHunksByShifting(originalLines, modifiedLines, raw, ignoreTrimWhitespace);
+  shiftHunksToBestBoundary(originalLines, modifiedLines, raw, ignoreTrimWhitespace);
+  raw = coalesceAdjacent(raw);
+
+  // Convert 0-based indices to 1-based inclusive/exclusive LineRange coordinates.
+  res.truncated = raw.truncated;
+  for (int i = 0; i < raw.count; i++) {
+    res.addHunk(raw.aStart[i] + 1, raw.aEnd[i] + 1, raw.bStart[i] + 1, raw.bEnd[i] + 1);
+  }
+  return res;
+}
+
+// ---- public API: computeWordDiff ------------------------------------------------------
+
+int charKind(int c) {
+  // 1 = word char (A-Z, a-z, 0-9, _), 2 = whitespace, 3 = punctuation/symbol
+  if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+    return 1;
+  }
+  if (c == 32 || c == 9) {
+    return 2;
+  }
+  return 3;
+}
+
+class TokenList {
+  int[] start = [];
+  int[] end = [];
+  Int32Array hashes = new Int32Array(0);
+  int count = 0;
+}
+
+TokenList tokenizeLine(string line) {
+  TokenList tl = new TokenList();
+  int n = line.length;
+  int i = 0;
+  int[] hs = [];
+  while (i < n) {
+    int s = i;
+    int kind = charKind(line.charCodeAt(i));
+    i = i + 1;
+    if (kind == 1 || kind == 2) {
+      while (i < n && charKind(line.charCodeAt(i)) == kind) {
+        i = i + 1;
+      }
+    }
+    tl.start.push(s);
+    tl.end.push(i);
+    hs.push(fnv1aRange(line, s, i));
+  }
+  int cnt = hs.length;
+  Int32Array arr = new Int32Array(cnt);
+  for (int k = 0; k < cnt; k++) {
+    arr[k] = hs[k];
+  }
+  tl.hashes = arr;
+  tl.count = cnt;
+  return tl;
+}
+
+bool tokenEqual(string a, int as0, int ae0, string b, int bs0, int be0) {
+  int len = ae0 - as0;
+  if (len != be0 - bs0) {
+    return false;
+  }
+  for (int i = 0; i < len; i++) {
+    if (a.charCodeAt(as0 + i) != b.charCodeAt(bs0 + i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export WordDiffResult computeWordDiff(string originalLine, string modifiedLine) {
+  WordDiffResult res = new WordDiffResult();
+  if (originalLine == modifiedLine) {
+    return res;
+  }
+  if (originalLine.length == 0 || modifiedLine.length == 0) {
+    res.addSpan(0, originalLine.length, 0, modifiedLine.length);
+    return res;
+  }
+
+  TokenList ta = tokenizeLine(originalLine);
+  TokenList tb = tokenizeLine(modifiedLine);
+  int na = ta.count;
+  int nb = tb.count;
+
+  // Prefix/suffix trim on tokens
+  int prefix = 0;
+  int minTok = if (na < nb) { na } else { nb };
+  while (prefix < minTok &&
+         ta.hashes[prefix] == tb.hashes[prefix] &&
+         tokenEqual(originalLine, ta.start[prefix], ta.end[prefix], modifiedLine, tb.start[prefix], tb.end[prefix])) {
+    prefix = prefix + 1;
+  }
+
+  int suffix = 0;
+  int maxSuffix = minTok - prefix;
+  while (suffix < maxSuffix) {
+    int ai = na - 1 - suffix;
+    int bi = nb - 1 - suffix;
+    if (ta.hashes[ai] == tb.hashes[bi] &&
+        tokenEqual(originalLine, ta.start[ai], ta.end[ai], modifiedLine, tb.start[bi], tb.end[bi])) {
+      suffix = suffix + 1;
+    } else {
+      break;
+    }
+  }
+
+  int aMid = na - prefix - suffix;
+  int bMid = nb - prefix - suffix;
+
+  RawDiffList raw = new RawDiffList();
+  if (aMid == 0 || bMid == 0) {
+    raw.push(prefix, prefix + aMid, prefix, prefix + bMid);
+  } else {
+    raw = myersCore(ta.hashes, prefix, aMid, tb.hashes, prefix, bMid, MAX_MYERS_WORD_D);
+  }
+  raw = coalesceAdjacent(raw);
+  res.truncated = raw.truncated;
+
+  // Convert token ranges into character [start, end) ranges, merging tiny 1-char equal gaps
+  for (int i = 0; i < raw.count; i++) {
+    int aTokS = raw.aStart[i];
+    int aTokE = raw.aEnd[i];
+    int bTokS = raw.bStart[i];
+    int bTokE = raw.bEnd[i];
+
+    int os = if (aTokS < na) { ta.start[aTokS] } else { originalLine.length };
+    int oe = if (aTokE > aTokS) { ta.end[aTokE - 1] } else { os };
+    int ms = if (bTokS < nb) { tb.start[bTokS] } else { modifiedLine.length };
+    int me = if (bTokE > bTokS) { tb.end[bTokE - 1] } else { ms };
+
+    // Refine single-token-to-single-token replacement by trimming common char prefix/suffix
+    // when the token is long (e.g. string literals or long camelCase identifiers)
+    if (aTokE - aTokS == 1 && bTokE - bTokS == 1 && (oe - os) > 8 && (me - ms) > 8) {
+      int cp = 0;
+      int minC = if (oe - os < me - ms) { oe - os } else { me - ms };
+      while (cp < minC && originalLine.charCodeAt(os + cp) == modifiedLine.charCodeAt(ms + cp)) {
+        cp = cp + 1;
+      }
+      int cs = 0;
+      int maxCS = minC - cp;
+      while (cs < maxCS && originalLine.charCodeAt(oe - 1 - cs) == modifiedLine.charCodeAt(me - 1 - cs)) {
+        cs = cs + 1;
+      }
+      // Only narrow if common prefix/suffix covers at least half the shorter token
+      if ((cp + cs) * 2 >= minC) {
+        os = os + cp;
+        oe = oe - cs;
+        ms = ms + cp;
+        me = me - cs;
+      }
+    }
+
+    if (res.count > 0) {
+      int prev = res.count - 1;
+      if (os - res.origEnd[prev] <= 1 && ms - res.modEnd[prev] <= 1) {
+        res.origEnd[prev] = oe;
+        res.modEnd[prev] = me;
+        continue;
+      }
+    }
+    res.addSpan(os, oe, ms, me);
+  }
+
+  return res;
+}
+
+// ---- public API: computeThreeWayMerge -------------------------------------------------
+
+bool lineRangesOverlap(int aStart, int aEnd, int bStart, int bEnd) {
+  bool aEmpty = aStart == aEnd;
+  bool bEmpty = bStart == bEnd;
+  if (aEmpty && bEmpty) {
+    return aStart == bStart;
+  }
+  if (aEmpty) {
+    // Pure insertion strictly inside or at start/end? Touching start/end of a non-empty edit
+    // is ambiguous in 3-way merge, so treat [bStart, bEnd] inclusive boundary as conflicting.
+    return aStart >= bStart && aStart <= bEnd;
+  }
+  if (bEmpty) {
+    return bStart >= aStart && bStart <= aEnd;
+  }
+  // Two non-empty ranges conflict only when they strictly overlap (adjacent lines auto-merge!).
+  return aStart < bEnd && bStart < aEnd;
+}
+
+bool slicesEqual(string[] a, int aStart, int aEnd, string[] b, int bStart, int bEnd) {
+  int len = aEnd - aStart;
+  if (len != bEnd - bStart) {
+    return false;
+  }
+  for (int i = 0; i < len; i++) {
+    if (a[aStart + i] != b[bStart + i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+string[] copySlice1Based(string[] lines, int start1, int end1) {
+  string[] out = [];
+  for (int i = start1 - 1; i < end1 - 1; i++) {
+    out.push(lines[i]);
+  }
+  return out;
+}
+
+void appendLines(string[] dst, string[] src) {
+  for (int i = 0; i < src.length; i++) {
+    dst.push(src[i]);
+  }
+}
+
+void pushSingleConflictRegion(
+  MergeResult res,
+  int bStart,
+  int bEnd,
+  int oStart,
+  int oEnd,
+  int tStart,
+  int tEnd,
+  string[] bSlice,
+  string[] oSlice,
+  string[] tSlice
+) {
+  res.conflictCount = res.conflictCount + 1;
+  res.hasConflicts = true;
+  string[] marked = [];
+  marked.push("<<<<<<< Current");
+  appendLines(marked, oSlice);
+  marked.push("=======");
+  appendLines(marked, tSlice);
+  marked.push(">>>>>>> Incoming");
+
+  res.regions.push(new MergeRegion(
+    MergeRegionKind.Conflict,
+    bStart, bEnd,
+    oStart, oEnd,
+    tStart, tEnd,
+    bSlice, oSlice, tSlice, marked
+  ));
+  appendLines(res.mergedLines, marked);
+}
+
+// Refines a candidate conflict cluster so adjacent edits that one side left untouched and
+// both sides resolved identically (e.g. ours untouched on line 3 + both same on line 4)
+// cleanly split into non-conflicting sub-regions instead of producing false conflicts.
+void emitRefinedConflictCluster(
+  MergeResult res,
+  int bStart,
+  int bEnd,
+  int oStart,
+  int oEnd,
+  int tStart,
+  int tEnd,
+  string[] bSlice,
+  string[] oSlice,
+  string[] tSlice,
+  int untouchedOursPrefix,
+  int untouchedTheirsPrefix,
+  int untouchedOursSuffix,
+  int untouchedTheirsSuffix
+) {
+  int bLen = bSlice.length;
+  int oLen = oSlice.length;
+  int tLen = tSlice.length;
+
+  // Case 1: equal-length cluster — trim leading/trailing lines where BOTH sides agree (o == t),
+  // matching git xdl_refine_conflicts (never splits a multi-line edit away from an overlapping
+  // conflict unless both sides produced identical lines).
+  if (bLen == oLen && bLen == tLen && bLen > 0) {
+    int pre = 0;
+    while (pre < bLen && oSlice[pre] == tSlice[pre]) {
+      pre = pre + 1;
+    }
+    int suf = 0;
+    while (suf < bLen - pre && oSlice[bLen - 1 - suf] == tSlice[bLen - 1 - suf]) {
+      suf = suf + 1;
+    }
+    if (pre > 0 || suf > 0) {
+      if (pre > 0) {
+        string[] sbP = copySlice1Based(bSlice, 1, pre + 1);
+        string[] soP = copySlice1Based(oSlice, 1, pre + 1);
+        string[] stP = copySlice1Based(tSlice, 1, pre + 1);
+        MergeRegionKind pk = if (slicesEqual(bSlice, 0, pre, oSlice, 0, pre)) { MergeRegionKind.Unchanged } else { MergeRegionKind.BothSame };
+        res.regions.push(new MergeRegion(pk, bStart, bStart + pre, oStart, oStart + pre, tStart, tStart + pre, sbP, soP, stP, soP));
+        appendLines(res.mergedLines, soP);
+      }
+
+      int midEnd = bLen - suf;
+      if (pre < midEnd) {
+        string[] sbM = copySlice1Based(bSlice, pre + 1, midEnd + 1);
+        string[] soM = copySlice1Based(oSlice, pre + 1, midEnd + 1);
+        string[] stM = copySlice1Based(tSlice, pre + 1, midEnd + 1);
+        int mbS = bStart + pre;
+        int mbE = bStart + midEnd;
+        int moS = oStart + pre;
+        int moE = oStart + midEnd;
+        int mtS = tStart + pre;
+        int mtE = tStart + midEnd;
+        if (slicesEqual(bSlice, pre, midEnd, oSlice, pre, midEnd)) {
+          res.regions.push(new MergeRegion(MergeRegionKind.TheirsOnly, mbS, mbE, moS, moE, mtS, mtE, sbM, soM, stM, stM));
+          appendLines(res.mergedLines, stM);
+        } else if (slicesEqual(bSlice, pre, midEnd, tSlice, pre, midEnd)) {
+          res.regions.push(new MergeRegion(MergeRegionKind.OursOnly, mbS, mbE, moS, moE, mtS, mtE, sbM, soM, stM, soM));
+          appendLines(res.mergedLines, soM);
+        } else {
+          pushSingleConflictRegion(res, mbS, mbE, moS, moE, mtS, mtE, sbM, soM, stM);
+        }
+      }
+
+      if (suf > 0) {
+        string[] sbS = copySlice1Based(bSlice, midEnd + 1, bLen + 1);
+        string[] soS = copySlice1Based(oSlice, midEnd + 1, oLen + 1);
+        string[] stS = copySlice1Based(tSlice, midEnd + 1, tLen + 1);
+        MergeRegionKind sk = if (slicesEqual(bSlice, midEnd, bLen, oSlice, midEnd, oLen)) { MergeRegionKind.Unchanged } else { MergeRegionKind.BothSame };
+        res.regions.push(new MergeRegion(sk, bStart + midEnd, bEnd, oStart + midEnd, oEnd, tStart + midEnd, tEnd, sbS, soS, stS, soS));
+        appendLines(res.mergedLines, soS);
+      }
+      return;
+    }
+  }
+
+  // Case 2: one side left a leading prefix untouched and the remainder matches the other side's suffix
+  if (untouchedOursPrefix > 0 && untouchedOursPrefix <= bLen && untouchedOursPrefix <= oLen) {
+    int sharedLen = oLen - untouchedOursPrefix;
+    if (sharedLen > 0 && tLen >= sharedLen &&
+        slicesEqual(oSlice, untouchedOursPrefix, oLen, tSlice, tLen - sharedLen, tLen)) {
+      int tPreLen = tLen - sharedLen;
+      string[] sb1 = copySlice1Based(bSlice, 1, untouchedOursPrefix + 1);
+      string[] so1 = copySlice1Based(oSlice, 1, untouchedOursPrefix + 1);
+      string[] st1 = copySlice1Based(tSlice, 1, tPreLen + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.TheirsOnly,
+        bStart, bStart + untouchedOursPrefix,
+        oStart, oStart + untouchedOursPrefix,
+        tStart, tStart + tPreLen,
+        sb1, so1, st1, st1
+      ));
+      appendLines(res.mergedLines, st1);
+
+      string[] sb2 = copySlice1Based(bSlice, untouchedOursPrefix + 1, bLen + 1);
+      string[] so2 = copySlice1Based(oSlice, untouchedOursPrefix + 1, oLen + 1);
+      string[] st2 = copySlice1Based(tSlice, tPreLen + 1, tLen + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.BothSame,
+        bStart + untouchedOursPrefix, bEnd,
+        oStart + untouchedOursPrefix, oEnd,
+        tStart + tPreLen, tEnd,
+        sb2, so2, st2, so2
+      ));
+      appendLines(res.mergedLines, so2);
+      return;
+    }
+  }
+
+  if (untouchedTheirsPrefix > 0 && untouchedTheirsPrefix <= bLen && untouchedTheirsPrefix <= tLen) {
+    int sharedLen = tLen - untouchedTheirsPrefix;
+    if (sharedLen > 0 && oLen >= sharedLen &&
+        slicesEqual(tSlice, untouchedTheirsPrefix, tLen, oSlice, oLen - sharedLen, oLen)) {
+      int oPreLen = oLen - sharedLen;
+      string[] sb1 = copySlice1Based(bSlice, 1, untouchedTheirsPrefix + 1);
+      string[] so1 = copySlice1Based(oSlice, 1, oPreLen + 1);
+      string[] st1 = copySlice1Based(tSlice, 1, untouchedTheirsPrefix + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.OursOnly,
+        bStart, bStart + untouchedTheirsPrefix,
+        oStart, oStart + oPreLen,
+        tStart, tStart + untouchedTheirsPrefix,
+        sb1, so1, st1, so1
+      ));
+      appendLines(res.mergedLines, so1);
+
+      string[] sb2 = copySlice1Based(bSlice, untouchedTheirsPrefix + 1, bLen + 1);
+      string[] so2 = copySlice1Based(oSlice, oPreLen + 1, oLen + 1);
+      string[] st2 = copySlice1Based(tSlice, untouchedTheirsPrefix + 1, tLen + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.BothSame,
+        bStart + untouchedTheirsPrefix, bEnd,
+        oStart + oPreLen, oEnd,
+        tStart + untouchedTheirsPrefix, tEnd,
+        sb2, so2, st2, so2
+      ));
+      appendLines(res.mergedLines, so2);
+      return;
+    }
+  }
+
+  // Case 3: one side left a trailing suffix untouched and the leading part matches the other side's prefix
+  if (untouchedOursSuffix > 0 && untouchedOursSuffix <= bLen && untouchedOursSuffix <= oLen) {
+    int sharedLen = oLen - untouchedOursSuffix;
+    if (sharedLen > 0 && tLen >= sharedLen &&
+        slicesEqual(oSlice, 0, sharedLen, tSlice, 0, sharedLen)) {
+      int bMid = bLen - untouchedOursSuffix;
+      string[] sb1 = copySlice1Based(bSlice, 1, bMid + 1);
+      string[] so1 = copySlice1Based(oSlice, 1, sharedLen + 1);
+      string[] st1 = copySlice1Based(tSlice, 1, sharedLen + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.BothSame,
+        bStart, bStart + bMid,
+        oStart, oStart + sharedLen,
+        tStart, tStart + sharedLen,
+        sb1, so1, st1, so1
+      ));
+      appendLines(res.mergedLines, so1);
+
+      string[] sb2 = copySlice1Based(bSlice, bMid + 1, bLen + 1);
+      string[] so2 = copySlice1Based(oSlice, sharedLen + 1, oLen + 1);
+      string[] st2 = copySlice1Based(tSlice, sharedLen + 1, tLen + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.TheirsOnly,
+        bStart + bMid, bEnd,
+        oStart + sharedLen, oEnd,
+        tStart + sharedLen, tEnd,
+        sb2, so2, st2, st2
+      ));
+      appendLines(res.mergedLines, st2);
+      return;
+    }
+  }
+
+  if (untouchedTheirsSuffix > 0 && untouchedTheirsSuffix <= bLen && untouchedTheirsSuffix <= tLen) {
+    int sharedLen = tLen - untouchedTheirsSuffix;
+    if (sharedLen > 0 && oLen >= sharedLen &&
+        slicesEqual(tSlice, 0, sharedLen, oSlice, 0, sharedLen)) {
+      int bMid = bLen - untouchedTheirsSuffix;
+      string[] sb1 = copySlice1Based(bSlice, 1, bMid + 1);
+      string[] so1 = copySlice1Based(oSlice, 1, sharedLen + 1);
+      string[] st1 = copySlice1Based(tSlice, 1, sharedLen + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.BothSame,
+        bStart, bStart + bMid,
+        oStart, oStart + sharedLen,
+        tStart, tStart + sharedLen,
+        sb1, so1, st1, so1
+      ));
+      appendLines(res.mergedLines, so1);
+
+      string[] sb2 = copySlice1Based(bSlice, bMid + 1, bLen + 1);
+      string[] so2 = copySlice1Based(oSlice, sharedLen + 1, oLen + 1);
+      string[] st2 = copySlice1Based(tSlice, sharedLen + 1, tLen + 1);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.OursOnly,
+        bStart + bMid, bEnd,
+        oStart + sharedLen, oEnd,
+        tStart + sharedLen, tEnd,
+        sb2, so2, st2, so2
+      ));
+      appendLines(res.mergedLines, so2);
+      return;
+    }
+  }
+
+  pushSingleConflictRegion(res, bStart, bEnd, oStart, oEnd, tStart, tEnd, bSlice, oSlice, tSlice);
+}
+
+export MergeResult computeThreeWayMerge(string[] baseLines, string[] oursLines, string[] theirsLines) {
+  MergeResult res = new MergeResult();
+  LineDiffResult diffOurs = computeLineDiff(baseLines, oursLines, false);
+  LineDiffResult diffTheirs = computeLineDiff(baseLines, theirsLines, false);
+
+  int baseLen = baseLines.length;
+  int oi = 0;
+  int ti = 0;
+  int curBase = 1;
+  int curOurs = 1;
+  int curTheirs = 1;
+
+  while (oi < diffOurs.count || ti < diffTheirs.count) {
+    bool takeOurs = false;
+    bool takeTheirs = false;
+
+    if (oi < diffOurs.count && ti < diffTheirs.count) {
+      int oBS = diffOurs.origStart[oi];
+      int oBE = diffOurs.origEnd[oi];
+      int tBS = diffTheirs.origStart[ti];
+      int tBE = diffTheirs.origEnd[ti];
+
+      if (lineRangesOverlap(oBS, oBE, tBS, tBE)) {
+        takeOurs = true;
+        takeTheirs = true;
+      } else if (oBS < tBS || (oBS == tBS && oBE < tBE)) {
+        takeOurs = true;
+      } else {
+        takeTheirs = true;
+      }
+    } else if (oi < diffOurs.count) {
+      takeOurs = true;
+    } else {
+      takeTheirs = true;
+    }
+
+    if (takeOurs && !takeTheirs) {
+      int bStart = diffOurs.origStart[oi];
+      int bEnd = diffOurs.origEnd[oi];
+      int oStart = diffOurs.modStart[oi];
+      int oEnd = diffOurs.modEnd[oi];
+      int unchanged = bStart - curBase;
+
+      if (unchanged > 0) {
+        string[] eq = copySlice1Based(baseLines, curBase, bStart);
+        res.regions.push(new MergeRegion(
+          MergeRegionKind.Unchanged,
+          curBase, bStart,
+          curOurs, curOurs + unchanged,
+          curTheirs, curTheirs + unchanged,
+          eq, eq, eq, eq
+        ));
+        appendLines(res.mergedLines, eq);
+        curBase = bStart;
+        curOurs = curOurs + unchanged;
+        curTheirs = curTheirs + unchanged;
+      }
+
+      int baseSpan = bEnd - bStart;
+      string[] bSlice = copySlice1Based(baseLines, bStart, bEnd);
+      string[] oSlice = copySlice1Based(oursLines, oStart, oEnd);
+      string[] tSlice = copySlice1Based(theirsLines, curTheirs, curTheirs + baseSpan);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.OursOnly,
+        bStart, bEnd,
+        oStart, oEnd,
+        curTheirs, curTheirs + baseSpan,
+        bSlice, oSlice, tSlice, oSlice
+      ));
+      appendLines(res.mergedLines, oSlice);
+      curBase = bEnd;
+      curOurs = oEnd;
+      curTheirs = curTheirs + baseSpan;
+      oi = oi + 1;
+    } else if (takeTheirs && !takeOurs) {
+      int bStart = diffTheirs.origStart[ti];
+      int bEnd = diffTheirs.origEnd[ti];
+      int tStart = diffTheirs.modStart[ti];
+      int tEnd = diffTheirs.modEnd[ti];
+      int unchanged = bStart - curBase;
+
+      if (unchanged > 0) {
+        string[] eq = copySlice1Based(baseLines, curBase, bStart);
+        res.regions.push(new MergeRegion(
+          MergeRegionKind.Unchanged,
+          curBase, bStart,
+          curOurs, curOurs + unchanged,
+          curTheirs, curTheirs + unchanged,
+          eq, eq, eq, eq
+        ));
+        appendLines(res.mergedLines, eq);
+        curBase = bStart;
+        curOurs = curOurs + unchanged;
+        curTheirs = curTheirs + unchanged;
+      }
+
+      int baseSpan = bEnd - bStart;
+      string[] bSlice = copySlice1Based(baseLines, bStart, bEnd);
+      string[] oSlice = copySlice1Based(oursLines, curOurs, curOurs + baseSpan);
+      string[] tSlice = copySlice1Based(theirsLines, tStart, tEnd);
+      res.regions.push(new MergeRegion(
+        MergeRegionKind.TheirsOnly,
+        bStart, bEnd,
+        curOurs, curOurs + baseSpan,
+        tStart, tEnd,
+        bSlice, oSlice, tSlice, tSlice
+      ));
+      appendLines(res.mergedLines, tSlice);
+      curBase = bEnd;
+      curOurs = curOurs + baseSpan;
+      curTheirs = tEnd;
+      ti = ti + 1;
+    } else {
+      // Overlapping cluster: expand transitively to include any chained overlapping hunks
+      int clusterBS = diffOurs.origStart[oi];
+      if (diffTheirs.origStart[ti] < clusterBS) {
+        clusterBS = diffTheirs.origStart[ti];
+      }
+      int clusterBE = diffOurs.origEnd[oi];
+      if (diffTheirs.origEnd[ti] > clusterBE) {
+        clusterBE = diffTheirs.origEnd[ti];
+      }
+      int oiEnd = oi + 1;
+      int tiEnd = ti + 1;
+
+      bool expanded = true;
+      while (expanded) {
+        expanded = false;
+        while (oiEnd < diffOurs.count &&
+               lineRangesOverlap(clusterBS, clusterBE, diffOurs.origStart[oiEnd], diffOurs.origEnd[oiEnd])) {
+          if (diffOurs.origStart[oiEnd] < clusterBS) { clusterBS = diffOurs.origStart[oiEnd]; }
+          if (diffOurs.origEnd[oiEnd] > clusterBE) { clusterBE = diffOurs.origEnd[oiEnd]; }
+          oiEnd = oiEnd + 1;
+          expanded = true;
+        }
+        while (tiEnd < diffTheirs.count &&
+               lineRangesOverlap(clusterBS, clusterBE, diffTheirs.origStart[tiEnd], diffTheirs.origEnd[tiEnd])) {
+          if (diffTheirs.origStart[tiEnd] < clusterBS) { clusterBS = diffTheirs.origStart[tiEnd]; }
+          if (diffTheirs.origEnd[tiEnd] > clusterBE) { clusterBE = diffTheirs.origEnd[tiEnd]; }
+          tiEnd = tiEnd + 1;
+          expanded = true;
+        }
+      }
+
+      int unchanged = clusterBS - curBase;
+      if (unchanged > 0) {
+        string[] eq = copySlice1Based(baseLines, curBase, clusterBS);
+        res.regions.push(new MergeRegion(
+          MergeRegionKind.Unchanged,
+          curBase, clusterBS,
+          curOurs, curOurs + unchanged,
+          curTheirs, curTheirs + unchanged,
+          eq, eq, eq, eq
+        ));
+        appendLines(res.mergedLines, eq);
+        curBase = clusterBS;
+        curOurs = curOurs + unchanged;
+        curTheirs = curTheirs + unchanged;
+      }
+
+      // Project cluster [clusterBS, clusterBE) onto ours and theirs using the last hunk delta
+      int lastO = oiEnd - 1;
+      int lastT = tiEnd - 1;
+      int oursEnd = diffOurs.modEnd[lastO] + (clusterBE - diffOurs.origEnd[lastO]);
+      int theirsEnd = diffTheirs.modEnd[lastT] + (clusterBE - diffTheirs.origEnd[lastT]);
+
+      string[] bSlice = copySlice1Based(baseLines, clusterBS, clusterBE);
+      string[] oSlice = copySlice1Based(oursLines, curOurs, oursEnd);
+      string[] tSlice = copySlice1Based(theirsLines, curTheirs, theirsEnd);
+
+      if (slicesEqual(oursLines, curOurs - 1, oursEnd - 1, theirsLines, curTheirs - 1, theirsEnd - 1)) {
+        // Both sides made the exact same change -> clean auto-merge!
+        res.regions.push(new MergeRegion(
+          MergeRegionKind.BothSame,
+          clusterBS, clusterBE,
+          curOurs, oursEnd,
+          curTheirs, theirsEnd,
+          bSlice, oSlice, tSlice, oSlice
+        ));
+        appendLines(res.mergedLines, oSlice);
+      } else {
+        // Refine cluster before declaring conflict (resolves adjacent untouched + both-same overlaps)
+        int uOursPre = diffOurs.origStart[oi] - clusterBS;
+        int uTheirsPre = diffTheirs.origStart[ti] - clusterBS;
+        int uOursSuf = clusterBE - diffOurs.origEnd[lastO];
+        int uTheirsSuf = clusterBE - diffTheirs.origEnd[lastT];
+        emitRefinedConflictCluster(
+          res,
+          clusterBS, clusterBE,
+          curOurs, oursEnd,
+          curTheirs, theirsEnd,
+          bSlice, oSlice, tSlice,
+          uOursPre, uTheirsPre, uOursSuf, uTheirsSuf
+        );
+      }
+
+      curBase = clusterBE;
+      curOurs = oursEnd;
+      curTheirs = theirsEnd;
+      oi = oiEnd;
+      ti = tiEnd;
+    }
+  }
+
+  // Remaining unchanged tail
+  if (curBase <= baseLen) {
+    int tailLen = baseLen + 1 - curBase;
+    string[] eq = copySlice1Based(baseLines, curBase, baseLen + 1);
+    res.regions.push(new MergeRegion(
+      MergeRegionKind.Unchanged,
+      curBase, baseLen + 1,
+      curOurs, curOurs + tailLen,
+      curTheirs, curTheirs + tailLen,
+      eq, eq, eq, eq
+    ));
+    appendLines(res.mergedLines, eq);
+  }
+
+  return res;
+}
+
+// ---- public API: parseConflictMarkers & hasConflictMarkers ----------------------------
+
+bool isConflictStartMarker(string line) {
+  if (!line.startsWith("<<<<<<<")) {
+    return false;
+  }
+  return line.length == 7 || line.charCodeAt(7) == 32 || line.charCodeAt(7) == 9;
+}
+
+bool isConflictBaseMarker(string line) {
+  if (!line.startsWith("|||||||")) {
+    return false;
+  }
+  return line.length == 7 || line.charCodeAt(7) == 32 || line.charCodeAt(7) == 9;
+}
+
+bool isConflictSepMarker(string line) {
+  return line == "=======";
+}
+
+bool isConflictEndMarker(string line) {
+  if (!line.startsWith(">>>>>>>")) {
+    return false;
+  }
+  return line.length == 7 || line.charCodeAt(7) == 32 || line.charCodeAt(7) == 9;
+}
+
+string markerLabel(string line, string fallback) {
+  if (line.length <= 7) {
+    return fallback;
+  }
+  string rest = line.slice(7).trim();
+  return if (rest.length > 0) { rest } else { fallback };
+}
+
+export bool hasConflictMarkers(string text) {
+  if (text.indexOf("<<<<<<<") < 0 || text.indexOf("=======") < 0 || text.indexOf(">>>>>>>") < 0) {
+    return false;
+  }
+  string[] lines = splitLinesFast(text);
+  int state = 0;
+  for (int i = 0; i < lines.length; i++) {
+    string line = lines[i];
+    if (state == 0 && isConflictStartMarker(line)) {
+      state = 1;
+    } else if (state == 1 && isConflictSepMarker(line)) {
+      state = 2;
+    } else if (state == 2 && isConflictEndMarker(line)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export ConflictDocument parseConflictMarkers(string text) {
+  ConflictDocument doc = new ConflictDocument();
+  doc.eol = detectEol(text);
+  if (text.length == 0) {
+    return doc;
+  }
+
+  string[] lines = splitLinesFast(text);
+  int n = lines.length;
+  int i = 0;
+  int hunkIndex = 0;
+
+  while (i < n) {
+    string line = lines[i];
+    if (!isConflictStartMarker(line)) {
+      doc.baseLines.push(line);
+      doc.incomingLines.push(line);
+      doc.currentLines.push(line);
+      i = i + 1;
+      continue;
+    }
+
+    // Attempt to parse a complete conflict block starting at i.
+    int startIdx = i;
+    string curLabel = markerLabel(line, "Current");
+    string baseLabel = "Base";
+    string incLabel = "Incoming";
+    string[] curChunk = [];
+    string[] baseChunk = [];
+    string[] incChunk = [];
+
+    int j = i + 1;
+    int phase = 1; // 1 = current, 2 = base (diff3), 3 = incoming
+    bool sawBase = false;
+    bool closed = false;
+
+    while (j < n) {
+      string l = lines[j];
+      if (phase == 1 && isConflictBaseMarker(l)) {
+        sawBase = true;
+        baseLabel = markerLabel(l, "Base");
+        phase = 2;
+        j = j + 1;
+        continue;
+      }
+      if ((phase == 1 || phase == 2) && isConflictSepMarker(l)) {
+        phase = 3;
+        j = j + 1;
+        continue;
+      }
+      if (phase == 3 && isConflictEndMarker(l)) {
+        incLabel = markerLabel(l, "Incoming");
+        closed = true;
+        j = j + 1;
+        break;
+      }
+      if (phase == 1) {
+        curChunk.push(l);
+      } else if (phase == 2) {
+        baseChunk.push(l);
+      } else {
+        incChunk.push(l);
+      }
+      j = j + 1;
+    }
+
+    if (!closed) {
+      // Unclosed marker block: keep literal lines verbatim rather than losing data.
+      for (int k = startIdx; k < n; k++) {
+        string literal = lines[k];
+        doc.baseLines.push(literal);
+        doc.incomingLines.push(literal);
+        doc.currentLines.push(literal);
+      }
+      break;
+    }
+
+    int baseStart1 = doc.baseLines.length + 1;
+    int incStart1 = doc.incomingLines.length + 1;
+    int curStart1 = doc.currentLines.length + 1;
+
+    appendLines(doc.baseLines, baseChunk);
+    appendLines(doc.incomingLines, incChunk);
+    appendLines(doc.currentLines, curChunk);
+
+    int baseEnd1 = doc.baseLines.length + 1;
+    int incEnd1 = doc.incomingLines.length + 1;
+    int curEnd1 = doc.currentLines.length + 1;
+
+    if (hunkIndex == 0) {
+      doc.currentLabel = curLabel;
+      doc.incomingLabel = incLabel;
+      doc.baseLabel = baseLabel;
+    }
+    if (sawBase) {
+      doc.hasBase = true;
+    }
+
+    doc.hunks.push(new ConflictHunk(
+      hunkIndex,
+      startIdx + 1,
+      j + 1,
+      baseStart1,
+      baseEnd1,
+      incStart1,
+      incEnd1,
+      curStart1,
+      curEnd1,
+      curLabel,
+      baseLabel,
+      incLabel,
+      sawBase,
+      baseChunk,
+      incChunk,
+      curChunk
+    ));
+    hunkIndex = hunkIndex + 1;
+    doc.hasConflicts = true;
+    i = j;
+  }
+
+  return doc;
+}
+
+// ---- public API: formatUnifiedDiff ----------------------------------------------------
+
+export string formatUnifiedDiff(string[] orig, string[] mod, string origLabel, string modLabel, int contextLines) {
+  LineDiffResult diff = computeLineDiff(orig, mod, false);
+  if (diff.isEmpty()) {
+    return "";
+  }
+
+  int ctx = if (contextLines < 0) { 0 } else { contextLines };
+  int n = orig.length;
+  int m = mod.length;
+  string[] out = [];
+  out.push("--- " + origLabel);
+  out.push("+++ " + modLabel);
+
+  int i = 0;
+  while (i < diff.count) {
+    // Group adjacent hunks whose context windows overlap or touch.
+    int groupStart = i;
+    int groupEnd = i;
+    while (groupEnd + 1 < diff.count) {
+      int curEndOrig = diff.origEnd[groupEnd];
+      int nextStartOrig = diff.origStart[groupEnd + 1];
+      if (nextStartOrig - curEndOrig <= ctx * 2) {
+        groupEnd = groupEnd + 1;
+      } else {
+        break;
+      }
+    }
+
+    int hunkOStart = diff.origStart[groupStart] - ctx;
+    if (hunkOStart < 1) { hunkOStart = 1; }
+    int hunkMStart = diff.modStart[groupStart] - ctx;
+    if (hunkMStart < 1) { hunkMStart = 1; }
+
+    int hunkOEnd = diff.origEnd[groupEnd] + ctx;
+    if (hunkOEnd > n + 1) { hunkOEnd = n + 1; }
+    int hunkMEnd = diff.modEnd[groupEnd] + ctx;
+    if (hunkMEnd > m + 1) { hunkMEnd = m + 1; }
+
+    int oCount = hunkOEnd - hunkOStart;
+    int mCount = hunkMEnd - hunkMStart;
+    int headerOStart = if (oCount == 0 && hunkOStart > 1) { hunkOStart - 1 } else { hunkOStart };
+    int headerMStart = if (mCount == 0 && hunkMStart > 1) { hunkMStart - 1 } else { hunkMStart };
+
+    out.push(`@@ -${headerOStart},${oCount} +${headerMStart},${mCount} @@`);
+
+    int curO = hunkOStart;
+    for (int h = groupStart; h <= groupEnd; h++) {
+      int hsO = diff.origStart[h];
+      int heO = diff.origEnd[h];
+      int hsM = diff.modStart[h];
+      int heM = diff.modEnd[h];
+
+      while (curO < hsO) {
+        out.push(" " + orig[curO - 1]);
+        curO = curO + 1;
+      }
+      for (int oi = hsO; oi < heO; oi++) {
+        out.push("-" + orig[oi - 1]);
+      }
+      for (int mi = hsM; mi < heM; mi++) {
+        out.push("+" + mod[mi - 1]);
+      }
+      curO = heO;
+    }
+
+    while (curO < hunkOEnd) {
+      out.push(" " + orig[curO - 1]);
+      curO = curO + 1;
+    }
+
+    i = groupEnd + 1;
+  }
+
+  return out.join("\n") + "\n";
+}

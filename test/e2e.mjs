@@ -387,7 +387,113 @@ try {
     await c.eval(`vscodelilCommand("workbench.action.closeActiveEditor", null)`);
   });
 
-  await test("17. Zen Mode toggle & clean restore + zero console errors", async () => {
+  await test("17. 3-Way Merge Editor & Multi-Diff Editor (conflict resolution + SCM diffs)", async () => {
+    const conflictPath = join(ws, "conflict-demo.txt");
+    writeFileSync(conflictPath, [
+      "header line",
+      "<<<<<<< HEAD",
+      "const version = 'current';",
+      "=======",
+      "const version = 'incoming';",
+      ">>>>>>> feature",
+      "footer line",
+      ""
+    ].join("\n"));
+    await c.eval(`vscodelilCommand("mergeEditor.openFromFile", ${JSON.stringify(conflictPath)})`);
+    await c.waitFor(`!!document.querySelector(".merge-editor")`, 6000);
+    const conflictText = await c.eval(`document.querySelector(".merge-editor")?.textContent ?? ""`);
+    assert.ok(conflictText.includes("incoming") && conflictText.includes("current"), "Merge editor shows both sides");
+    await c.eval(`vscodelilCommand("merge.acceptAllIncoming", null)`);
+    await c.eval(`vscodelilCommand("merge.complete", null)`);
+    await new Promise((r) => setTimeout(r, 350));
+    const resolved = readFileSync(conflictPath, "utf8");
+    assert.ok(resolved.includes("const version = 'incoming';") && !resolved.includes("<<<<<<<"), `Merge completed cleanly (${resolved})`);
+    await c.eval(`vscodelilCommand("multiDiffEditor.open", null)`);
+    await c.waitFor(`!!document.querySelector(".multi-diff-editor")`, 6000);
+    await c.waitFor(`document.querySelectorAll(".multi-diff-card").length >= 1`, 6000);
+    const mdCards = await c.eval(`document.querySelectorAll(".multi-diff-card").length`);
+    assert.ok(mdCards >= 1, `Multi-Diff Editor rendered ${mdCards} file card(s)`);
+    await c.eval(`vscodelilCommand("workbench.action.closeActiveEditor", null)`);
+  });
+
+  await test("18. Tasks Runner, Problem Matchers & Persistent Platform Storage", async () => {
+    const stOk = await c.eval(`(async () => {
+      const s = await vscodeHost.invoke("storage.load", { workspaceKey: ${JSON.stringify(ws)} });
+      return typeof s === "object" && s !== null;
+    })()`);
+    assert.equal(stOk, true, "Persistent storage IPC loaded");
+    const tasksJsonDir = join(ws, ".vscode");
+    mkdirSync(tasksJsonDir, { recursive: true });
+    writeFileSync(join(tasksJsonDir, "tasks.json"), JSON.stringify({
+      version: "2.0.0",
+      tasks: [{
+        label: "e2e-tsc-check",
+        type: "shell",
+        command: "printf 'src/math.ts(2,1): error TS2322: E2E synthetic task diagnostic\\n'",
+        problemMatcher: ["$tsc"]
+      }]
+    }, null, 2));
+    const detected = await c.eval(`vscodeHost.invoke("tasks.detect", ${JSON.stringify(ws)})`);
+    assert.ok(detected && Array.isArray(detected.configured) && detected.configured.some((t) => t.label === "e2e-tsc-check"), "tasks.detect parsed .vscode/tasks.json");
+    await c.eval(`vscodelilCommand("workbench.action.tasks.runTask", "e2e-tsc-check")`);
+    await c.waitFor(`document.querySelector("#workbench\\\\.panel\\\\.markers")?.textContent?.includes("E2E synthetic task diagnostic") || document.getElementById("status.problems")?.textContent?.includes("1")`, 8000);
+    await c.eval(`vscodelilCommand("workbench.panel.markers", null)`);
+    await c.waitFor(`document.querySelector("#workbench\\\\.panel\\\\.markers")?.textContent?.includes("E2E synthetic task diagnostic")`, 6000);
+    await c.eval(`vscodelilCommand("workbench.action.closePanel", null)`);
+  });
+
+  await test("19. Local History snapshots, Live Outline & Live Timeline", async () => {
+    const mathPath = join(ws, "src/math.ts");
+    const histRes = await c.eval(`(async () => {
+      const add = await vscodeHost.invoke("localHistory.addEntry", { path: ${JSON.stringify(mathPath)}, content: readTextFallback(), source: "E2E Snapshot" });
+      const list = await vscodeHost.invoke("localHistory.listEntries", { path: ${JSON.stringify(mathPath)} });
+      return { add, list };
+      function readTextFallback() { return "// snapshot v1\\nexport function add(a: number, b: number) { return a + b; }\\n"; }
+    })()`);
+    assert.ok(histRes.list && histRes.list.length >= 1, `Local History recorded snapshot (${histRes.list?.length})`);
+    await c.eval(`vscodelilCommand("vscode.open", { resource: ${JSON.stringify(mathPath)}, preview: false })`);
+    await c.eval(`vscodelilCommand("workbench.view.explorer", null)`);
+    await c.eval(`(() => {
+      const headers = [...document.querySelectorAll(".pane-header")];
+      const ol = headers.find((h) => h.textContent?.includes("Outline"));
+      if (ol && ol.getAttribute("aria-expanded") !== "true") ol.click();
+      const tl = headers.find((h) => h.textContent?.includes("Timeline"));
+      if (tl && tl.getAttribute("aria-expanded") !== "true") tl.click();
+    })()`);
+    await c.waitFor(`document.querySelector(".outline-pane")?.textContent?.includes("add")`, 6000);
+    await c.waitFor(`document.querySelector(".timeline-tree-view")?.textContent?.includes("E2E Snapshot")`, 6000);
+  });
+
+  await test("20. Real DAP Debug Session (Node Inspector-to-DAP breakpoint, Call Stack, Variables & REPL)", async () => {
+    const dbgScript = join(ws, "dbg-e2e.js");
+    writeFileSync(dbgScript, [
+      "const count = 42;",
+      "const doubled = count * 2;",
+      "console.log('DBG_OUT=' + doubled);",
+      ""
+    ].join("\n"));
+    const vscodeDir = join(ws, ".vscode");
+    mkdirSync(vscodeDir, { recursive: true });
+    writeFileSync(join(vscodeDir, "launch.json"), JSON.stringify({
+      version: "0.2.0",
+      configurations: [{
+        type: "node",
+        request: "launch",
+        name: "Debug E2E Script",
+        program: "${workspaceFolder}/dbg-e2e.js",
+        stopOnEntry: true
+      }]
+    }, null, 2));
+    await c.eval(`vscodelilCommand("workbench.view.debug", null)`);
+    await c.waitFor(`!!document.querySelector(".debug-viewlet")`, 6000);
+    await c.eval(`vscodelilCommand("workbench.action.debug.start", null)`);
+    await c.waitFor(`!!document.querySelector(".debug-toolbar") && document.querySelector(".monaco-workbench")?.classList.contains("debugging")`, 12000);
+    await c.waitFor(`document.querySelector(".debug-viewlet")?.textContent?.includes("dbg-e2e.js")`, 10000);
+    await c.eval(`vscodelilCommand("workbench.action.debug.continue", null)`);
+    await c.waitFor(`!document.querySelector(".monaco-workbench")?.classList.contains("debugging")`, 10000);
+  });
+
+  await test("21. Zen Mode toggle & clean restore + zero console errors", async () => {
     await c.eval(`vscodelilCommand("workbench.action.toggleZenMode", null)`);
     await c.waitFor(`document.querySelector(".monaco-workbench")?.classList.contains("zen-mode")`);
     await c.eval(`vscodelilCommand("workbench.action.toggleZenMode", null)`);

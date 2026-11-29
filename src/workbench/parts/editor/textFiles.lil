@@ -5,6 +5,8 @@ import { getMonaco, TextModel, languageForPath, modelVersion } from "../../../li
 import { readFile, writeFile, sendHost } from "../../../base/host";
 import { Emitter } from "vscode-base/src/common/event";
 import { onDidChangeDirty } from "../../services/editorService";
+import { recordLocalHistorySave } from "../../services/localHistory";
+import { scheduleBackup, clearBackup } from "../../services/workingCopyBackup";
 
 int LARGE_FILE_BYTES = 200000;
 
@@ -86,6 +88,13 @@ void updateDirty(TextFile tf) {
     onDidChangeDirty.fire();
     sendHost("window.setDocumentEdited", anyDirty() as JsValue);
   }
+  if (tf.dirty) {
+    if (!tf.largeFile) {
+      scheduleBackup(tf.path, tf.model.getValue());
+    }
+  } else {
+    clearBackup(tf.path);
+  }
 }
 
 export bool anyDirty() {
@@ -153,6 +162,8 @@ export async bool saveTextFile(string path) {
     tf.largeFile = text.length > LARGE_FILE_BYTES;
     tf.savedText = if (tf.largeFile) { "" } else { text };
     updateDirty(tf);
+    clearBackup(path);
+    recordLocalHistorySave(path, text, "File Saved");
   }
   return ok;
 }
@@ -192,6 +203,7 @@ export async bool revertTextFile(string path) {
   }
   tf.markSavedWithText(text);
   updateDirty(tf);
+  clearBackup(path);
   return true;
 }
 
